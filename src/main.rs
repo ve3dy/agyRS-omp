@@ -5,13 +5,16 @@ mod mcp;
 mod nano_banana;
 mod permissions;
 mod runtime;
+mod sync;
 
-use crate::acp::client::AcpClient;
+use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
 use crate::config::{PluginConfig, to_omp_model_json};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
+use crate::permissions::{HookGuardMode, evaluate_hook_guard};
+use crate::runtime::build_doctor_report_json;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use serde_json::json;
+use std::io::Read;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -30,6 +33,12 @@ struct Cli {
 enum Commands {
     /// Run the NDJSON IPC bridge server (used by the OMP plugin shim)
     Serve,
+    /// Fast synchronous PreToolUse hook guard for Antigravity ACP (used internally via hooks.json)
+    HookGuard {
+        /// Guard mode: `bridged` (allow only `omp` MCP server) or `image` (allow only Nano Banana)
+        #[arg(long, default_value = "bridged")]
+        mode: String,
+    },
     /// Probe the local `agy acp` server and print capabilities & health as JSON
     Doctor {
         #[arg(long)]
@@ -57,8 +66,22 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Fast synchronous path for `hook-guard`: skips tokio runtime & tracing init (~1-2ms latency).
+    if let Commands::HookGuard { mode } = cli.command {
+        let guard_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "image" => HookGuardMode::Image,
+            _ => HookGuardMode::Bridged,
+        };
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        let out = evaluate_hook_guard(guard_mode, &buf);
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+
     // Always write logs to stderr — stdout is strictly reserved for NDJSON IPC / JSON output.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -68,43 +91,45 @@ async fn main() -> Result<()> {
         .without_time()
         .init();
 
-    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_async(cli.command))
+}
+
+async fn run_async(command: Commands) -> Result<()> {
     let cfg = PluginConfig::load();
 
-    match cli.command {
+    match command {
+        Commands::HookGuard { .. } => unreachable!(),
         Commands::Serve => ipc::run_ipc_server(cfg).await,
         Commands::Doctor { cwd } => {
-            let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let bin = cfg.resolve_agy_bin()?;
-            let client = AcpClient::connect(&cfg, None).await?;
-            let cache = client.discover_models(&cwd).await?;
-            let _ = cache.save();
-            let report = json!({
-                "ok": true,
-                "agyBin": bin.display().to_string(),
-                "protocolVersion": client.init.protocol_version,
-                "agentInfo": client.init.agent_info,
-                "authMethods": client.init.auth_methods,
-                "tierName": cache.tier_name,
-                "modelsCount": cache.models.len(),
-                "models": cache.models,
-                "toolMode": cfg.tool_mode,
-                "permissionMode": cfg.permission_mode,
-                "nanoBanana": {
-                    "available": true,
-                    "dispatcherModel": cfg.image_model
-                }
+            let cwd = cwd.unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
             });
-            client.shutdown().await;
+            let bin = cfg.resolve_agy_bin()?;
+            let backend = StdioAcpBackend::connect(&cfg, cfg.guard_profile(), None).await?;
+            let cache = discover_models(backend.as_ref(), &cwd).await?;
+            let _ = cache.save();
+            let report = build_doctor_report_json(
+                &bin.display().to_string(),
+                backend.init_info(),
+                &cache,
+                &cfg,
+                0,
+            );
+            backend.shutdown().await;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Commands::Models { cwd, omp_format } => {
-            let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let client = AcpClient::connect(&cfg, None).await?;
-            let cache = client.discover_models(&cwd).await?;
+            let cwd = cwd.unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            });
+            let backend = StdioAcpBackend::connect(&cfg, cfg.guard_profile(), None).await?;
+            let cache = discover_models(backend.as_ref(), &cwd).await?;
             let _ = cache.save();
-            client.shutdown().await;
+            backend.shutdown().await;
             if omp_format {
                 let omp_models: Vec<_> = cache.models.iter().map(to_omp_model_json).collect();
                 println!("{}", serde_json::to_string_pretty(&omp_models)?);
@@ -128,7 +153,7 @@ async fn main() -> Result<()> {
                 style,
                 cwd: std::env::current_dir().ok().map(|p| p.display().to_string()),
             };
-            let res = run_nano_banana(&cfg, &req).await?;
+            let res = run_nano_banana(&cfg, &req, None).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }

@@ -5,10 +5,57 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const PROVIDER_ID = "antigravity-acp";
-const CUSTOM_API_ID = "antigravity-acp-v1";
+export const PROVIDER_ID = "antigravity-acp";
+export const CUSTOM_API_ID = "antigravity-acp-v1";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
+
+export const FALLBACK_MODELS = [
+  {
+    id: "gemini-4-neon",
+    name: "Gemini 4 Neon",
+    efforts: ["low", "medium", "high", "xhigh"],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    reasoning: true,
+    supportsImages: true,
+  },
+  {
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    efforts: ["low", "medium", "high"],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    reasoning: true,
+    supportsImages: true,
+  },
+  {
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    efforts: ["low", "medium", "high", "xhigh"],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    reasoning: true,
+    supportsImages: true,
+  },
+];
+
+export function normalizeCachedModel(m) {
+  const obj = {
+    id: m.id,
+    name: m.name?.endsWith("(Antigravity ACP)") ? m.name : `${m.name || m.id} (Antigravity ACP)`,
+    api: CUSTOM_API_ID,
+    reasoning: Boolean(m.reasoning ?? true),
+    input: m.supportsImages === false ? ["text"] : ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: Number(m.contextWindow || 1048576),
+    maxTokens: Number(m.maxTokens || 65536),
+  };
+  if (Array.isArray(m.efforts) && m.efforts.length > 0) {
+    obj.thinking = { mode: "effort", efforts: m.efforts };
+  }
+  return obj;
+}
 
 function loadCachedModelsSync() {
   const stateDir =
@@ -19,22 +66,7 @@ function loadCachedModelsSync() {
     const raw = fs.readFileSync(cachePath, "utf8");
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed?.models) && parsed.models.length > 0) {
-      return parsed.models.map((m) => {
-        const obj = {
-          id: m.id,
-          name: `${m.name} (Antigravity ACP)`,
-          api: CUSTOM_API_ID,
-          reasoning: Boolean(m.reasoning ?? true),
-          input: m.supportsImages === false ? ["text"] : ["text", "image"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: Number(m.contextWindow || 1048576),
-          maxTokens: Number(m.maxTokens || 65536),
-        };
-        if (Array.isArray(m.efforts) && m.efforts.length > 0) {
-          obj.thinking = { mode: "effort", efforts: m.efforts };
-        }
-        return obj;
-      });
+      return parsed.models.map(normalizeCachedModel);
     }
   } catch {}
   return null;
@@ -58,7 +90,7 @@ function resolveSidecarBinary() {
   return path.join(REPO_ROOT, "target", "release", "agyrs-omp");
 }
 
-class AssistantEventStream {
+export class AssistantEventStream {
   constructor() {
     this._queue = [];
     this._waiters = [];
@@ -115,14 +147,32 @@ class AssistantEventStream {
 }
 
 class RustBridgeClient {
-  constructor(onEvent) {
+  constructor(onEvent, onReset) {
     this._onEvent = onEvent;
+    this._onReset = onReset;
     this._proc = null;
     this._rl = null;
     this._nextReqId = 1;
     this._pending = new Map();
     this._turnListeners = new Map();
     this._exitHandlerInstalled = false;
+  }
+
+  _failAll(err, child) {
+    for (const [, entry] of this._pending) {
+      entry.reject(err);
+    }
+    this._pending.clear();
+    for (const [turnId, listener] of this._turnListeners) {
+      listener({ kind: "error", turn_id: turnId, message: err.message, aborted: false });
+    }
+    this._turnListeners.clear();
+    if (this._proc === child) {
+      this._proc = null;
+    }
+    if (this._onReset) {
+      this._onReset();
+    }
   }
 
   _ensureRunning() {
@@ -135,6 +185,13 @@ class RustBridgeClient {
       env: process.env,
     });
     this._proc = child;
+
+    child.on("error", (spawnErr) => {
+      const err = new Error(
+        `Failed to start agyrs-omp sidecar (${bin}): ${spawnErr?.message || spawnErr}. Run 'cargo build --release' in ${REPO_ROOT}.`
+      );
+      this._failAll(err, child);
+    });
 
     child.stderr.on("data", (chunk) => {
       if (process.env.AGYRS_OMP_DEBUG === "1") {
@@ -178,17 +235,7 @@ class RustBridgeClient {
 
     child.on("exit", (code, signal) => {
       const err = new Error(`agyrs-omp sidecar exited (code=${code}, signal=${signal})`);
-      for (const [, entry] of this._pending) {
-        entry.reject(err);
-      }
-      this._pending.clear();
-      for (const [turnId, listener] of this._turnListeners) {
-        listener({ kind: "error", turn_id: turnId, message: err.message, aborted: false });
-      }
-      this._turnListeners.clear();
-      if (this._proc === child) {
-        this._proc = null;
-      }
+      this._failAll(err, child);
     });
 
     if (!this._exitHandlerInstalled) {
@@ -205,6 +252,10 @@ class RustBridgeClient {
     this._ensureRunning();
     const reqId = this._nextReqId++;
     return new Promise((resolve, reject) => {
+      if (!this._proc || !this._proc.stdin || this._proc.stdin.destroyed) {
+        reject(new Error("agyrs-omp sidecar stdin is unavailable"));
+        return;
+      }
       this._pending.set(reqId, { resolve, reject });
       const line = JSON.stringify({ cmd, reqId, ...payload }) + "\n";
       this._proc.stdin.write(line, (err) => {
@@ -247,7 +298,7 @@ class RustBridgeClient {
   }
 }
 
-function emptyUsage() {
+export function emptyUsage() {
   return {
     input: 0,
     output: 0,
@@ -258,13 +309,22 @@ function emptyUsage() {
   };
 }
 
-function mapUsage(u) {
+/**
+ * Map ACP `AcpUsage` (per-step delta emitted by Rust `UsageTracker`) into OMP's `Usage` shape.
+ * Verified empirically against `agy acp`: `outputTokens` ALREADY includes `thoughtTokens`,
+ * and `totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
+ */
+export function mapUsage(u) {
   if (!u) return emptyUsage();
   const input = Number(u.inputTokens || 0);
-  const output = Number(u.outputTokens || 0) + Number(u.thoughtTokens || 0);
+  const rawOutput = Number(u.outputTokens || 0);
+  const thought = Number(u.thoughtTokens || 0);
+  const output = rawOutput > 0 ? rawOutput : thought;
   const cacheRead = Number(u.cachedReadTokens || 0);
   const cacheWrite = Number(u.cachedWriteTokens || 0);
-  const totalTokens = Number(u.totalTokens || input + output);
+  const computedTotal = input + output + cacheRead + cacheWrite;
+  const rawTotal = Number(u.totalTokens || 0);
+  const totalTokens = rawTotal >= computedTotal ? rawTotal : computedTotal;
   return {
     input,
     output,
@@ -275,7 +335,43 @@ function mapUsage(u) {
   };
 }
 
-function formatImageToolResult(res) {
+/** Deep-clone content block objects so queued stream events are never mutated retroactively. */
+export function snapshotPartial(partial) {
+  return {
+    ...partial,
+    usage: { ...partial.usage, cost: { ...partial.usage.cost } },
+    content: partial.content.map((blk) =>
+      blk.type === "toolCall"
+        ? { ...blk, arguments: blk.arguments }
+        : { ...blk }
+    ),
+  };
+}
+
+/** Fast structural signature for `context.tools` to skip re-sending unchanged 1 MB schemas over IPC. */
+export function buildToolsSignature(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return "0";
+  let acc = `${tools.length}:`;
+  for (let i = 0; i < tools.length; i++) {
+    const t = tools[i];
+    const desc = typeof t.description === "string" ? t.description : "";
+    acc += `${t.name}|${desc.length};`;
+  }
+  return acc;
+}
+
+export function buildSystemPromptSignature(sp) {
+  if (!sp) return "";
+  if (typeof sp === "string") return `s:${sp.length}:${sp.slice(0, 64)}:${sp.slice(-64)}`;
+  try {
+    const raw = JSON.stringify(sp);
+    return `j:${raw.length}:${raw.slice(0, 64)}:${raw.slice(-64)}`;
+  } catch {
+    return String(sp);
+  }
+}
+
+export function formatImageToolResult(res) {
   const content = [];
   const paths = Array.isArray(res?.savedPaths) ? res.savedPaths : [];
   if (paths.length > 0) {
@@ -306,24 +402,43 @@ function formatImageToolResult(res) {
   };
 }
 
+function resolveDeadlineMs(deadline) {
+  if (deadline == null) return null;
+  if (typeof deadline === "number" && Number.isFinite(deadline)) {
+    return Math.max(0, deadline - Date.now());
+  }
+  if (deadline instanceof Date) {
+    return Math.max(0, deadline.getTime() - Date.now());
+  }
+  return null;
+}
+
 export default async function agyrsOmpExtension(pi) {
   let latestCtx = null;
+  let activeSessionId = null;
   let turnCounter = 0;
+  // Per-session IPC delta cache: avoids re-serializing unchanged 1 MB tool schemas every turn.
+  const sessionIpcCache = new Map();
 
-  const bridge = new RustBridgeClient(async (msg) => {
-    if (msg.event === "permission_request") {
-      let allowed = false;
-      try {
-        if (latestCtx && latestCtx.hasUI !== false && typeof latestCtx.ui?.confirm === "function") {
-          const summary = (msg.summary || "").slice(0, 400);
-          allowed = Boolean(await latestCtx.ui.confirm(msg.title || msg.toolName, summary));
+  const bridge = new RustBridgeClient(
+    async (msg) => {
+      if (msg.event === "permission_request") {
+        let allowed = false;
+        try {
+          if (latestCtx && latestCtx.hasUI !== false && typeof latestCtx.ui?.confirm === "function") {
+            const summary = (msg.summary || "").slice(0, 400);
+            allowed = Boolean(await latestCtx.ui.confirm(msg.title || msg.toolName, summary));
+          }
+        } catch {
+          allowed = false;
         }
-      } catch {
-        allowed = false;
+        bridge.notify("permission_reply", { permissionId: msg.permissionId, allowed });
       }
-      bridge.notify("permission_reply", { permissionId: msg.permissionId, allowed });
+    },
+    () => {
+      sessionIpcCache.clear();
     }
-  });
+  );
 
   function streamSimple(model, context, options = {}) {
     const stream = new AssistantEventStream();
@@ -344,11 +459,14 @@ export default async function agyrsOmpExtension(pi) {
     let openKind = null; // "thinking" | "text" | null
     let openIdx = -1;
     let finished = false;
+    let deadlineTimer = null;
+
+    const abortSignals = [options.signal, options.stallSignal, options.detachSignal].filter(Boolean);
 
     const ensureStart = () => {
       if (!started) {
         started = true;
-        stream.push({ type: "start", partial: { ...partial, content: [...partial.content] } });
+        stream.push({ type: "start", partial: snapshotPartial(partial) });
       }
     };
 
@@ -359,7 +477,7 @@ export default async function agyrsOmpExtension(pi) {
           type: "thinking_end",
           contentIndex: openIdx,
           content: blk.thinking,
-          partial: { ...partial, content: [...partial.content] },
+          partial: snapshotPartial(partial),
         });
       } else if (openKind === "text" && openIdx >= 0) {
         const blk = partial.content[openIdx];
@@ -367,34 +485,52 @@ export default async function agyrsOmpExtension(pi) {
           type: "text_end",
           contentIndex: openIdx,
           content: blk.text,
-          partial: { ...partial, content: [...partial.content] },
+          partial: snapshotPartial(partial),
         });
       }
       openKind = null;
       openIdx = -1;
     };
 
-    const cleanup = () => {
-      bridge.offTurn(turnId);
-      if (options.signal && onAbort) {
-        options.signal.removeEventListener("abort", onAbort);
-      }
-    };
-
     const onAbort = () => {
       bridge.notify("cancel_turn", { turnId });
     };
-    if (options.signal) {
-      if (options.signal.aborted) {
-        queueMicrotask(() => {
-          partial.stopReason = "aborted";
-          partial.errorMessage = "Aborted";
-          stream.push({ type: "error", reason: "aborted", error: { ...partial } });
-          stream.end({ ...partial });
-        });
-        return stream;
+
+    const cleanup = () => {
+      bridge.offTurn(turnId);
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
       }
-      options.signal.addEventListener("abort", onAbort, { once: true });
+      for (const sig of abortSignals) {
+        try {
+          sig.removeEventListener("abort", onAbort);
+        } catch {}
+      }
+    };
+
+    if (abortSignals.some((s) => s.aborted)) {
+      queueMicrotask(() => {
+        partial.stopReason = "aborted";
+        partial.errorMessage = "Aborted";
+        const snap = snapshotPartial(partial);
+        stream.push({ type: "error", reason: "aborted", error: snap });
+        stream.end(snap);
+      });
+      return stream;
+    }
+
+    for (const sig of abortSignals) {
+      sig.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const deadlineRemMs = resolveDeadlineMs(options.deadline);
+    if (deadlineRemMs !== null) {
+      if (deadlineRemMs === 0) {
+        onAbort();
+      } else {
+        deadlineTimer = setTimeout(onAbort, deadlineRemMs);
+      }
     }
 
     bridge.onTurn(turnId, (ev) => {
@@ -410,7 +546,7 @@ export default async function agyrsOmpExtension(pi) {
             stream.push({
               type: "thinking_start",
               contentIndex: openIdx,
-              partial: { ...partial, content: [...partial.content] },
+              partial: snapshotPartial(partial),
             });
           }
           partial.content[openIdx].thinking += ev.delta;
@@ -418,7 +554,7 @@ export default async function agyrsOmpExtension(pi) {
             type: "thinking_delta",
             contentIndex: openIdx,
             delta: ev.delta,
-            partial: { ...partial, content: [...partial.content] },
+            partial: snapshotPartial(partial),
           });
           break;
         }
@@ -432,7 +568,7 @@ export default async function agyrsOmpExtension(pi) {
             stream.push({
               type: "text_start",
               contentIndex: openIdx,
-              partial: { ...partial, content: [...partial.content] },
+              partial: snapshotPartial(partial),
             });
           }
           partial.content[openIdx].text += ev.delta;
@@ -440,7 +576,7 @@ export default async function agyrsOmpExtension(pi) {
             type: "text_delta",
             contentIndex: openIdx,
             delta: ev.delta,
-            partial: { ...partial, content: [...partial.content] },
+            partial: snapshotPartial(partial),
           });
           break;
         }
@@ -454,7 +590,7 @@ export default async function agyrsOmpExtension(pi) {
           stream.push({
             type: "toolcall_start",
             contentIndex: idx,
-            partial: { ...partial, content: [...partial.content] },
+            partial: snapshotPartial(partial),
           });
           const serialized = JSON.stringify(args);
           partial.content[idx] = tc;
@@ -462,18 +598,18 @@ export default async function agyrsOmpExtension(pi) {
             type: "toolcall_delta",
             contentIndex: idx,
             delta: serialized,
-            partial: { ...partial, content: [...partial.content] },
+            partial: snapshotPartial(partial),
           });
           stream.push({
             type: "toolcall_end",
             contentIndex: idx,
             toolCall: tc,
-            partial: { ...partial, content: [...partial.content] },
+            partial: snapshotPartial(partial),
           });
           break;
         }
         case "usage": {
-          partial.usage = mapUsage(ev.usage);
+          // Live preview only; final accurate delta arrives on `done`.
           break;
         }
         case "done": {
@@ -482,7 +618,7 @@ export default async function agyrsOmpExtension(pi) {
           closeOpenBlock();
           partial.usage = mapUsage(ev.usage);
           partial.stopReason = ev.stop_reason || "stop";
-          const finalMsg = { ...partial, content: [...partial.content] };
+          const finalMsg = snapshotPartial(partial);
           stream.push({ type: "done", reason: finalMsg.stopReason, message: finalMsg });
           stream.end(finalMsg);
           cleanup();
@@ -495,7 +631,7 @@ export default async function agyrsOmpExtension(pi) {
           const reason = ev.aborted ? "aborted" : "error";
           partial.stopReason = reason;
           partial.errorMessage = ev.message || "Antigravity ACP error";
-          const errMsg = { ...partial, content: [...partial.content] };
+          const errMsg = snapshotPartial(partial);
           stream.push({ type: "error", reason, error: errMsg });
           stream.end(errMsg);
           cleanup();
@@ -510,32 +646,80 @@ export default async function agyrsOmpExtension(pi) {
       pi.cwd ||
       process.cwd();
 
-    const tools = Array.isArray(context?.tools)
-      ? context.tools.map((t) => ({
+    const hasExplicitSession = Boolean(options.sessionId);
+    const sessionId = hasExplicitSession
+      ? options.sessionId
+      : `ephemeral_${Date.now()}_${turnCounter}`;
+    if (hasExplicitSession) {
+      activeSessionId = sessionId;
+    }
+
+    const rawTools = Array.isArray(context?.tools) ? context.tools : [];
+    const rawSystemPrompt = context?.systemPrompt || null;
+
+    // Delta cache for persistent sessions: skip re-serializing unchanged 1 MB tools / 75 KB prompt.
+    let useCachedTools = false;
+    let useCachedSystemPrompt = false;
+    let toolsPayload = null;
+    let systemPromptPayload = null;
+
+    const toolsSig = buildToolsSignature(rawTools);
+    const sysSig = buildSystemPromptSignature(rawSystemPrompt);
+
+    if (hasExplicitSession) {
+      const prev = sessionIpcCache.get(sessionId);
+      if (prev && prev.toolsSig === toolsSig && prev.toolsRef === rawTools) {
+        useCachedTools = true;
+      } else {
+        toolsPayload = rawTools.map((t) => ({
           name: t.name,
           description: t.description || "",
           parameters: t.parameters || { type: "object", properties: {} },
-        }))
-      : [];
+        }));
+      }
+      if (prev && prev.sysSig === sysSig) {
+        useCachedSystemPrompt = true;
+      } else {
+        systemPromptPayload = rawSystemPrompt;
+      }
+      sessionIpcCache.set(sessionId, { toolsSig, toolsRef: rawTools, sysSig });
+    } else {
+      toolsPayload = rawTools.map((t) => ({
+        name: t.name,
+        description: t.description || "",
+        parameters: t.parameters || { type: "object", properties: {} },
+      }));
+      systemPromptPayload = rawSystemPrompt;
+    }
 
     const turnParams = {
       turnId,
-      sessionId: options.sessionId || "default-omp-session",
+      sessionId,
       modelId: model.id,
       reasoning: options.reasoning || null,
       disableReasoning: Boolean(options.disableReasoning || options.forceReasoningOff),
       cwd: resolvedCwd,
-      systemPrompt: context?.systemPrompt || null,
-      tools,
+      systemPrompt: useCachedSystemPrompt ? null : systemPromptPayload,
+      useCachedSystemPrompt,
+      tools: useCachedTools ? null : toolsPayload,
+      useCachedTools,
+      toolChoice: options.toolChoice ?? null,
+      ephemeral: !hasExplicitSession,
       messages: Array.isArray(context?.messages) ? context.messages : [],
     };
+
+    if (typeof options.onPayload === "function") {
+      try {
+        options.onPayload(turnParams);
+      } catch {}
+    }
 
     bridge.request("start_turn", { params: turnParams }).catch((err) => {
       if (finished) return;
       finished = true;
       partial.stopReason = "error";
       partial.errorMessage = String(err?.message || err);
-      const errMsg = { ...partial, content: [...partial.content] };
+      const errMsg = snapshotPartial(partial);
       stream.push({ type: "error", reason: "error", error: errMsg });
       stream.end(errMsg);
       cleanup();
@@ -554,23 +738,25 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  // Register cached models synchronously at t=0ms so OMP's --model / model picker
-  // sees every Antigravity model immediately; lazily spawn the Rust sidecar on demand
-  // (or via init if no cache exists yet).
+  // Register cached models synchronously at t=0ms; if cache is absent, probe `init` and ALWAYS
+  // fall back to default models rather than returning early (so `/agyrs` and tools always register).
   const cachedModels = loadCachedModelsSync();
   if (cachedModels && cachedModels.length > 0) {
     registerWithModels(cachedModels);
   } else {
     try {
       const initInfo = await bridge.request("init");
-      registerWithModels(initInfo.models || []);
+      const discovered = Array.isArray(initInfo?.models) && initInfo.models.length > 0
+        ? initInfo.models
+        : FALLBACK_MODELS.map(normalizeCachedModel);
+      registerWithModels(discovered);
     } catch (err) {
-      pi.logger?.warn?.(`[agyrs-omp] failed to start Rust bridge: ${err?.message || err}`);
-      return;
+      pi.logger?.warn?.(`[agyrs-omp] failed to start Rust bridge during init: ${err?.message || err}`);
+      registerWithModels(FALLBACK_MODELS.map(normalizeCachedModel));
     }
   }
 
-  // Register Nano Banana 3 image generation tool (usable by ANY model in OMP!)
+  // Register Nano Banana image generation tool (usable by ANY model in OMP)
   const T = pi.typebox?.Type;
   if (T && typeof pi.registerTool === "function") {
     pi.registerTool({
@@ -604,19 +790,36 @@ export default async function agyrsOmpExtension(pi) {
           })
         ),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const cwd = ctx?.cwd || pi.cwd || process.cwd();
-        const res = await bridge.request("generate_image", {
-          params: {
-            prompt: params.prompt,
-            outputPath: params.output_path || null,
-            referenceImages: params.reference_images || [],
-            aspectRatio: params.aspect_ratio || null,
-            style: params.style || null,
-            cwd,
-          },
-        });
-        return formatImageToolResult(res);
+        const turnId = `img_${Date.now()}_${++turnCounter}`;
+        const onAbort = () => bridge.notify("cancel_turn", { turnId });
+        if (signal) {
+          if (signal.aborted) {
+            throw new Error("Image generation aborted");
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        try {
+          const res = await bridge.request("generate_image", {
+            turnId,
+            params: {
+              prompt: params.prompt,
+              outputPath: params.output_path || null,
+              referenceImages: params.reference_images || [],
+              aspectRatio: params.aspect_ratio || null,
+              style: params.style || null,
+              cwd,
+            },
+          });
+          return formatImageToolResult(res);
+        } finally {
+          if (signal) {
+            try {
+              signal.removeEventListener("abort", onAbort);
+            } catch {}
+          }
+        }
       },
     });
   }
@@ -642,7 +845,7 @@ export default async function agyrsOmpExtension(pi) {
               [
                 `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
                 `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
-                `Mode: tool=${report.toolMode}, permission=${report.permissionMode} | Active sessions: ${report.activeSessions}`,
+                `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
                 `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
               ].join("\n")
             );
@@ -661,6 +864,7 @@ export default async function agyrsOmpExtension(pi) {
               toolMode,
               ...(permissionMode ? { permissionMode } : {}),
             });
+            sessionIpcCache.clear();
             notify(
               `Updated agyrs-omp config: toolMode=${updated.tool_mode}, permissionMode=${updated.permission_mode}`
             );
@@ -699,14 +903,35 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  // Track active UI context & ensure clean shutdown
-  pi.on("session_start", (_event, ctx) => {
-    latestCtx = ctx || latestCtx;
-  });
-  pi.on("agent_start", (_event, ctx) => {
-    latestCtx = ctx || latestCtx;
-  });
-  pi.on("session_shutdown", async () => {
-    await bridge.shutdown();
-  });
+  const closeTrackedSession = () => {
+    if (activeSessionId) {
+      sessionIpcCache.delete(activeSessionId);
+      bridge.notify("close_session", { sessionId: activeSessionId });
+      activeSessionId = null;
+    }
+  };
+
+  // Track active UI context, pre-warm ACP when using Antigravity, and clean up sessions cleanly.
+  if (typeof pi.on === "function") {
+    pi.on("session_start", (_event, ctx) => {
+      latestCtx = ctx || latestCtx;
+      const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
+      if (activeProvider === PROVIDER_ID) {
+        bridge.request("warmup").catch(() => {});
+      }
+    });
+    pi.on("agent_start", (_event, ctx) => {
+      latestCtx = ctx || latestCtx;
+    });
+    pi.on("session_switch", () => {
+      closeTrackedSession();
+    });
+    pi.on("session_compact", () => {
+      closeTrackedSession();
+    });
+    pi.on("session_shutdown", async () => {
+      closeTrackedSession();
+      await bridge.shutdown();
+    });
+  }
 }

@@ -1,6 +1,10 @@
+use crate::acp::protocol::SessionNewResult;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROVIDER_ID: &str = "antigravity-acp";
@@ -17,16 +21,53 @@ pub enum ToolMode {
     NativeAcp,
 }
 
+impl FromStr for ToolMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bridged" => Ok(Self::Bridged),
+            "native-acp" | "native" => Ok(Self::NativeAcp),
+            other => anyhow::bail!("Invalid toolMode '{other}'; expected 'bridged' or 'native-acp'"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
-    /// Ask OMP UI before approving native ACP tools (bridged `omp_*` tools are always approved by OMP itself).
+    /// Ask OMP UI before approving native ACP tools (bridged OMP tools are approved by OMP itself).
     #[default]
     Default,
     /// Auto-approve read & file-edit tools in native-acp mode; ask before shell/destructive tools.
     AutoEdit,
     /// Auto-approve all ACP tool permission requests in native-acp mode.
     Yolo,
+}
+
+impl FromStr for PermissionMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "auto-edit" | "accept-edits" => Ok(Self::AutoEdit),
+            "yolo" => Ok(Self::Yolo),
+            other => anyhow::bail!(
+                "Invalid permissionMode '{other}'; expected 'default', 'auto-edit', or 'yolo'"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardProfile {
+    /// Bridged OMP mode: hard-block all native Antigravity tools via PreToolUse hook.
+    Bridged,
+    /// Native ACP mode: clean isolated gemini-dir without blocking native tools.
+    NativeAcp,
+    /// Nano Banana runner: allow only `image-generator` subagent + force_ask on `read_file`.
+    ImageRunner,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +83,8 @@ pub struct PluginConfig {
     pub image_effort: String,
     pub sandbox: bool,
     pub disable_telemetry: bool,
+    pub isolate_gemini_dir: bool,
+    pub include_default_customizations: bool,
     pub extra_args: Vec<String>,
 }
 
@@ -52,12 +95,14 @@ impl Default for PluginConfig {
             app_data_dir: Some(DEFAULT_APP_DATA_DIR.to_string()),
             tool_mode: ToolMode::Bridged,
             permission_mode: PermissionMode::Default,
-            batch_coalesce_ms: 60,
+            batch_coalesce_ms: 20,
             tool_call_timeout_secs: 600,
             image_model: "gemini-4-hydrogen".to_string(),
             image_effort: "low".to_string(),
             sandbox: false,
             disable_telemetry: true,
+            isolate_gemini_dir: true,
+            include_default_customizations: false,
             extra_args: Vec::new(),
         }
     }
@@ -111,6 +156,71 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Prepare an isolated `--gemini-dir` under `state_dir()` so `agy acp` does not load unrelated
+/// user Antigravity MCP servers/skills/rules and installs our compiled Rust `PreToolUse` guard
+/// hook for 100% tool-exclusivity enforcement (including read-only native tools like `read_file`).
+pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
+    let subdir = match profile {
+        GuardProfile::Bridged => "agy-gemini-bridged",
+        GuardProfile::NativeAcp => "agy-gemini-native",
+        GuardProfile::ImageRunner => "agy-gemini-image",
+    };
+    let root = state_dir().join(subdir);
+    let config_dir = root.join("config");
+    std::fs::create_dir_all(&config_dir)
+        .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
+
+    let hooks_path = config_dir.join("hooks.json");
+    match profile {
+        GuardProfile::NativeAcp => {
+            if hooks_path.exists() {
+                let _ = std::fs::remove_file(&hooks_path);
+            }
+        }
+        GuardProfile::Bridged | GuardProfile::ImageRunner => {
+            let exe = std::env::current_exe().context("failed to resolve agyrs-omp executable path")?;
+            let mode_arg = match profile {
+                GuardProfile::Bridged => "bridged",
+                GuardProfile::ImageRunner => "image",
+                GuardProfile::NativeAcp => unreachable!(),
+            };
+            let quoted_exe = shell_single_quote(&exe.display().to_string());
+            let cmd = format!("{quoted_exe} hook-guard --mode {mode_arg}");
+            let hooks_doc = json!({
+                "agyrs-omp-tool-guard": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": cmd,
+                                    "timeout": 5
+                                }
+                            ]
+                        }
+                    ]
+                }
+            });
+            let body = serde_json::to_string_pretty(&hooks_doc)?;
+            let needs_write = std::fs::read_to_string(&hooks_path)
+                .map(|existing| existing != body)
+                .unwrap_or(true);
+            if needs_write {
+                std::fs::write(&hooks_path, body).with_context(|| {
+                    format!("failed to write PreToolUse hooks at {}", hooks_path.display())
+                })?;
+            }
+        }
+    }
+
+    Ok(root)
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 impl PluginConfig {
     pub fn load() -> Self {
         let path = config_path();
@@ -124,18 +234,18 @@ impl PluginConfig {
             }
         }
         if let Ok(mode) = std::env::var("AGYRS_OMP_TOOL_MODE") {
-            match mode.trim().to_ascii_lowercase().as_str() {
-                "bridged" => cfg.tool_mode = ToolMode::Bridged,
-                "native-acp" | "native" => cfg.tool_mode = ToolMode::NativeAcp,
-                _ => {}
+            if let Ok(parsed) = ToolMode::from_str(&mode) {
+                cfg.tool_mode = parsed;
             }
         }
         if let Ok(pmode) = std::env::var("AGYRS_OMP_PERMISSION_MODE") {
-            match pmode.trim().to_ascii_lowercase().as_str() {
-                "default" => cfg.permission_mode = PermissionMode::Default,
-                "auto-edit" | "accept-edits" => cfg.permission_mode = PermissionMode::AutoEdit,
-                "yolo" => cfg.permission_mode = PermissionMode::Yolo,
-                _ => {}
+            if let Ok(parsed) = PermissionMode::from_str(&pmode) {
+                cfg.permission_mode = parsed;
+            }
+        }
+        if let Ok(val) = std::env::var("AGYRS_OMP_ISOLATE_GEMINI_DIR") {
+            if let Some(b) = parse_env_bool(&val) {
+                cfg.isolate_gemini_dir = b;
             }
         }
         cfg
@@ -168,11 +278,7 @@ impl PluginConfig {
             }
         }
         if let Some(home) = dirs::home_dir() {
-            for rel in [
-                ".local/bin/agy",
-                ".antigravity/bin/agy",
-                "bin/agy",
-            ] {
+            for rel in [".local/bin/agy", ".antigravity/bin/agy", "bin/agy"] {
                 let candidate = home.join(rel);
                 if is_executable(&candidate) {
                     return Ok(candidate);
@@ -182,6 +288,21 @@ impl PluginConfig {
         anyhow::bail!(
             "Could not find `agy` binary in PATH or ~/.local/bin/agy. Set AGYRS_OMP_AGY_BIN or install Antigravity CLI."
         )
+    }
+
+    pub fn guard_profile(&self) -> GuardProfile {
+        match self.tool_mode {
+            ToolMode::Bridged => GuardProfile::Bridged,
+            ToolMode::NativeAcp => GuardProfile::NativeAcp,
+        }
+    }
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -202,7 +323,11 @@ fn is_executable(path: &Path) -> bool {
 impl ModelsCache {
     pub fn load() -> Option<Self> {
         let raw = std::fs::read_to_string(models_cache_path()).ok()?;
-        serde_json::from_str(&raw).ok()
+        let parsed: Self = serde_json::from_str(&raw).ok()?;
+        if parsed.schema_version != 1 {
+            return None;
+        }
+        Some(parsed)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -259,14 +384,179 @@ pub fn infer_context_and_max_tokens(model_id: &str) -> (u64, u64) {
     }
 }
 
+/// Build a `ModelsCache` from a live `session/new` probe response.
+pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String>) -> ModelsCache {
+    let effort_order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+    let mut efforts_by_base: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current_default_by_base: HashMap<String, String> = HashMap::new();
+
+    if let Some(ref models_info) = session.models {
+        if let Some(ref current_id) = models_info.current_model_id {
+            for eff in effort_order {
+                let suffix = format!("-{eff}");
+                if let Some(base) = current_id.strip_suffix(&suffix) {
+                    current_default_by_base.insert(base.to_string(), eff.to_string());
+                    break;
+                }
+            }
+        }
+        for m in &models_info.available_models {
+            for eff in effort_order {
+                let suffix = format!("-{eff}");
+                if let Some(base) = m.model_id.strip_suffix(&suffix) {
+                    let entry = efforts_by_base.entry(base.to_string()).or_default();
+                    if !entry.iter().any(|e| e == eff) {
+                        entry.push(eff.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // If `thought_level` configOption reports a current value for the active model, capture it too.
+    let active_model_base = session
+        .config_options
+        .iter()
+        .find(|c| c.id == "model")
+        .and_then(|c| c.current_value.clone());
+    let active_thought = session
+        .config_options
+        .iter()
+        .find(|c| c.id == "thought_level")
+        .and_then(|c| c.current_value.clone());
+    if let (Some(base), Some(thought)) = (active_model_base, active_thought) {
+        current_default_by_base.entry(base).or_insert(thought);
+    }
+
+    for list in efforts_by_base.values_mut() {
+        list.sort_by_key(|e| {
+            effort_order
+                .iter()
+                .position(|k| k == e)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    let mut discovered = Vec::new();
+
+    if let Some(model_cfg) = session.config_options.iter().find(|c| c.id == "model") {
+        for opt in &model_cfg.options {
+            let (ctx_win, max_tok) = infer_context_and_max_tokens(&opt.value);
+            let efforts = efforts_by_base.remove(&opt.value).unwrap_or_default();
+            let default_effort = current_default_by_base
+                .remove(&opt.value)
+                .filter(|eff| efforts.iter().any(|e| e == eff))
+                .or_else(|| {
+                    if efforts.iter().any(|e| e == "high") {
+                        Some("high".to_string())
+                    } else if efforts.iter().any(|e| e == "medium") {
+                        Some("medium".to_string())
+                    } else {
+                        efforts.last().cloned()
+                    }
+                });
+            discovered.push(DiscoveredModel {
+                id: opt.value.clone(),
+                name: opt.name.clone(),
+                efforts,
+                default_effort,
+                context_window: ctx_win,
+                max_tokens: max_tok,
+                reasoning: true,
+                supports_images: true,
+            });
+        }
+    } else if let Some(ref models_info) = session.models {
+        for m in &models_info.available_models {
+            let (ctx_win, max_tok) = infer_context_and_max_tokens(&m.model_id);
+            discovered.push(DiscoveredModel {
+                id: m.model_id.clone(),
+                name: m.name.clone(),
+                efforts: vec![],
+                default_effort: None,
+                context_window: ctx_win,
+                max_tokens: max_tok,
+                reasoning: true,
+                supports_images: true,
+            });
+        }
+    }
+
+    let tier_name = session
+        .meta
+        .as_ref()
+        .and_then(|m| m.pointer("/antigravity/tier/name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    ModelsCache {
+        schema_version: 1,
+        discovered_at_ms: now_ms(),
+        agy_version,
+        tier_name,
+        models: discovered,
+    }
+}
+
+/// Resolve an OMP thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+/// `auto`, `persistent`, or `None`) onto a valid Antigravity `thought_level` for `model_id`.
+pub fn resolve_effort(
+    models: &[DiscoveredModel],
+    model_id: &str,
+    requested: Option<&str>,
+    disable_reasoning: bool,
+) -> Option<String> {
+    let model = models.iter().find(|m| m.id == model_id);
+    let supported = model.map(|m| m.efforts.as_slice()).unwrap_or(&[]);
+    if supported.is_empty() {
+        return None;
+    }
+    if disable_reasoning {
+        return Some(supported[0].clone());
+    }
+    let req = match requested {
+        Some(r) if !r.trim().is_empty() => r.trim().to_ascii_lowercase(),
+        _ => {
+            return model
+                .and_then(|m| m.default_effort.clone())
+                .or_else(|| supported.last().cloned());
+        }
+    };
+
+    if let Some(exact) = supported.iter().find(|e| *e == &req) {
+        return Some(exact.clone());
+    }
+
+    match req.as_str() {
+        "off" | "none" | "minimal" => Some(supported[0].clone()),
+        "auto" | "persistent" => model
+            .and_then(|m| m.default_effort.clone())
+            .or_else(|| supported.iter().find(|e| *e == "high").cloned())
+            .or_else(|| supported.last().cloned()),
+        "xhigh" | "max" => supported
+            .iter()
+            .find(|e| *e == "xhigh")
+            .or_else(|| supported.iter().find(|e| *e == "high"))
+            .or_else(|| supported.last())
+            .cloned(),
+        _ => supported
+            .iter()
+            .find(|e| *e == "high")
+            .or_else(|| supported.last())
+            .cloned(),
+    }
+}
+
 /// Convert a `DiscoveredModel` into the JSON object shape expected by OMP's `pi.registerProvider`.
 pub fn to_omp_model_json(m: &DiscoveredModel) -> serde_json::Value {
-    let mut obj = serde_json::json!({
+    let mut obj = json!({
         "id": m.id,
         "name": format!("{} (Antigravity ACP)", m.name),
         "api": CUSTOM_API_ID,
         "reasoning": m.reasoning,
-        "input": if m.supports_images { serde_json::json!(["text", "image"]) } else { serde_json::json!(["text"]) },
+        "input": if m.supports_images { json!(["text", "image"]) } else { json!(["text"]) },
         "cost": {
             "input": 0,
             "output": 0,
@@ -277,10 +567,115 @@ pub fn to_omp_model_json(m: &DiscoveredModel) -> serde_json::Value {
         "maxTokens": m.max_tokens
     });
     if !m.efforts.is_empty() {
-        obj["thinking"] = serde_json::json!({
+        obj["thinking"] = json!({
             "mode": "effort",
             "efforts": m.efforts
         });
     }
     obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::protocol::{AvailableModel, ConfigOption, ConfigSelectOption, ModelsInfo};
+
+    #[test]
+    fn mode_from_str_accepts_all_aliases() {
+        assert_eq!(ToolMode::from_str("bridged").unwrap(), ToolMode::Bridged);
+        assert_eq!(ToolMode::from_str("native").unwrap(), ToolMode::NativeAcp);
+        assert_eq!(ToolMode::from_str("native-acp").unwrap(), ToolMode::NativeAcp);
+        assert!(ToolMode::from_str("invalid").is_err());
+
+        assert_eq!(
+            PermissionMode::from_str("accept-edits").unwrap(),
+            PermissionMode::AutoEdit
+        );
+        assert_eq!(
+            PermissionMode::from_str("auto-edit").unwrap(),
+            PermissionMode::AutoEdit
+        );
+        assert_eq!(PermissionMode::from_str("yolo").unwrap(), PermissionMode::Yolo);
+    }
+
+    #[test]
+    fn build_models_cache_uses_current_and_prefers_high_default() {
+        let session = SessionNewResult {
+            session_id: "s1".into(),
+            models: Some(ModelsInfo {
+                current_model_id: Some("gemini-4-neon-high".into()),
+                available_models: vec![
+                    AvailableModel {
+                        model_id: "claude-opus-5-5-low".into(),
+                        name: "Claude Opus (Low)".into(),
+                    },
+                    AvailableModel {
+                        model_id: "claude-opus-5-5-high".into(),
+                        name: "Claude Opus (High)".into(),
+                    },
+                    AvailableModel {
+                        model_id: "gemini-4-neon-low".into(),
+                        name: "Neon (Low)".into(),
+                    },
+                    AvailableModel {
+                        model_id: "gemini-4-neon-high".into(),
+                        name: "Neon (High)".into(),
+                    },
+                ],
+            }),
+            modes: None,
+            config_options: vec![ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: Some("model".into()),
+                kind: Some("select".into()),
+                current_value: Some("gemini-4-neon".into()),
+                options: vec![
+                    ConfigSelectOption {
+                        value: "gemini-4-neon".into(),
+                        name: "Gemini 4 Neon".into(),
+                        description: None,
+                    },
+                    ConfigSelectOption {
+                        value: "claude-opus-5-5".into(),
+                        name: "Claude Opus 5.5".into(),
+                        description: None,
+                    },
+                ],
+            }],
+            meta: None,
+        };
+
+        let cache = build_models_cache(&session, Some("1.5.32".into()));
+        let neon = cache.models.iter().find(|m| m.id == "gemini-4-neon").unwrap();
+        let opus = cache.models.iter().find(|m| m.id == "claude-opus-5-5").unwrap();
+        assert_eq!(neon.default_effort.as_deref(), Some("high"));
+        assert_eq!(opus.default_effort.as_deref(), Some("high"));
+        assert_eq!(neon.efforts, vec!["low", "high"]);
+    }
+
+    #[test]
+    fn resolve_effort_clamps_omp_levels() {
+        let models = default_fallback_models();
+        assert_eq!(
+            resolve_effort(&models, "gemini-4-neon", Some("off"), false).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_effort(&models, "gemini-4-carbon", Some("max"), false).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            resolve_effort(&models, "gemini-4-neon", Some("max"), false).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            resolve_effort(&models, "gemini-4-neon", Some("auto"), false).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            resolve_effort(&models, "gemini-4-neon", Some("high"), true).as_deref(),
+            Some("low")
+        );
+    }
 }

@@ -9,21 +9,24 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 #[derive(Clone)]
 struct ServerState {
     bridges: Arc<RwLock<HashMap<String, Arc<SessionBridge>>>>,
-    tool_timeout: Duration,
+    tool_timeout_secs: Arc<AtomicU64>,
 }
 
 pub struct LoopbackMcpServer {
     addr: SocketAddr,
     bridges: Arc<RwLock<HashMap<String, Arc<SessionBridge>>>>,
-    _task: tokio::task::JoinHandle<()>,
+    tool_timeout_secs: Arc<AtomicU64>,
+    task: JoinHandle<()>,
 }
 
 impl LoopbackMcpServer {
@@ -31,9 +34,10 @@ impl LoopbackMcpServer {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let bridges = Arc::new(RwLock::new(HashMap::new()));
+        let timeout_atomic = Arc::new(AtomicU64::new(tool_timeout_secs.max(10)));
         let state = ServerState {
             bridges: Arc::clone(&bridges),
-            tool_timeout: Duration::from_secs(tool_timeout_secs.max(10)),
+            tool_timeout_secs: Arc::clone(&timeout_atomic),
         };
 
         let app = Router::new()
@@ -54,8 +58,14 @@ impl LoopbackMcpServer {
         Ok(Self {
             addr,
             bridges,
-            _task: task,
+            tool_timeout_secs: timeout_atomic,
+            task,
         })
+    }
+
+    pub fn set_tool_timeout_secs(&self, secs: u64) {
+        self.tool_timeout_secs
+            .store(secs.max(10), Ordering::Relaxed);
     }
 
     pub fn url_for(&self, bridge_id: &str) -> String {
@@ -71,8 +81,14 @@ impl LoopbackMcpServer {
 
     pub async fn unregister(&self, bridge_id: &str) {
         if let Some(b) = self.bridges.write().await.remove(bridge_id) {
-            b.close().await;
+            b.close();
         }
+    }
+}
+
+impl Drop for LoopbackMcpServer {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -154,7 +170,6 @@ async fn handle_mcp_post(
 
     // JSON-RPC notifications (no id) get 202 Accepted per MCP Streamable HTTP spec
     if id.is_none() {
-        debug!(bridge_id = %bridge_id, method = %method, "received MCP notification");
         return StatusCode::ACCEPTED.into_response();
     }
     let id = id.unwrap();
@@ -171,7 +186,7 @@ async fn handle_mcp_post(
                 "result": {
                     "protocolVersion": requested_version,
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": true }
                     },
                     "serverInfo": {
                         "name": "agyrs-omp-bridge",
@@ -188,7 +203,7 @@ async fn handle_mcp_post(
         }))
         .into_response(),
         "tools/list" => {
-            let tools = bridge.list_mcp_tools().await;
+            let tools = bridge.list_mcp_tools();
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -208,11 +223,13 @@ async fn handle_mcp_post(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let timeout = Duration::from_secs(state.tool_timeout_secs.load(Ordering::Relaxed));
 
-            match bridge.enqueue_mcp_call(&tool_name, arguments).await {
-                Ok((_call_id, rx)) => {
-                    match tokio::time::timeout(state.tool_timeout, rx).await {
-                        Ok(Ok(res)) => Json(json!({
+            match bridge.enqueue_mcp_call(&tool_name, arguments) {
+                Ok((mut lease, rx)) => match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(res)) => {
+                        lease.disarm();
+                        Json(json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
@@ -220,8 +237,11 @@ async fn handle_mcp_post(
                                 "isError": res.is_error
                             }
                         }))
-                        .into_response(),
-                        Ok(Err(_)) => Json(json!({
+                        .into_response()
+                    }
+                    Ok(Err(_)) => {
+                        // Dropping `lease` guarantees eviction if still present
+                        Json(json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
@@ -229,8 +249,11 @@ async fn handle_mcp_post(
                                 "isError": true
                             }
                         }))
-                        .into_response(),
-                        Err(_) => Json(json!({
+                        .into_response()
+                    }
+                    Err(_) => {
+                        // Dropping `lease` immediately evicts the timed-out pending entry
+                        Json(json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
@@ -238,9 +261,9 @@ async fn handle_mcp_post(
                                 "isError": true
                             }
                         }))
-                        .into_response(),
+                        .into_response()
                     }
-                }
+                },
                 Err(err_msg) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -290,7 +313,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // Authorized tools/list -> returns omp_echo
+        // Authorized tools/list -> returns direct name `echo`
         let list_res: Value = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", bridge.bearer_token))
@@ -301,24 +324,22 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(list_res["result"]["tools"][0]["name"], "omp_echo");
+        assert_eq!(list_res["result"]["tools"][0]["name"], "echo");
 
         // tools/call pauses until bridge resolves it
         let bridge_clone = Arc::clone(&bridge);
         let resolver = tokio::spawn(async move {
-            bridge_clone.call_notify.notified().await;
-            let calls = bridge_clone.take_unemitted_calls().await;
+            bridge_clone.wait_until_unemitted().await;
+            let calls = bridge_clone.take_unemitted_calls();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].omp_name, "echo");
-            bridge_clone
-                .resolve_tool_result(
-                    &calls[0].id,
-                    McpToolResult {
-                        content: vec![json!({"type": "text", "text": "PONG"})],
-                        is_error: false,
-                    },
-                )
-                .await;
+            bridge_clone.resolve_tool_result(
+                &calls[0].id,
+                McpToolResult {
+                    content: vec![json!({"type": "text", "text": "PONG"})],
+                    is_error: false,
+                },
+            );
         });
 
         let call_res: Value = client
@@ -328,7 +349,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "omp_echo", "arguments": { "msg": "ping" } }
+                "params": { "name": "echo", "arguments": { "msg": "ping" } }
             }))
             .send()
             .await

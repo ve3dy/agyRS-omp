@@ -6,8 +6,9 @@ Mirrors: [GitHub](https://github.com/ve3dy/agyRS-omp) · [GitLab](https://gitlab
 
 ## What it does
 
-- Lets OMP use Google Antigravity models through `agy acp --stdio`.
-- Runs OMP's tools (read, edit, bash, grep, etc.) inside Antigravity turns through a local authenticated MCP bridge.
+- Lets OMP use Google Antigravity models through `agy acp --stdio` with accurate per-step token & cache counters.
+- Runs OMP's tools exclusively (read, edit, bash, grep, LSP, AST, subagents, MCP, etc.) inside Antigravity turns via a local authenticated MCP bridge and a fast Rust `PreToolUse` hook guard that blocks native Antigravity tools.
+- Isolates `agy acp` from user Antigravity customizations (`--include-default-customizations=false` + dedicated `--gemini-dir`) for faster boot and lower baseline token overhead.
 - Adds the `antigravity_generate_image` tool and `/agyrs image` for Nano Banana image generation.
 - Discovers available models and thinking effort levels from `agy acp`.
 
@@ -82,12 +83,12 @@ It runs Antigravity's `image-generator` subagent and returns saved file paths pl
 
 ## Modes
 
-- `bridged` (default): OMP tools are used for all file and shell work; Antigravity's built-in workspace tools are denied.
+- `bridged` (default): OMP tools are used exclusively for all workspace, shell, search, subagent, and extension work. `agyrs-omp` runs `agy acp` in an isolated `--gemini-dir` (`--include-default-customizations=false`) with a fast Rust `PreToolUse` hook (`agyrs-omp hook-guard`) that hard-blocks every native Antigravity tool (including read-only tools like `read_file`).
 - `native-acp`: Antigravity uses its own tools. `permission_mode` can be `default`, `auto-edit`, or `yolo`.
 
 ## Configuration
 
-State is stored in `~/.omp/agent/agyrs-omp/` (`config.json` and `models-cache.json`). Set `AGYRS_OMP_STATE_DIR` to override it.
+State is stored in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, and isolated `agy-gemini-*` dirs). Set `AGYRS_OMP_STATE_DIR` to override it.
 
 `config.json` fields (snake_case; missing fields use defaults):
 
@@ -97,26 +98,29 @@ State is stored in `~/.omp/agent/agyrs-omp/` (`config.json` and `models-cache.js
 | `app_data_dir` | `"antigravity-cli"` | Passed as `--app_data_dir` to `agy acp` |
 | `tool_mode` | `"bridged"` | `"bridged"` or `"native-acp"` |
 | `permission_mode` | `"default"` | `"default"`, `"auto-edit"`, or `"yolo"` |
-| `batch_coalesce_ms` | `60` | Tool-call batching window (10–500 ms) |
+| `batch_coalesce_ms` | `20` | Tool-call batching window (5–500 ms) |
 | `tool_call_timeout_secs` | `600` | Bridged tool timeout (minimum 10 s) |
 | `image_model` | `"gemini-4-hydrogen"` | Dispatcher model for images |
 | `image_effort` | `"low"` | Effort for images |
 | `sandbox` | `false` | Pass `--sandbox` to `agy acp` |
 | `disable_telemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |
+| `isolate_gemini_dir` | `true` | Isolate `--gemini-dir` & enforce `PreToolUse` hook-guard |
+| `include_default_customizations` | `false` | Pass `--include-default-customizations=false` for faster boot & fewer baseline tokens |
 | `extra_args` | `[]` | Extra arguments for `agy acp` |
 
-Environment variables: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
+Environment variables: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
 
 ## Notes
 
-- The local MCP bridge listens only on `127.0.0.1` and uses a random per-session token.
-- `src/runtime.rs` rewrites OMP's default identity phrase before sending it to `agy acp`. Without this, Google's consumer OAuth endpoint returns HTTP 429 and `agy acp` retries forever. If requests hang again, check `~/.gemini/antigravity-cli/log/acp-server-*.log` or use `gemini-api-key` / `agent-platform` auth.
+- The local MCP bridge listens only on `127.0.0.1` and uses a random per-session bearer token.
+- `src/sync.rs` rewrites OMP's default identity phrase before sending it to `agy acp`. Without this, Google's consumer OAuth endpoint returns HTTP 429 and `agy acp` retries forever. If requests hang again, check `~/.omp/agent/agyrs-omp/agy-gemini-bridged/antigravity-cli/log/acp-server-*.log` or use `gemini-api-key` / `agent-platform` auth.
+- Token counters report exact non-overlapping per-step deltas (no cumulative multi-counting across tool rounds and no `thoughtTokens` double-counting).
 - For debug logs, run: `AGYRS_OMP_DEBUG=1 AGYRS_OMP_LOG=debug omp -e ./plugin/index.js --model antigravity-acp/gemini-4-neon`.
 - Restart any open OMP session after rebuilding the Rust binary.
 
 ## Development
 
 ```bash
-cargo test
+npm test
 cargo build --release
 ```

@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use tokio::sync::{Mutex, Notify, oneshot};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,8 +36,6 @@ pub struct McpToolResult {
 pub struct EmittedToolCall {
     pub id: String,
     pub omp_name: String,
-    #[allow(dead_code)]
-    pub mcp_name: String,
     pub arguments: Value,
 }
 
@@ -53,11 +53,36 @@ struct BridgeInner {
     closed: bool,
 }
 
+/// RAII lease returned by `SessionBridge::enqueue_mcp_call`.
+/// If dropped without being disarmed (e.g., on HTTP timeout or client disconnect), it synchronously
+/// evicts the orphaned `PendingEntry` so stale call IDs can never corrupt future turn resumption.
+pub struct CallLease {
+    bridge: Arc<SessionBridge>,
+    call_id: String,
+    armed: bool,
+}
+
+impl CallLease {
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CallLease {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bridge.evict_pending(&self.call_id);
+        }
+    }
+}
+
+/// Deep in-process tool call bridge between the loopback HTTP MCP server and the ACP turn driver.
+/// Hides synchronization primitives (`Notify`, pending state) and enforces timeout cleanup via `CallLease`.
 pub struct SessionBridge {
     pub bridge_id: String,
     pub bearer_token: String,
     inner: Mutex<BridgeInner>,
-    pub call_notify: Arc<Notify>,
+    call_notify: Notify,
 }
 
 impl SessionBridge {
@@ -76,35 +101,39 @@ impl SessionBridge {
                 pending: Vec::new(),
                 closed: false,
             }),
-            call_notify: Arc::new(Notify::new()),
+            call_notify: Notify::new(),
         })
     }
 
-    #[allow(dead_code)]
-    pub async fn update_tools(&self, omp_tools: &[OmpToolDef]) {
-        let (tools, mcp_to_omp, omp_to_mcp) = build_mcp_tool_table(omp_tools);
-        let mut inner = self.inner.lock().await;
-        inner.tools = tools;
-        inner.mcp_to_omp = mcp_to_omp;
-        inner.omp_to_mcp = omp_to_mcp;
+    pub fn list_mcp_tools(&self) -> Vec<McpToolDef> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tools
+            .clone()
     }
 
-    pub async fn list_mcp_tools(&self) -> Vec<McpToolDef> {
-        self.inner.lock().await.tools.clone()
-    }
-
-    pub async fn omp_to_mcp_map(&self) -> HashMap<String, String> {
-        self.inner.lock().await.omp_to_mcp.clone()
+    /// Return only tools whose sanitized MCP name differs from their original OMP name.
+    pub fn renamed_tools(&self) -> Vec<(String, String)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pairs: Vec<(String, String)> = inner
+            .omp_to_mcp
+            .iter()
+            .filter(|(omp, mcp)| omp != mcp)
+            .map(|(omp, mcp)| (omp.clone(), mcp.clone()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
     }
 
     /// Called by the HTTP MCP server when `agy acp` invokes `tools/call`.
-    /// Registers the pending call and returns a receiver that resolves once OMP executes the tool.
-    pub async fn enqueue_mcp_call(
-        &self,
+    /// Registers the pending call and returns an RAII `CallLease` plus result receiver.
+    pub fn enqueue_mcp_call(
+        self: &Arc<Self>,
         mcp_name: &str,
         arguments: Value,
-    ) -> Result<(String, oneshot::Receiver<McpToolResult>), String> {
-        let mut inner = self.inner.lock().await;
+    ) -> Result<(CallLease, oneshot::Receiver<McpToolResult>), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
             return Err("OMP bridge session is closed".to_string());
         }
@@ -112,6 +141,12 @@ impl SessionBridge {
             .mcp_to_omp
             .get(mcp_name)
             .cloned()
+            .or_else(|| {
+                // Backward-compatible fallback if model still prepends `omp_`
+                mcp_name
+                    .strip_prefix("omp_")
+                    .and_then(|stripped| inner.mcp_to_omp.get(stripped).cloned())
+            })
             .ok_or_else(|| format!("Unknown bridged OMP tool: {mcp_name}"))?;
 
         let call_id = format!("agyrs_tc_{}", Uuid::new_v4().simple());
@@ -120,26 +155,52 @@ impl SessionBridge {
             call: EmittedToolCall {
                 id: call_id.clone(),
                 omp_name,
-                mcp_name: mcp_name.to_string(),
                 arguments: normalize_arguments(arguments),
             },
             emitted: false,
             responder: Some(tx),
         });
         drop(inner);
-        self.call_notify.notify_one();
-        Ok((call_id, rx))
+        self.call_notify.notify_waiters();
+
+        let lease = CallLease {
+            bridge: Arc::clone(self),
+            call_id,
+            armed: true,
+        };
+        Ok((lease, rx))
     }
 
-    /// Check if there are any newly arrived tool calls not yet emitted to OMP.
-    pub async fn has_unemitted_calls(&self) -> bool {
-        let inner = self.inner.lock().await;
+    fn evict_pending(&self, call_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = inner.pending.iter().position(|p| p.call.id == call_id) {
+            inner.pending.remove(pos);
+        }
+    }
+
+    /// Race-free wait until at least one un-emitted bridged tool call is queued.
+    /// Uses `Notify::notified().enable()` before checking `pending`, eliminating lost wakeups
+    /// and removing any need for callers to touch `Notify` directly.
+    pub async fn wait_until_unemitted(&self) {
+        loop {
+            let notified = self.call_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_unemitted_calls() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn has_unemitted_calls(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending.iter().any(|p| !p.emitted)
     }
 
-    /// Drain-mark all currently un-emitted tool calls as emitted and return them to yield to OMP.
-    pub async fn take_unemitted_calls(&self) -> Vec<EmittedToolCall> {
-        let mut inner = self.inner.lock().await;
+    /// Mark all currently un-emitted tool calls as emitted and return them to yield to OMP.
+    pub fn take_unemitted_calls(&self) -> Vec<EmittedToolCall> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for entry in &mut inner.pending {
             if !entry.emitted {
@@ -151,9 +212,8 @@ impl SessionBridge {
     }
 
     /// Resolve a paused MCP tool call when OMP returns its `toolResult`.
-    /// Returns true if the call_id matched a pending call.
-    pub async fn resolve_tool_result(&self, call_id: &str, result: McpToolResult) -> bool {
-        let mut inner = self.inner.lock().await;
+    pub fn resolve_tool_result(&self, call_id: &str, result: McpToolResult) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = inner.pending.iter().position(|p| p.call.id == call_id) {
             let mut entry = inner.pending.remove(pos);
             if let Some(tx) = entry.responder.take() {
@@ -165,15 +225,23 @@ impl SessionBridge {
         }
     }
 
-    /// Check whether a given call_id is currently awaiting a result in this bridge.
-    pub async fn has_pending_call_id(&self, call_id: &str) -> bool {
-        let inner = self.inner.lock().await;
+    pub fn has_pending_call_id(&self, call_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending.iter().any(|p| p.call.id == call_id)
     }
 
-    /// Fail all pending tool calls (e.g. on user abort, timeout, or session reset) so `agy acp` unblocks cleanly.
-    pub async fn fail_all_pending(&self, reason: &str) {
-        let mut inner = self.inner.lock().await;
+    #[cfg(test)]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .len()
+    }
+
+    /// Fail all still-pending tool calls (e.g. on user abort, partial-batch steering, or reset).
+    pub fn fail_all_pending(&self, reason: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for mut entry in inner.pending.drain(..) {
             if let Some(tx) = entry.responder.take() {
                 let _ = tx.send(McpToolResult {
@@ -184,8 +252,8 @@ impl SessionBridge {
         }
     }
 
-    pub async fn close(&self) {
-        let mut inner = self.inner.lock().await;
+    pub fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         for mut entry in inner.pending.drain(..) {
             if let Some(tx) = entry.responder.take() {
@@ -198,6 +266,8 @@ impl SessionBridge {
     }
 }
 
+/// Expose OMP tools under their direct sanitized names on MCP server `omp` (e.g. `read`, `bash`,
+/// `edit`, `ast_edit`), eliminating redundant `omp_` renaming friction against OMP's system prompt.
 pub fn build_mcp_tool_table(
     omp_tools: &[OmpToolDef],
 ) -> (
@@ -208,10 +278,10 @@ pub fn build_mcp_tool_table(
     let mut defs = Vec::with_capacity(omp_tools.len());
     let mut mcp_to_omp = HashMap::with_capacity(omp_tools.len());
     let mut omp_to_mcp = HashMap::with_capacity(omp_tools.len());
-    let mut used_names = HashSet::new();
+    let mut used_names = HashSet::with_capacity(omp_tools.len());
 
     for tool in omp_tools {
-        let base = format!("omp_{}", sanitize_tool_name(&tool.name));
+        let base = sanitize_tool_name(&tool.name);
         let mut candidate = base.clone();
         let mut suffix = 2usize;
         while used_names.contains(&candidate) {
@@ -278,23 +348,61 @@ pub fn normalize_input_schema(schema: &Value) -> Value {
     Value::Object(obj)
 }
 
-pub fn fingerprint_tools(omp_tools: &[OmpToolDef]) -> String {
-    let mut parts: Vec<String> = omp_tools
+/// Fast order-independent fingerprint over full tool names, descriptions, and schemas.
+pub fn fingerprint_tools(omp_tools: &[OmpToolDef]) -> u64 {
+    let mut per_tool: Vec<u64> = omp_tools
         .iter()
         .map(|t| {
-            format!(
-                "{}:{}:{}",
-                t.name,
-                t.description.len(),
-                serde_json::to_string(&t.parameters).unwrap_or_default()
-            )
+            let mut h = DefaultHasher::new();
+            t.name.hash(&mut h);
+            t.description.hash(&mut h);
+            hash_json_value(&t.parameters, &mut h);
+            h.finish()
         })
         .collect();
-    parts.sort();
-    parts.join("|")
+    per_tool.sort_unstable();
+    let mut combined = DefaultHasher::new();
+    per_tool.len().hash(&mut combined);
+    for h in per_tool {
+        h.hash(&mut combined);
+    }
+    combined.finish()
 }
 
-/// Convert an OMP `toolResult` content array into MCP `content` blocks (preserving text + images!).
+pub fn hash_json_value(v: &Value, state: &mut impl Hasher) {
+    match v {
+        Value::Null => 0u8.hash(state),
+        Value::Bool(b) => {
+            1u8.hash(state);
+            b.hash(state);
+        }
+        Value::Number(n) => {
+            2u8.hash(state);
+            n.to_string().hash(state);
+        }
+        Value::String(s) => {
+            3u8.hash(state);
+            s.hash(state);
+        }
+        Value::Array(arr) => {
+            4u8.hash(state);
+            arr.len().hash(state);
+            for item in arr {
+                hash_json_value(item, state);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(state);
+            map.len().hash(state);
+            for (k, val) in map {
+                k.hash(state);
+                hash_json_value(val, state);
+            }
+        }
+    }
+}
+
+/// Convert an OMP `toolResult` content array into MCP `content` blocks (preserving text + images).
 pub fn omp_tool_result_to_mcp(content: &Value, is_error: bool) -> McpToolResult {
     let mut blocks = Vec::new();
     match content {
@@ -365,42 +473,34 @@ mod tests {
             },
         ];
         let bridge = SessionBridge::new(&tools);
-        let (id1, rx1) = bridge
-            .enqueue_mcp_call("omp_read", json!({"path": "a.rs"}))
-            .await
+        let (mut l1, rx1) = bridge
+            .enqueue_mcp_call("read", json!({"path": "a.rs"}))
             .unwrap();
-        let (id2, rx2) = bridge
-            .enqueue_mcp_call("omp_ast_edit", json!({"pattern": "foo"}))
-            .await
+        let (mut l2, rx2) = bridge
+            .enqueue_mcp_call("ast_edit", json!({"pattern": "foo"}))
             .unwrap();
 
-        let batch = bridge.take_unemitted_calls().await;
+        let batch = bridge.take_unemitted_calls();
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].omp_name, "read");
         assert_eq!(batch[1].omp_name, "ast_edit");
 
-        assert!(
-            bridge
-                .resolve_tool_result(
-                    &id1,
-                    McpToolResult {
-                        content: vec![json!({"type": "text", "text": "file-a"})],
-                        is_error: false
-                    }
-                )
-                .await
-        );
-        assert!(
-            bridge
-                .resolve_tool_result(
-                    &id2,
-                    McpToolResult {
-                        content: vec![json!({"type": "text", "text": "edited"})],
-                        is_error: false
-                    }
-                )
-                .await
-        );
+        assert!(bridge.resolve_tool_result(
+            &batch[0].id,
+            McpToolResult {
+                content: vec![json!({"type": "text", "text": "file-a"})],
+                is_error: false
+            }
+        ));
+        assert!(bridge.resolve_tool_result(
+            &batch[1].id,
+            McpToolResult {
+                content: vec![json!({"type": "text", "text": "edited"})],
+                is_error: false
+            }
+        ));
+        l1.disarm();
+        l2.disarm();
 
         let r1 = rx1.await.unwrap();
         let r2 = rx2.await.unwrap();
@@ -409,8 +509,32 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_and_dedup_tool_names() {
+    fn dropping_call_lease_evicts_timed_out_pending_entry() {
+        let tools = vec![OmpToolDef {
+            name: "bash".into(),
+            description: "Run bash".into(),
+            parameters: json!({}),
+        }];
+        let bridge = SessionBridge::new(&tools);
+        let (lease, _rx) = bridge.enqueue_mcp_call("bash", json!({"cmd": "sleep 999"})).unwrap();
+        let batch = bridge.take_unemitted_calls();
+        assert_eq!(batch.len(), 1);
+        assert!(bridge.has_pending_call_id(&batch[0].id));
+
+        // Simulate HTTP timeout dropping the lease
+        drop(lease);
+        assert!(!bridge.has_pending_call_id(&batch[0].id));
+        assert_eq!(bridge.pending_count(), 0);
+    }
+
+    #[test]
+    fn direct_naming_and_sanitization_dedup() {
         let tools = vec![
+            OmpToolDef {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: Value::Null,
+            },
             OmpToolDef {
                 name: "mcp:foo.bar".into(),
                 description: "".into(),
@@ -423,10 +547,25 @@ mod tests {
             },
         ];
         let (defs, m2o, _) = build_mcp_tool_table(&tools);
-        assert_eq!(defs.len(), 2);
-        assert_ne!(defs[0].name, defs[1].name);
-        assert_eq!(m2o.get(&defs[0].name).unwrap(), "mcp:foo.bar");
-        assert_eq!(m2o.get(&defs[1].name).unwrap(), "mcp_foo_bar");
+        assert_eq!(defs[0].name, "read");
+        assert_ne!(defs[1].name, defs[2].name);
+        assert_eq!(m2o.get(&defs[1].name).unwrap(), "mcp:foo.bar");
+        assert_eq!(m2o.get(&defs[2].name).unwrap(), "mcp_foo_bar");
         assert_eq!(defs[0].input_schema["type"], "object");
+    }
+
+    #[test]
+    fn fingerprint_detects_same_length_description_edits() {
+        let a = vec![OmpToolDef {
+            name: "read".into(),
+            description: "aaaa".into(),
+            parameters: json!({}),
+        }];
+        let b = vec![OmpToolDef {
+            name: "read".into(),
+            description: "bbbb".into(),
+            parameters: json!({}),
+        }];
+        assert_ne!(fingerprint_tools(&a), fingerprint_tools(&b));
     }
 }

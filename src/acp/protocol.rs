@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
@@ -132,6 +132,30 @@ pub struct PermissionOption {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionOutcome {
+    Selected(String),
+    Cancelled,
+}
+
+impl PermissionOutcome {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Selected(option_id) => json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id
+                }
+            }),
+            Self::Cancelled => json!({
+                "outcome": {
+                    "outcome": "cancelled"
+                }
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpToolCallInfo {
@@ -164,7 +188,7 @@ pub struct PermissionRequestParams {
     pub options: Vec<PermissionOption>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpUsage {
     #[serde(default)]
@@ -181,6 +205,57 @@ pub struct AcpUsage {
     pub total_tokens: u64,
 }
 
+impl AcpUsage {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cached_read_tokens == 0
+            && self.cached_write_tokens == 0
+            && self.thought_tokens == 0
+            && self.total_tokens == 0
+    }
+
+    /// Compute the monotonic delta (`self - prev`) for cumulative ACP `turnUsage` counters.
+    /// Verified empirically against `agy acp`: `output_tokens` already includes `thought_tokens`,
+    /// and `total_tokens = input_tokens + cached_read_tokens + cached_write_tokens + output_tokens`.
+    pub fn saturating_sub(&self, prev: &AcpUsage) -> AcpUsage {
+        let input_tokens = self.input_tokens.saturating_sub(prev.input_tokens);
+        let output_tokens = self.output_tokens.saturating_sub(prev.output_tokens);
+        let cached_read_tokens = self.cached_read_tokens.saturating_sub(prev.cached_read_tokens);
+        let cached_write_tokens = self
+            .cached_write_tokens
+            .saturating_sub(prev.cached_write_tokens);
+        let thought_tokens = self.thought_tokens.saturating_sub(prev.thought_tokens);
+        let computed_total = input_tokens
+            .saturating_add(output_tokens)
+            .saturating_add(cached_read_tokens)
+            .saturating_add(cached_write_tokens);
+        let raw_total = self.total_tokens.saturating_sub(prev.total_tokens);
+        AcpUsage {
+            input_tokens,
+            output_tokens,
+            cached_read_tokens,
+            cached_write_tokens,
+            thought_tokens,
+            total_tokens: raw_total.max(computed_total),
+        }
+    }
+
+    /// Keep the richer counter for each field so a zeroed final `PromptResult::usage` cannot
+    /// clobber a richer `usage_update` snapshot.
+    pub fn max_with(&self, other: &AcpUsage) -> AcpUsage {
+        AcpUsage {
+            input_tokens: self.input_tokens.max(other.input_tokens),
+            output_tokens: self.output_tokens.max(other.output_tokens),
+            cached_read_tokens: self.cached_read_tokens.max(other.cached_read_tokens),
+            cached_write_tokens: self.cached_write_tokens.max(other.cached_write_tokens),
+            thought_tokens: self.thought_tokens.max(other.thought_tokens),
+            total_tokens: self.total_tokens.max(other.total_tokens),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptResult {
@@ -192,7 +267,7 @@ pub struct PromptResult {
     pub meta: Option<Value>,
 }
 
-/// Parsed ACP `session/update` payload variants we care about.
+/// Parsed ACP `session/update` payload variants.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum SessionUpdateEvent {
@@ -227,6 +302,20 @@ pub enum SessionUpdateEvent {
         kind: String,
         raw: Value,
     },
+}
+
+impl SessionUpdateEvent {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::AgentMessageChunk { session_id, .. }
+            | Self::AgentThoughtChunk { session_id, .. }
+            | Self::ToolCall { session_id, .. }
+            | Self::ToolCallUpdate { session_id, .. }
+            | Self::UsageUpdate { session_id, .. }
+            | Self::ConfigOptionUpdate { session_id, .. }
+            | Self::Other { session_id, .. } => session_id,
+        }
+    }
 }
 
 pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
@@ -291,4 +380,42 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
         return Some(t.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_delta_matches_exact_step_accounting() {
+        // Empirical values observed from live `agy acp` 2-step turn:
+        let step1 = AcpUsage {
+            input_tokens: 18_815,
+            output_tokens: 80,
+            cached_read_tokens: 0,
+            cached_write_tokens: 0,
+            thought_tokens: 46,
+            total_tokens: 18_895,
+        };
+        let step2_cum = AcpUsage {
+            input_tokens: 21_730,
+            output_tokens: 152,
+            cached_read_tokens: 16_350,
+            cached_write_tokens: 0,
+            thought_tokens: 77,
+            total_tokens: 38_232,
+        };
+
+        let d1 = step1.saturating_sub(&AcpUsage::default());
+        assert_eq!(d1, step1);
+
+        let d2 = step2_cum.saturating_sub(&step1);
+        assert_eq!(d2.input_tokens, 2_915);
+        assert_eq!(d2.output_tokens, 72);
+        assert_eq!(d2.cached_read_tokens, 16_350);
+        assert_eq!(d2.thought_tokens, 31);
+        // Context window size == input + cacheRead + output == 19,337 (exact match to `used`!)
+        assert_eq!(d2.total_tokens, 19_337);
+        assert_eq!(d1.total_tokens + d2.total_tokens, step2_cum.total_tokens);
+    }
 }

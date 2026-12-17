@@ -1,9 +1,7 @@
-use crate::acp::client::{AcpClient, decode_update};
-use crate::acp::protocol::{JsonRpcError, PermissionRequestParams, SessionUpdateEvent};
-use crate::config::PluginConfig;
-use crate::permissions::{
-    is_nano_banana_subagent_call, permission_response_json, pick_allow_option, pick_deny_option,
-};
+use crate::acp::client::{AcpBackend, PermissionHandler, StdioAcpBackend};
+use crate::acp::protocol::SessionUpdateEvent;
+use crate::config::{GuardProfile, PluginConfig};
+use crate::permissions::{PermissionPolicy, decision_to_outcome_no_prompt};
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -11,7 +9,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -50,6 +48,7 @@ pub struct ImageGenResponse {
 pub async fn run_nano_banana(
     config: &PluginConfig,
     req: &ImageGenRequest,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<ImageGenResponse> {
     let cwd = req
         .cwd
@@ -57,79 +56,43 @@ pub async fn run_nano_banana(
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let allowed_refs: Arc<HashSet<String>> = Arc::new(
-        req.reference_images
-            .iter()
-            .map(|p| resolve_path(&cwd, p).display().to_string())
-            .collect(),
-    );
+    let allowed_refs: HashSet<PathBuf> = req
+        .reference_images
+        .iter()
+        .map(|p| resolve_path(&cwd, p))
+        .collect();
 
-    let handler: crate::acp::rpc::IncomingRequestHandler = Arc::new(move |method, params| {
-        let allowed_refs = Arc::clone(&allowed_refs);
-        Box::pin(async move {
-            if method != "session/request_permission" {
-                return Err(JsonRpcError {
-                    code: -32601,
-                    message: format!("Unsupported client method in image runner: {method}"),
-                    data: None,
-                });
-            }
-            let parsed: PermissionRequestParams =
-                serde_json::from_value(params).map_err(|e| JsonRpcError {
-                    code: -32602,
-                    message: format!("Invalid permission request: {e}"),
-                    data: None,
-                })?;
-
-            let allow_id = pick_allow_option(&parsed.options);
-            let deny_id = pick_deny_option(&parsed.options);
-
-            let permitted = if is_nano_banana_subagent_call(&parsed.tool_call) {
-                true
-            } else if parsed.tool_call.name == "read_file" {
-                let target = parsed
-                    .tool_call
-                    .args
-                    .get("Path")
-                    .or_else(|| parsed.tool_call.args.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                allowed_refs.contains(target)
-            } else {
-                false
-            };
-
-            if permitted {
-                Ok(permission_response_json(&allow_id))
-            } else {
-                Ok(permission_response_json(&deny_id))
-            }
-        })
+    let policy = Arc::new(PermissionPolicy::ImageRunner { allowed_refs });
+    let perm_handler: PermissionHandler = Arc::new(move |params| {
+        let policy = Arc::clone(&policy);
+        Box::pin(async move { decision_to_outcome_no_prompt(policy.evaluate(&params)) })
     });
 
-    let client = AcpClient::connect(config, Some(handler)).await?;
-    let res = execute_image_session(&client, config, req, &cwd).await;
-    client.shutdown().await;
+    let backend =
+        StdioAcpBackend::connect(config, GuardProfile::ImageRunner, Some(perm_handler)).await?;
+    let res = execute_image_session(backend.as_ref(), config, req, &cwd, cancel_rx).await;
+    backend.shutdown().await;
     res
 }
 
 async fn execute_image_session(
-    client: &Arc<AcpClient>,
+    backend: &dyn AcpBackend,
     config: &PluginConfig,
     req: &ImageGenRequest,
     cwd: &Path,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<ImageGenResponse> {
     let sys_append = "You are acting purely as an image-generation dispatcher. \
 Immediately invoke `invoke_subagent` with TypeName=\"image-generator\" and Role=\"Image Generator\". \
 Do not run shell commands or edit files. After the subagent completes, reply with the exact absolute file path(s) of the generated image(s), one per line.";
 
-    let session = client.session_new(cwd, vec![], Some(sys_append)).await?;
+    let session = backend.session_new(cwd, vec![], Some(sys_append)).await?;
     let sid = session.session_id.clone();
 
-    let _ = client
+    let _ = backend
         .session_set_config_option(&sid, "model", &config.image_model)
         .await;
-    let _ = client
+    let _ = backend
         .session_set_config_option(&sid, "thought_level", &config.image_effort)
         .await;
 
@@ -156,44 +119,57 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
     }
     brief.push_str("\nReturn every saved absolute file path returned by image-generator verbatim.");
 
-    let mut sub = client.subscribe_updates();
-    let sid_for_task = sid.clone();
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let mut stream = backend.start_prompt(sid.clone(), vec![json!({ "type": "text", "text": brief })]);
+    let mut message_text = String::new();
+    let mut tool_blobs = Vec::<String>::new();
+    let mut updates_closed = false;
 
-    let collector = tokio::spawn(async move {
-        let mut message_text = String::new();
-        let mut tool_blobs = Vec::<String>::new();
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => {
-                    // Drain any already-queued notifications before exiting
-                    while let Ok(notif) = sub.try_recv() {
-                        collect_event(notif, &sid_for_task, &mut message_text, &mut tool_blobs);
+    let prompt_outcome: Result<()> = loop {
+        tokio::select! {
+            biased;
+
+            _ = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        while rx.changed().await.is_ok() {
+                            if *rx.borrow() {
+                                return;
+                            }
+                        }
+                        std::future::pending::<()>().await;
                     }
-                    break;
+                    None => std::future::pending::<()>().await,
                 }
-                recv = sub.recv() => {
-                    match recv {
-                        Ok(notif) => collect_event(notif, &sid_for_task, &mut message_text, &mut tool_blobs),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
+            } => {
+                let _ = backend.session_cancel(&sid);
+                break Err(anyhow::anyhow!("Image generation aborted"));
+            }
+
+            maybe_ev = stream.updates_rx.recv(), if !updates_closed => {
+                match maybe_ev {
+                    Some(ev) => collect_event(ev, &mut message_text, &mut tool_blobs),
+                    None => updates_closed = true,
                 }
             }
+
+            done_res = &mut stream.done_rx => {
+                while let Ok(ev) = stream.updates_rx.try_recv() {
+                    collect_event(ev, &mut message_text, &mut tool_blobs);
+                }
+                break match done_res {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                    Err(_) => Err(anyhow::anyhow!("ACP image prompt worker terminated unexpectedly")),
+                };
+            }
         }
-        (message_text, tool_blobs)
-    });
+    };
 
-    let prompt_result = client
-        .session_prompt(&sid, vec![json!({ "type": "text", "text": brief })])
-        .await;
-
-    let _ = client.session_close(&sid).await;
-    let _ = stop_tx.send(());
-    let (message_text, tool_blobs) = collector.await.unwrap_or_default();
-
-    // Propagate prompt errors after cleaning up session & collector
-    prompt_result?;
+    let _ = backend.session_close(&sid).await;
+    prompt_outcome?;
 
     let mut combined_search = message_text.clone();
     for blob in &tool_blobs {
@@ -203,7 +179,6 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
 
     let mut found_paths = extract_existing_image_paths(&combined_search);
 
-    // If caller requested a specific output_path, copy the primary generated image there.
     let mut saved_paths = Vec::new();
     if let Some(ref desired_out) = req.output_path {
         if !desired_out.trim().is_empty() && !found_paths.is_empty() {
@@ -213,13 +188,15 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
                     format!("failed to create output directory {}", parent.display())
                 })?;
             }
-            std::fs::copy(&found_paths[0], &dst).with_context(|| {
-                format!(
-                    "failed to copy generated image {} -> {}",
-                    found_paths[0].display(),
-                    dst.display()
-                )
-            })?;
+            if !same_existing_file(&found_paths[0], &dst) {
+                std::fs::copy(&found_paths[0], &dst).with_context(|| {
+                    format!(
+                        "failed to copy generated image {} -> {}",
+                        found_paths[0].display(),
+                        dst.display()
+                    )
+                })?;
+            }
             saved_paths.push(dst);
             for extra in found_paths.drain(1..) {
                 saved_paths.push(extra);
@@ -256,20 +233,22 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
     })
 }
 
-fn collect_event(
-    notif: crate::acp::rpc::IncomingNotification,
-    target_sid: &str,
-    message_text: &mut String,
-    tool_blobs: &mut Vec<String>,
-) {
-    let Some(ev) = decode_update(&notif) else {
-        return;
-    };
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn collect_event(ev: SessionUpdateEvent, message_text: &mut String, tool_blobs: &mut Vec<String>) {
     match ev {
-        SessionUpdateEvent::AgentMessageChunk { session_id, text } if session_id == target_sid => {
+        SessionUpdateEvent::AgentMessageChunk { text, .. } => {
             message_text.push_str(&text);
         }
-        SessionUpdateEvent::ToolCallUpdate { session_id, info } if session_id == target_sid => {
+        SessionUpdateEvent::ToolCallUpdate { info, .. } => {
             if let Some(raw) = info.raw_output {
                 tool_blobs.push(raw.to_string());
             }
@@ -312,11 +291,47 @@ fn sniff_image_mime(bytes: &[u8], path: &Path) -> &'static str {
     }
 }
 
-/// Extract absolute paths to existing image files from free-form text/JSON.
+fn is_image_ext(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+}
+
+/// Extract absolute paths to existing image files from free-form text, markdown, or JSON
+/// (including paths containing spaces when delimited by quotes, backticks, or newlines).
 pub fn extract_existing_image_paths(text: &str) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
+    let mut try_candidate = |raw: &str| {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches("file://")
+            .trim_end_matches(|c: char| matches!(c, '.' | ':' | '\\'));
+        if !cleaned.starts_with('/') || !is_image_ext(cleaned) {
+            return;
+        }
+        let p = PathBuf::from(cleaned);
+        if p.is_file() && seen.insert(p.clone()) {
+            results.push(p);
+        }
+    };
+
+    // 1. Delimited segments (handles paths with spaces inside quotes, backticks, parens, or lines)
+    for seg in text.split(|c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+        )
+    }) {
+        let trimmed = seg.trim().trim_start_matches("- ").trim();
+        try_candidate(trimmed);
+    }
+
+    // 2. Whitespace tokens fallback for inline prose
     for token in text.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -324,24 +339,7 @@ pub fn extract_existing_image_paths(text: &str) -> Vec<PathBuf> {
                 '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
             )
     }) {
-        let cleaned = token
-            .trim_start_matches("file://")
-            .trim_end_matches(|c: char| matches!(c, '.' | ':' | '\\'));
-        if !cleaned.starts_with('/') {
-            continue;
-        }
-        let lower = cleaned.to_ascii_lowercase();
-        let is_img = lower.ends_with(".png")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".webp");
-        if !is_img {
-            continue;
-        }
-        let p = PathBuf::from(cleaned);
-        if p.is_file() && seen.insert(p.clone()) {
-            results.push(p);
-        }
+        try_candidate(token);
     }
 
     results
@@ -352,17 +350,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_existing_image_paths_from_markdown_and_json() {
-        let tmp = std::env::temp_dir().join(format!("agyrs_nb_test_{}.png", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, b"fake-png").unwrap();
+    fn extracts_existing_image_paths_including_spaces_and_gif() {
+        let dir = std::env::temp_dir().join(format!("agyrs nb test {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("my hero image.png");
+        let p2 = dir.join("anim.gif");
+        std::fs::write(&p1, b"fake-png").unwrap();
+        std::fs::write(&p2, b"GIF89a").unwrap();
+
         let blob = format!(
             "Generated image saved to `{}` and {{\"path\":\"file://{}\"}}",
-            tmp.display(),
-            tmp.display()
+            p1.display(),
+            p2.display()
         );
         let found = extract_existing_image_paths(&blob);
-        let _ = std::fs::remove_file(&tmp);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0], tmp);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], p1);
+        assert_eq!(found[1], p2);
     }
 }

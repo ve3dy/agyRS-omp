@@ -8,9 +8,11 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 pub type IncomingRequestHandler = Arc<
@@ -33,10 +35,15 @@ pub struct RpcConnection {
     request_handler: Arc<Mutex<Option<IncomingRequestHandler>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     child: Mutex<Option<Child>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RpcConnection {
-    pub fn spawn(bin: &Path, args: &[String], env_overrides: &[(String, String)]) -> Result<Arc<Self>> {
+    pub fn spawn(
+        bin: &Path,
+        args: &[String],
+        env_overrides: &[(String, String)],
+    ) -> Result<Arc<Self>> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .stdin(Stdio::piped())
@@ -56,15 +63,16 @@ impl RpcConnection {
         let stderr = child.stderr.take().context("missing child stderr")?;
 
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
-        let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(2048);
+        let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(4096);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> = Arc::new(Mutex::new(None));
+        let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> =
+            Arc::new(Mutex::new(None));
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(64)));
 
         // Writer task
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = write_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err() {
@@ -81,7 +89,7 @@ impl RpcConnection {
 
         // Stderr capture task
         let stderr_tail_clone = Arc::clone(&stderr_tail);
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 debug!(target: "agy_acp_stderr", "{}", line);
@@ -93,22 +101,12 @@ impl RpcConnection {
             }
         });
 
-        let conn = Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            write_tx: write_tx.clone(),
-            pending: Arc::clone(&pending),
-            notifications_tx: notifications_tx.clone(),
-            request_handler: Arc::clone(&request_handler),
-            stderr_tail,
-            child: Mutex::new(Some(child)),
-        });
-
         // Stdout reader task
         let pending_reader = Arc::clone(&pending);
         let handler_reader = Arc::clone(&request_handler);
-        let write_tx_reader = write_tx;
-        let notif_tx_reader = notifications_tx;
-        tokio::spawn(async move {
+        let write_tx_reader = write_tx.clone();
+        let notif_tx_reader = notifications_tx.clone();
+        let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -127,7 +125,6 @@ impl RpcConnection {
                 let id_val = msg.get("id").cloned();
 
                 if has_method && id_val.is_some() {
-                    // Server -> Client JSON-RPC request (e.g. session/request_permission)
                     let method = msg["method"].as_str().unwrap_or_default().to_string();
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     let req_id = id_val.unwrap();
@@ -162,7 +159,6 @@ impl RpcConnection {
                         }
                     });
                 } else if has_method {
-                    // Notification
                     let method = msg["method"].as_str().unwrap_or_default().to_string();
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     debug!(
@@ -172,8 +168,11 @@ impl RpcConnection {
                     );
                     let _ = notif_tx_reader.send(IncomingNotification { method, params });
                 } else if let Some(id_num) = id_val.and_then(|v| v.as_u64()) {
-                    // Response to our outgoing request
-                    debug!(id = id_num, has_error = msg.get("error").is_some(), "ACP <- response");
+                    debug!(
+                        id = id_num,
+                        has_error = msg.get("error").is_some(),
+                        "ACP <- response"
+                    );
                     let tx = pending_reader.lock().await.remove(&id_num);
                     if let Some(tx) = tx {
                         if let Some(err_val) = msg.get("error") {
@@ -192,7 +191,6 @@ impl RpcConnection {
                 }
             }
 
-            // EOF: fail all pending requests
             let mut map = pending_reader.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(JsonRpcError {
@@ -203,7 +201,16 @@ impl RpcConnection {
             }
         });
 
-        Ok(conn)
+        Ok(Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            write_tx,
+            pending,
+            notifications_tx,
+            request_handler,
+            stderr_tail,
+            child: Mutex::new(Some(child)),
+            tasks: Mutex::new(vec![writer_task, stderr_task, stdout_task]),
+        }))
     }
 
     pub async fn set_request_handler(&self, handler: IncomingRequestHandler) {
@@ -216,6 +223,15 @@ impl RpcConnection {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_timeout(method, params, None).await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -233,7 +249,22 @@ impl RpcConnection {
             anyhow::bail!("agy acp stdin closed while sending {method}");
         }
 
-        match rx.await {
+        let awaited = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, rx).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    let stderr = self.recent_stderr().await;
+                    anyhow::bail!(
+                        "ACP RPC timed out after {}s on {method}. Recent stderr:\n{stderr}",
+                        dur.as_secs()
+                    );
+                }
+            },
+            None => rx.await,
+        };
+
+        match awaited {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(rpc_err)) => {
                 let stderr = self.recent_stderr().await;
@@ -290,7 +321,11 @@ impl RpcConnection {
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        let mut tasks = self.tasks.lock().await;
+        for handle in tasks.drain(..) {
+            handle.abort();
         }
     }
 }

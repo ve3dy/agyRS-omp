@@ -1,7 +1,8 @@
-use crate::config::{CUSTOM_API_ID, PROVIDER_ID, PermissionMode, PluginConfig, ToolMode};
+use crate::config::{CUSTOM_API_ID, PROVIDER_ID, PluginConfig};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
-use crate::runtime::{Runtime, TurnRequest};
+use crate::runtime::{ConfigPatch, OutboundEvent, Runtime, TurnRequest};
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,14 +10,75 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum IpcCommand {
+    Init,
+    Warmup,
+    RefreshModels {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    StartTurn {
+        params: TurnRequest,
+    },
+    CancelTurn {
+        #[serde(rename = "turnId", default)]
+        turn_id: String,
+    },
+    CloseSession {
+        #[serde(rename = "sessionId", default)]
+        session_id: String,
+    },
+    PermissionReply {
+        #[serde(rename = "permissionId", default)]
+        permission_id: String,
+        #[serde(default)]
+        allowed: bool,
+    },
+    GenerateImage {
+        params: ImageGenRequest,
+        #[serde(rename = "turnId", default)]
+        turn_id: Option<String>,
+    },
+    SetConfig {
+        #[serde(flatten)]
+        patch: ConfigPatch,
+    },
+    Doctor {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    Login {
+        #[serde(default)]
+        method: Option<String>,
+    },
+    Logout,
+    Shutdown,
+}
+
 pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
-    let runtime = Runtime::new(config, outbound_tx.clone()).await?;
+    let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<Value>();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<OutboundEvent>();
+
+    let runtime = Runtime::new(config, event_tx).await?;
+
+    // Forward typed Runtime OutboundEvents into the NDJSON stdout queue.
+    let wire_tx_for_events = wire_tx.clone();
+    let event_fwd_task = tokio::spawn(async move {
+        while let Some(ev) = event_rx.recv().await {
+            if let Ok(val) = serde_json::to_value(ev) {
+                if wire_tx_for_events.send(val).is_err() {
+                    break;
+                }
+            }
+        }
+    });
 
     // Dedicated stdout writer (NDJSON)
     let writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(msg) = outbound_rx.recv().await {
+        while let Some(msg) = wire_rx.recv().await {
             if let Ok(line) = serde_json::to_string(&msg) {
                 if stdout.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -37,7 +99,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let raw: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
                 error!("invalid IPC JSON from host: {err}");
@@ -45,48 +107,94 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
             }
         };
 
-        let cmd = msg
-            .get("cmd")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let req_id = msg.get("reqId").cloned();
-
-        if cmd == "shutdown" {
-            runtime.shutdown().await;
-            if let Some(id) = req_id {
-                let _ = outbound_tx.send(json!({ "reqId": id, "ok": true, "result": {} }));
+        let req_id = raw.get("reqId").cloned();
+        let parsed: IpcCommand = match serde_json::from_value(raw) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                if let Some(id) = req_id {
+                    let _ = wire_tx.send(json!({
+                        "reqId": id,
+                        "ok": false,
+                        "error": format!("Invalid IPC command: {err}")
+                    }));
+                } else {
+                    debug!("ignored invalid fire-and-forget IPC command: {err}");
+                }
+                continue;
             }
-            break;
+        };
+
+        match parsed {
+            IpcCommand::Shutdown => {
+                runtime.shutdown().await;
+                if let Some(id) = req_id {
+                    let _ = wire_tx.send(json!({ "reqId": id, "ok": true, "result": {} }));
+                }
+                break;
+            }
+            // Register turn synchronously BEFORE spawning so an immediate `cancel_turn` can never race!
+            IpcCommand::StartTurn { params } => {
+                let turn_id = params.turn_id.clone();
+                let cancel_rx = runtime.register_turn(&turn_id).await;
+                let rt = Arc::clone(&runtime);
+                tokio::spawn(async move {
+                    rt.run_turn(params, cancel_rx).await;
+                });
+                if let Some(id) = req_id {
+                    let _ = wire_tx.send(json!({
+                        "reqId": id,
+                        "ok": true,
+                        "result": { "turnId": turn_id, "started": true }
+                    }));
+                }
+            }
+            // Cancel synchronously on the reader loop for instant response
+            IpcCommand::CancelTurn { turn_id } => {
+                if !turn_id.is_empty() {
+                    runtime.cancel_turn(&turn_id).await;
+                }
+                if let Some(id) = req_id {
+                    let _ = wire_tx.send(json!({
+                        "reqId": id,
+                        "ok": true,
+                        "result": { "cancelled": true }
+                    }));
+                }
+            }
+            other => {
+                let rt = Arc::clone(&runtime);
+                let tx = wire_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = dispatch_command(rt, other).await;
+                    if let Some(id) = req_id {
+                        let reply = match outcome {
+                            Ok(result) => json!({ "reqId": id, "ok": true, "result": result }),
+                            Err(err) => {
+                                json!({ "reqId": id, "ok": false, "error": format!("{err:#}") })
+                            }
+                        };
+                        let _ = tx.send(reply);
+                    } else if let Err(err) = outcome {
+                        debug!("fire-and-forget IPC cmd error: {err:#}");
+                    }
+                });
+            }
         }
-
-        let rt = Arc::clone(&runtime);
-        let tx = outbound_tx.clone();
-        tokio::spawn(async move {
-            let outcome = dispatch_command(rt, &cmd, msg).await;
-            if let Some(id) = req_id {
-                let reply = match outcome {
-                    Ok(result) => json!({ "reqId": id, "ok": true, "result": result }),
-                    Err(err) => json!({ "reqId": id, "ok": false, "error": format!("{err:#}") }),
-                };
-                let _ = tx.send(reply);
-            } else if let Err(err) = outcome {
-                debug!("fire-and-forget IPC cmd {cmd} error: {err:#}");
-            }
-        });
     }
 
     runtime.shutdown().await;
-    drop(outbound_tx);
+    drop(runtime);
+    drop(wire_tx);
+    let _ = event_fwd_task.await;
     let _ = writer_task.await;
     Ok(())
 }
 
-async fn dispatch_command(runtime: Arc<Runtime>, cmd: &str, msg: Value) -> Result<Value> {
+async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Value> {
     match cmd {
-        "init" => {
+        IpcCommand::Init => {
             let models = runtime.get_omp_models().await;
-            let cfg = runtime.config.read().await.clone();
+            let cfg = runtime.config_snapshot().await;
             let agy_bin = cfg.resolve_agy_bin().ok().map(|p| p.display().to_string());
             Ok(json!({
                 "providerId": PROVIDER_ID,
@@ -97,10 +205,12 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: &str, msg: Value) -> Resul
                 "models": models
             }))
         }
-        "refresh_models" => {
-            let cwd = msg
-                .get("cwd")
-                .and_then(|v| v.as_str())
+        IpcCommand::Warmup => {
+            runtime.warmup().await?;
+            Ok(json!({ "warm": true }))
+        }
+        IpcCommand::RefreshModels { cwd } => {
+            let cwd = cwd
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let cache = runtime.refresh_models(&cwd).await?;
@@ -112,111 +222,51 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: &str, msg: Value) -> Resul
                 "models": models
             }))
         }
-        "start_turn" => {
-            let payload = msg.get("params").cloned().unwrap_or(msg);
-            let req: TurnRequest = serde_json::from_value(payload)?;
-            let turn_id = req.turn_id.clone();
-            tokio::spawn(async move {
-                runtime.run_turn(req).await;
-            });
-            Ok(json!({ "turnId": turn_id, "started": true }))
-        }
-        "cancel_turn" => {
-            if let Some(turn_id) = msg.get("turnId").and_then(|v| v.as_str()) {
-                runtime.cancel_turn(turn_id).await;
-            }
-            Ok(json!({ "cancelled": true }))
-        }
-        "close_session" => {
-            if let Some(sid) = msg.get("sessionId").and_then(|v| v.as_str()) {
-                runtime.close_session(sid).await;
+        IpcCommand::CloseSession { session_id } => {
+            if !session_id.is_empty() {
+                runtime.close_session(&session_id).await;
             }
             Ok(json!({ "closed": true }))
         }
-        "permission_reply" => {
-            let pid = msg
-                .get("permissionId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let allowed = msg.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
-            runtime.reply_permission(pid, allowed).await;
+        IpcCommand::PermissionReply {
+            permission_id,
+            allowed,
+        } => {
+            runtime.reply_permission(&permission_id, allowed).await;
             Ok(json!({ "ok": true }))
         }
-        "generate_image" => {
-            let payload = msg.get("params").cloned().unwrap_or(msg);
-            let req: ImageGenRequest = serde_json::from_value(payload)?;
-            let cfg = runtime.config.read().await.clone();
-            let res = run_nano_banana(&cfg, &req).await?;
+        IpcCommand::GenerateImage { params, turn_id } => {
+            let cfg = runtime.config_snapshot().await;
+            let cancel_rx = match turn_id {
+                Some(ref tid) if !tid.is_empty() => Some(runtime.register_turn(tid).await),
+                _ => None,
+            };
+            let res = run_nano_banana(&cfg, &params, cancel_rx).await?;
             Ok(serde_json::to_value(res)?)
         }
-        "set_config" => {
-            let mut cfg = runtime.config.write().await;
-            if let Some(tm) = msg.get("toolMode").and_then(|v| v.as_str()) {
-                match tm {
-                    "bridged" => cfg.tool_mode = ToolMode::Bridged,
-                    "native-acp" | "native" => cfg.tool_mode = ToolMode::NativeAcp,
-                    other => anyhow::bail!("Invalid toolMode '{other}'; expected 'bridged' or 'native-acp'"),
-                }
-            }
-            if let Some(pm) = msg.get("permissionMode").and_then(|v| v.as_str()) {
-                match pm {
-                    "default" => cfg.permission_mode = PermissionMode::Default,
-                    "auto-edit" => cfg.permission_mode = PermissionMode::AutoEdit,
-                    "yolo" => cfg.permission_mode = PermissionMode::Yolo,
-                    other => anyhow::bail!("Invalid permissionMode '{other}'; expected 'default', 'auto-edit', or 'yolo'"),
-                }
-            }
-            if let Some(im) = msg.get("imageModel").and_then(|v| v.as_str()) {
-                if !im.trim().is_empty() {
-                    cfg.image_model = im.trim().to_string();
-                }
-            }
-            cfg.save()?;
-            Ok(serde_json::to_value(&*cfg)?)
+        IpcCommand::SetConfig { patch } => {
+            let updated = runtime.update_config(patch).await?;
+            Ok(serde_json::to_value(updated)?)
         }
-        "doctor" => {
-            let cwd = msg
-                .get("cwd")
-                .and_then(|v| v.as_str())
+        IpcCommand::Doctor { cwd } => {
+            let cwd = cwd
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let cfg = runtime.config.read().await.clone();
-            let bin = cfg.resolve_agy_bin()?;
-            let client = runtime.ensure_acp().await?;
-            let cache = runtime.refresh_models(&cwd).await?;
-            let active_sessions = runtime.active_session_count().await;
-            Ok(json!({
-                "agyBin": bin.display().to_string(),
-                "agentInfo": client.init.agent_info,
-                "protocolVersion": client.init.protocol_version,
-                "authMethods": client.init.auth_methods,
-                "tierName": cache.tier_name,
-                "modelCount": cache.models.len(),
-                "models": cache.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
-                "toolMode": cfg.tool_mode,
-                "permissionMode": cfg.permission_mode,
-                "activeSessions": active_sessions,
-                "nanoBanana": {
-                    "available": true,
-                    "via": "invoke_subagent(image-generator)",
-                    "dispatcherModel": cfg.image_model
-                }
-            }))
+            runtime.doctor_report(&cwd).await
         }
-        "login" => {
-            let method = msg
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("oauth-personal");
-            let client = runtime.ensure_acp().await?;
-            let res = client.authenticate(method).await?;
+        IpcCommand::Login { method } => {
+            let method = method.unwrap_or_else(|| "oauth-personal".to_string());
+            let backend = runtime.ensure_acp().await?;
+            let res = backend.authenticate(&method).await?;
             Ok(json!({ "method": method, "result": res }))
         }
-        "logout" => {
-            let client = runtime.ensure_acp().await?;
-            let res = client.logout().await?;
+        IpcCommand::Logout => {
+            let backend = runtime.ensure_acp().await?;
+            let res = backend.logout().await?;
             Ok(json!({ "result": res }))
         }
-        other => anyhow::bail!("Unknown IPC command: {other}"),
+        IpcCommand::StartTurn { .. } | IpcCommand::CancelTurn { .. } | IpcCommand::Shutdown => {
+            unreachable!("handled inline on IPC reader loop")
+        }
     }
 }
