@@ -23,6 +23,7 @@ test("mapUsage does not double-count thoughtTokens and includes cache tokens in 
   });
   assert.equal(u.input, 18806);
   assert.equal(u.output, 23);
+  assert.equal(u.reasoningTokens, 21);
   assert.equal(u.cacheRead, 0);
   assert.equal(u.totalTokens, 18829);
 
@@ -35,6 +36,7 @@ test("mapUsage does not double-count thoughtTokens and includes cache tokens in 
     thoughtTokens: 31,
   });
   assert.equal(u2.output, 72);
+  assert.equal(u2.reasoningTokens, 31);
   assert.equal(u2.totalTokens, 2915 + 72 + 16350 + 100);
 });
 
@@ -84,6 +86,7 @@ test("signatures and model normalization stay deterministic", () => {
     supportsImages: true,
   });
   assert.equal(m.name, "Gemini 4 Neon (Antigravity ACP)");
+  assert.equal(m.promptCache, true);
   assert.deepEqual(m.thinking, { mode: "effort", efforts: ["low", "high"] });
   assert.deepEqual(m.input, ["text", "image"]);
 

@@ -46,7 +46,7 @@ struct PendingEntry {
 }
 
 struct BridgeInner {
-    tools: Vec<McpToolDef>,
+    tools_json: Arc<Value>,
     mcp_to_omp: HashMap<String, String>,
     omp_to_mcp: HashMap<String, String>,
     pending: Vec<PendingEntry>,
@@ -90,12 +90,13 @@ impl SessionBridge {
         let bridge_id = Uuid::new_v4().to_string();
         let bearer_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let (tools, mcp_to_omp, omp_to_mcp) = build_mcp_tool_table(omp_tools);
+        let tools_json = Arc::new(serde_json::to_value(&tools).unwrap_or_else(|_| json!([])));
 
         Arc::new(Self {
             bridge_id,
             bearer_token,
             inner: Mutex::new(BridgeInner {
-                tools,
+                tools_json,
                 mcp_to_omp,
                 omp_to_mcp,
                 pending: Vec::new(),
@@ -105,12 +106,8 @@ impl SessionBridge {
         })
     }
 
-    pub fn list_mcp_tools(&self) -> Vec<McpToolDef> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tools
-            .clone()
+    pub fn list_mcp_tools_json(&self) -> Arc<Value> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).tools_json)
     }
 
     /// Return only tools whose sanitized MCP name differs from their original OMP name.

@@ -24,6 +24,11 @@ impl UsageTracker {
         self.latest_cumulative = self.latest_cumulative.max_with(usage);
     }
 
+    pub fn peek_delta(&self) -> AcpUsage {
+        self.latest_cumulative
+            .saturating_sub(&self.reported_cumulative)
+    }
+
     pub fn take_delta(&mut self, final_usage: Option<&AcpUsage>) -> AcpUsage {
         if let Some(u) = final_usage {
             self.latest_cumulative = self.latest_cumulative.max_with(u);

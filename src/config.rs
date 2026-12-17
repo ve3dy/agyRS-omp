@@ -576,6 +576,7 @@ pub fn to_omp_model_json(m: &DiscoveredModel) -> serde_json::Value {
         "name": format!("{} (Antigravity ACP)", m.name),
         "api": CUSTOM_API_ID,
         "reasoning": m.reasoning,
+        "promptCache": true,
         "input": if m.supports_images { json!(["text", "image"]) } else { json!(["text"]) },
         "cost": {
             "input": 0,

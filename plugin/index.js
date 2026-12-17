@@ -46,6 +46,7 @@ export function normalizeCachedModel(m) {
     name: m.name?.endsWith("(Antigravity ACP)") ? m.name : `${m.name || m.id} (Antigravity ACP)`,
     api: CUSTOM_API_ID,
     reasoning: Boolean(m.reasoning ?? true),
+    promptCache: true,
     input: m.supportsImages === false ? ["text"] : ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: Number(m.contextWindow || 1048576),
@@ -305,6 +306,7 @@ export function emptyUsage() {
     cacheRead: 0,
     cacheWrite: 0,
     totalTokens: 0,
+    reasoningTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
 }
@@ -331,6 +333,7 @@ export function mapUsage(u) {
     cacheRead,
     cacheWrite,
     totalTokens,
+    reasoningTokens: thought,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
 }
@@ -443,6 +446,7 @@ export default async function agyrsOmpExtension(pi) {
   function streamSimple(model, context, options = {}) {
     const stream = new AssistantEventStream();
     const turnId = `t_${Date.now()}_${++turnCounter}`;
+    const turnStartMs = performance.now();
 
     const partial = {
       role: "assistant",
@@ -450,18 +454,29 @@ export default async function agyrsOmpExtension(pi) {
       api: model.api,
       provider: model.provider,
       model: model.id,
+      responseId: turnId,
       usage: emptyUsage(),
       stopReason: "stop",
       timestamp: Date.now(),
     };
 
     let started = false;
+    let firstTokenMs = null;
     let openKind = null; // "thinking" | "text" | null
     let openIdx = -1;
+    let thinkingStartMs = null;
     let finished = false;
     let deadlineTimer = null;
 
     const abortSignals = [options.signal, options.stallSignal, options.detachSignal].filter(Boolean);
+
+    const markFirstToken = () => {
+      if (firstTokenMs === null) {
+        firstTokenMs = performance.now();
+        partial.ttft = Math.max(0, firstTokenMs - turnStartMs);
+      }
+      partial.duration = Math.max(0, performance.now() - turnStartMs);
+    };
 
     const ensureStart = () => {
       if (!started) {
@@ -473,6 +488,10 @@ export default async function agyrsOmpExtension(pi) {
     const closeOpenBlock = () => {
       if (openKind === "thinking" && openIdx >= 0) {
         const blk = partial.content[openIdx];
+        if (thinkingStartMs !== null) {
+          blk.duration = Math.max(0, Math.round(performance.now() - thinkingStartMs));
+          thinkingStartMs = null;
+        }
         stream.push({
           type: "thinking_end",
           contentIndex: openIdx,
@@ -537,11 +556,13 @@ export default async function agyrsOmpExtension(pi) {
       if (finished) return;
       switch (ev.kind) {
         case "thinking_delta": {
+          markFirstToken();
           ensureStart();
           if (openKind !== "thinking") {
             closeOpenBlock();
             openKind = "thinking";
             openIdx = partial.content.length;
+            thinkingStartMs = performance.now();
             partial.content.push({ type: "thinking", thinking: "" });
             stream.push({
               type: "thinking_start",
@@ -559,6 +580,7 @@ export default async function agyrsOmpExtension(pi) {
           break;
         }
         case "text_delta": {
+          markFirstToken();
           ensureStart();
           if (openKind !== "text") {
             closeOpenBlock();
@@ -581,6 +603,7 @@ export default async function agyrsOmpExtension(pi) {
           break;
         }
         case "tool_call": {
+          markFirstToken();
           ensureStart();
           closeOpenBlock();
           const idx = partial.content.length;
@@ -609,11 +632,17 @@ export default async function agyrsOmpExtension(pi) {
           break;
         }
         case "usage": {
-          // Live preview only; final accurate delta arrives on `done`.
+          partial.usage = mapUsage(ev.usage);
+          partial.duration = Math.max(0, performance.now() - turnStartMs);
           break;
         }
         case "done": {
           finished = true;
+          const elapsed = Math.max(0, performance.now() - turnStartMs);
+          partial.duration = elapsed;
+          if (partial.ttft === undefined) {
+            partial.ttft = elapsed;
+          }
           ensureStart();
           closeOpenBlock();
           partial.usage = mapUsage(ev.usage);
@@ -626,6 +655,7 @@ export default async function agyrsOmpExtension(pi) {
         }
         case "error": {
           finished = true;
+          partial.duration = Math.max(0, performance.now() - turnStartMs);
           ensureStart();
           closeOpenBlock();
           const reason = ev.aborted ? "aborted" : "error";
@@ -917,7 +947,7 @@ export default async function agyrsOmpExtension(pi) {
       latestCtx = ctx || latestCtx;
       const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
       if (activeProvider === PROVIDER_ID) {
-        bridge.request("warmup").catch(() => {});
+        bridge.request("warmup", { cwd: ctx?.cwd || pi.cwd || process.cwd() }).catch(() => {});
       }
     });
     pi.on("agent_start", (_event, ctx) => {

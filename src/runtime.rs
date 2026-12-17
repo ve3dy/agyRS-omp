@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, warn};
@@ -202,6 +203,7 @@ type BackendConnector = Arc<
 pub struct Runtime {
     config: Arc<RwLock<PluginConfig>>,
     acp: Mutex<Option<Arc<dyn AcpBackend>>>,
+    backend_warmed: AtomicBool,
     connector: BackendConnector,
     mcp_server: Arc<LoopbackMcpServer>,
     sessions: Mutex<HashMap<String, Arc<Mutex<ManagedSession>>>>,
@@ -241,6 +243,7 @@ impl Runtime {
         Ok(Arc::new(Self {
             config: Arc::new(RwLock::new(config)),
             acp: Mutex::new(None),
+            backend_warmed: AtomicBool::new(false),
             connector,
             mcp_server,
             sessions: Mutex::new(HashMap::new()),
@@ -318,9 +321,27 @@ impl Runtime {
         self.permission_broker.reply(permission_id, allowed).await;
     }
 
-    /// Pre-connect the ACP process in the background so the user's first prompt has zero cold start.
-    pub async fn warmup(&self) -> Result<()> {
-        let _ = self.ensure_acp().await?;
+    /// Pre-connect the ACP process AND boot its Go language server + OAuth + model catalog
+    /// in the background so the user's first prompt skips the ~1s cold start completely.
+    pub async fn warmup(&self, cwd: &Path) -> Result<()> {
+        let backend = self.ensure_acp().await?;
+        if self
+            .backend_warmed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            match discover_models(backend.as_ref(), cwd).await {
+                Ok(cache) if !cache.models.is_empty() => {
+                    let _ = cache.save();
+                    *self.models_cache.write().await = cache.models;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.backend_warmed.store(false, Ordering::SeqCst);
+                    debug!("background ACP warmup probe failed: {err:#}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -373,6 +394,7 @@ impl Runtime {
 
         let backend = (self.connector)(cfg_snapshot, perm_handler).await?;
         *guard = Some(Arc::clone(&backend));
+        self.backend_warmed.store(false, Ordering::SeqCst);
         drop(guard);
 
         if reconnected {
@@ -403,6 +425,7 @@ impl Runtime {
             map.drain().map(|(_, v)| v).collect()
         };
         let old_backend = self.acp.lock().await.take();
+        self.backend_warmed.store(false, Ordering::SeqCst);
         for s_arc in drained {
             let mut sess = s_arc.lock().await;
             if let Some(ref bridge) = sess.bridge {
@@ -644,6 +667,10 @@ impl Runtime {
                 .session_new(&cwd, mcp_servers, Some(&sys_append))
                 .await
                 .context("failed to create ACP session")?;
+            self.backend_warmed.store(true, Ordering::SeqCst);
+
+            let (initial_model, initial_effort) =
+                extract_current_model_and_effort(&created.config_options);
 
             let managed = Arc::new(Mutex::new(ManagedSession {
                 acp_session_id: created.session_id,
@@ -654,8 +681,8 @@ impl Runtime {
                 tool_fingerprint: tool_fp,
                 system_prompt_hash: sys_hash,
                 tool_mode: cfg.tool_mode,
-                current_model: None,
-                current_effort: None,
+                current_model: initial_model,
+                current_effort: initial_effort,
                 sync: ConversationSync::new(),
                 in_flight: None,
             }));
@@ -740,7 +767,13 @@ impl Runtime {
                     .session_set_config_option(&sess.acp_session_id, "model", &req.model_id)
                     .await
                 {
-                    Ok(_) => sess.current_model = Some(req.model_id.clone()),
+                    Ok(opts) => {
+                        let (m, e) = extract_current_model_and_effort(&opts);
+                        sess.current_model = m.or_else(|| Some(req.model_id.clone()));
+                        if e.is_some() {
+                            sess.current_effort = e;
+                        }
+                    }
                     Err(err) => {
                         warn!(model = %req.model_id, "failed to set ACP model: {err:#}");
                     }
@@ -752,7 +785,10 @@ impl Runtime {
                         .session_set_config_option(&sess.acp_session_id, "thought_level", eff)
                         .await
                     {
-                        Ok(_) => sess.current_effort = Some(eff.clone()),
+                        Ok(opts) => {
+                            let (_, e) = extract_current_model_and_effort(&opts);
+                            sess.current_effort = e.or_else(|| Some(eff.clone()));
+                        }
                         Err(err) => {
                             warn!(effort = %eff, "failed to set ACP thought_level: {err:#}");
                         }
@@ -924,9 +960,10 @@ impl Runtime {
             SessionUpdateEvent::UsageUpdate { turn_usage, .. } => {
                 if let Some(u) = turn_usage {
                     inflight.usage.observe_cumulative(&u);
+                    let live_delta = inflight.usage.peek_delta();
                     self.emit_turn_event(TurnStreamEvent::Usage {
                         turn_id: turn_id.to_string(),
-                        usage: u,
+                        usage: live_delta,
                     });
                 }
             }
@@ -975,6 +1012,22 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+fn extract_current_model_and_effort(
+    options: &[crate::acp::protocol::ConfigOption],
+) -> (Option<String>, Option<String>) {
+    let model = options
+        .iter()
+        .find(|c| c.id == "model")
+        .and_then(|c| c.current_value.clone())
+        .filter(|s| !s.trim().is_empty());
+    let effort = options
+        .iter()
+        .find(|c| c.id == "thought_level")
+        .and_then(|c| c.current_value.clone())
+        .filter(|s| !s.trim().is_empty());
+    (model, effort)
 }
 
 fn map_acp_stop_reason(raw: &str) -> &'static str {

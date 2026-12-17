@@ -14,7 +14,10 @@ use tracing::{debug, error};
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum IpcCommand {
     Init,
-    Warmup,
+    Warmup {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     RefreshModels {
         #[serde(default)]
         cwd: Option<String>,
@@ -205,8 +208,11 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
                 "models": models
             }))
         }
-        IpcCommand::Warmup => {
-            runtime.warmup().await?;
+        IpcCommand::Warmup { cwd } => {
+            let cwd = cwd
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            runtime.warmup(&cwd).await?;
             Ok(json!({ "warm": true }))
         }
         IpcCommand::RefreshModels { cwd } => {

@@ -203,12 +203,12 @@ async fn handle_mcp_post(
         }))
         .into_response(),
         "tools/list" => {
-            let tools = bridge.list_mcp_tools();
+            let tools = bridge.list_mcp_tools_json();
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "tools": tools
+                    "tools": *tools
                 }
             }))
             .into_response()
