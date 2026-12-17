@@ -88,8 +88,8 @@ pub fn validate_account_id(raw: &str) -> Result<String> {
     Ok(id)
 }
 
-/// Derive a clean, unique account ID from a signed-in email address (e.g. `alice@gmail.com` -> `alice`,
-/// `bob.dev@gmail.com` -> `bob.dev`), falling back to `account-2`, `account-3`, … if no email is present.
+/// Derive a clean, unique account ID from a signed-in email address (e.g. `example@gmail.com` -> `example`,
+/// `example.dev@gmail.com` -> `example.dev`), falling back to `account-2`, `account-3`, … if no email is present.
 pub fn derive_account_id_from_email(
     email: Option<&str>,
     existing_ids: &HashSet<String>,

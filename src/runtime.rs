@@ -710,7 +710,7 @@ impl Runtime {
         // dir BEFORE registering the account in config.json so:
         // 1. A cancelled/failed login NEVER leaves an empty account slot or disrupts `active_account`.
         // 2. When no explicit name is given, the account is automatically named after the signed-in
-        //    email's username (e.g. `alice@gmail.com` -> `alice`).
+        //    email's username (e.g. `example@gmail.com` -> `example`).
         if let Some(method) = login_method
             && self.use_cli_oauth_login
             && method == "oauth-personal"

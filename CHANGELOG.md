@@ -8,7 +8,7 @@ All notable changes to `agyRS-omp` are documented in this file.
 
 #### Multi-Account Support & Automatic Failover
 - **Isolated Google accounts:** Add extra Antigravity accounts via `/agyrs login` → `+ Add new account` (or `/agyrs login <name>`). Each account uses a private isolated home directory (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) without overwriting your primary `default` login or OS keychain.
-- **Automatic email-based naming & safe rollback:** New accounts are automatically named from the signed-in Google email (e.g. `alice@gmail.com` → `alice`). Cancelled or failed sign-ins roll back cleanly without leaving empty account slots behind.
+- **Automatic email-based naming & safe rollback:** New accounts are automatically named from the signed-in Google email (e.g. `example@gmail.com` → `example`). Cancelled or failed sign-ins roll back cleanly without leaving empty account slots behind.
 - **Automatic failover:** When a turn hits quota limits, HTTP 429 / `RESOURCE_EXHAUSTED`, auth errors, or 503 overload, `agyrs-omp` puts the affected account into cooldown, switches to the next healthy enabled account, and completes the turn seamlessly. Manage accounts and failover with `/agyrs account <list|use|enable|disable|failover>`.
 
 #### Native OMP `/usage` Dashboard Integration
