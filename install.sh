@@ -111,7 +111,9 @@ verify_sha256() {
     log "Warning: neither sha256sum nor shasum found; skipping checksum verification."
     return 0
   fi
-  if [[ "${actual,,}" != "${expected,,}" ]]; then
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual" != "$expected" ]]; then
     die "SHA-256 mismatch for $(basename "$file"): expected $expected, got $actual"
   fi
 }
@@ -162,7 +164,8 @@ install_from_release() {
 
   local tmpdir
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' RETURN
+  TMP_CLEANUP_DIR="$tmpdir"
+  trap 'if [[ -n "${TMP_CLEANUP_DIR:-}" ]]; then rm -rf "$TMP_CLEANUP_DIR"; fi' EXIT
 
   log "Downloading agyRS-omp ${tag:-latest} (${asset})..."
   curl -fsSL "$bin_url" -o "$tmpdir/$asset"
@@ -199,6 +202,8 @@ install_from_release() {
   chmod +x "$INSTALL_DIR/bin/agyrs-omp"
   mv "$tmpdir/plugin-index.js" "$INSTALL_DIR/plugin/index.js"
   mv "$tmpdir/package.json" "$INSTALL_DIR/package.json"
+  rm -rf "$tmpdir"
+  TMP_CLEANUP_DIR=""
   BIN_PATH="$INSTALL_DIR/bin/agyrs-omp"
   return 0
 }
