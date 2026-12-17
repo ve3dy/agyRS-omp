@@ -1,7 +1,7 @@
 {
-  "name": "agyr-omp",
+  "name": "agyrs-omp",
   "version": "0.1.0",
-  "description": "Rust-powered Google Antigravity ACP provider and Nano Banana image bridge for Oh-My-Pi (OMP)",
+  "description": "Google Antigravity ACP provider and Gemini Nano Banana image-generation plugin for Oh-My-Pi (OMP), written in Rust",
   "type": "module",
   "main": "./plugin/index.js",
   "omp": {

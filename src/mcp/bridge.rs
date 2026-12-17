@@ -114,7 +114,7 @@ impl SessionBridge {
             .cloned()
             .ok_or_else(|| format!("Unknown bridged OMP tool: {mcp_name}"))?;
 
-        let call_id = format!("agyr_tc_{}", Uuid::new_v4().simple());
+        let call_id = format!("agyrs_tc_{}", Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
         inner.pending.push(PendingEntry {
             call: EmittedToolCall {

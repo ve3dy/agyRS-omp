@@ -17,9 +17,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "agyr-omp",
+    name = "agyrs-omp",
     version,
-    about = "Rust-powered Google Antigravity ACP provider & Nano Banana bridge for OMP"
+    about = "Google Antigravity ACP provider & Nano Banana image plugin for Oh-My-Pi (OMP), written in Rust"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            EnvFilter::try_from_env("AGYR_OMP_LOG").unwrap_or_else(|_| EnvFilter::new("warn")),
+            EnvFilter::try_from_env("AGYRS_OMP_LOG").unwrap_or_else(|_| EnvFilter::new("warn")),
         )
         .without_time()
         .init();

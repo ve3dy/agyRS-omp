@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "agyr-omp"
+name = "agyrs-omp"
 version = "0.1.0"
 dependencies = [
  "anyhow",

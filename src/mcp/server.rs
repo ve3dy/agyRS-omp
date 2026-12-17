@@ -174,7 +174,7 @@ async fn handle_mcp_post(
                         "tools": { "listChanged": false }
                     },
                     "serverInfo": {
-                        "name": "agyr-omp-bridge",
+                        "name": "agyrs-omp-bridge",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }

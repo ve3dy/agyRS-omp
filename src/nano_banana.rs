@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn extracts_existing_image_paths_from_markdown_and_json() {
-        let tmp = std::env::temp_dir().join(format!("agyr_nb_test_{}.png", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("agyrs_nb_test_{}.png", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, b"fake-png").unwrap();
         let blob = format!(
             "Generated image saved to `{}` and {{\"path\":\"file://{}\"}}",

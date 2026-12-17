@@ -57,7 +57,7 @@ impl AcpClient {
                         "terminal": false
                     },
                     "clientInfo": {
-                        "name": "agyr-omp",
+                        "name": "agyrs-omp",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),

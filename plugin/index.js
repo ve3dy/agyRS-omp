@@ -12,8 +12,8 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 function loadCachedModelsSync() {
   const stateDir =
-    process.env.AGYR_OMP_STATE_DIR ||
-    path.join(os.homedir(), ".omp", "agent", "agyr-omp");
+    process.env.AGYRS_OMP_STATE_DIR ||
+    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
   const cachePath = path.join(stateDir, "models-cache.json");
   try {
     const raw = fs.readFileSync(cachePath, "utf8");
@@ -42,20 +42,20 @@ function loadCachedModelsSync() {
 
 function resolveSidecarBinary() {
   const candidates = [
-    process.env.AGYR_OMP_BIN,
-    path.join(REPO_ROOT, "target", "release", "agyr-omp"),
-    path.join(REPO_ROOT, "target", "debug", "agyr-omp"),
-    "agyr-omp",
+    process.env.AGYRS_OMP_BIN,
+    path.join(REPO_ROOT, "target", "release", "agyrs-omp"),
+    path.join(REPO_ROOT, "target", "debug", "agyrs-omp"),
+    "agyrs-omp",
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    if (candidate === "agyr-omp") return candidate;
+    if (candidate === "agyrs-omp") return candidate;
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
     } catch {}
   }
-  return path.join(REPO_ROOT, "target", "release", "agyr-omp");
+  return path.join(REPO_ROOT, "target", "release", "agyrs-omp");
 }
 
 class AssistantEventStream {
@@ -137,7 +137,7 @@ class RustBridgeClient {
     this._proc = child;
 
     child.stderr.on("data", (chunk) => {
-      if (process.env.AGYR_OMP_DEBUG === "1") {
+      if (process.env.AGYRS_OMP_DEBUG === "1") {
         process.stderr.write(chunk);
       }
     });
@@ -177,7 +177,7 @@ class RustBridgeClient {
     });
 
     child.on("exit", (code, signal) => {
-      const err = new Error(`agyr-omp sidecar exited (code=${code}, signal=${signal})`);
+      const err = new Error(`agyrs-omp sidecar exited (code=${code}, signal=${signal})`);
       for (const [, entry] of this._pending) {
         entry.reject(err);
       }
@@ -306,7 +306,7 @@ function formatImageToolResult(res) {
   };
 }
 
-export default async function agyrOmpExtension(pi) {
+export default async function agyrsOmpExtension(pi) {
   let latestCtx = null;
   let turnCounter = 0;
 
@@ -565,7 +565,7 @@ export default async function agyrOmpExtension(pi) {
       const initInfo = await bridge.request("init");
       registerWithModels(initInfo.models || []);
     } catch (err) {
-      pi.logger?.warn?.(`[agyr-omp] failed to start Rust bridge: ${err?.message || err}`);
+      pi.logger?.warn?.(`[agyrs-omp] failed to start Rust bridge: ${err?.message || err}`);
       return;
     }
   }
@@ -621,9 +621,9 @@ export default async function agyrOmpExtension(pi) {
     });
   }
 
-  // Slash command: /agyr <doctor|models|mode|image|login|logout>
+  // Slash command: /agyrs <doctor|models|mode|image|login|logout>
   if (typeof pi.registerCommand === "function") {
-    pi.registerCommand("agyr", {
+    pi.registerCommand("agyrs", {
       description: "Manage Antigravity ACP Rust bridge (doctor|models|mode|image|login|logout)",
       async handler(args, ctx) {
         latestCtx = ctx || latestCtx;
@@ -640,7 +640,7 @@ export default async function agyrOmpExtension(pi) {
             const report = await bridge.request("doctor", { cwd: pi.cwd || process.cwd() });
             notify(
               [
-                `agyr-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
+                `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
                 `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
                 `Mode: tool=${report.toolMode}, permission=${report.permissionMode} | Active sessions: ${report.activeSessions}`,
                 `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
@@ -654,7 +654,7 @@ export default async function agyrOmpExtension(pi) {
             const toolMode = parts[1];
             const permissionMode = parts[2];
             if (!toolMode) {
-              notify("Usage: /agyr mode <bridged|native-acp> [default|auto-edit|yolo]");
+              notify("Usage: /agyrs mode <bridged|native-acp> [default|auto-edit|yolo]");
               return;
             }
             const updated = await bridge.request("set_config", {
@@ -662,12 +662,12 @@ export default async function agyrOmpExtension(pi) {
               ...(permissionMode ? { permissionMode } : {}),
             });
             notify(
-              `Updated agyr-omp config: toolMode=${updated.tool_mode}, permissionMode=${updated.permission_mode}`
+              `Updated agyrs-omp config: toolMode=${updated.tool_mode}, permissionMode=${updated.permission_mode}`
             );
           } else if (sub === "image") {
             const prompt = raw.slice(sub.length).trim();
             if (!prompt) {
-              notify("Usage: /agyr image <prompt>");
+              notify("Usage: /agyrs image <prompt>");
               return;
             }
             notify("Generating image with Antigravity Nano Banana...");
@@ -689,11 +689,11 @@ export default async function agyrOmpExtension(pi) {
             notify("Logged out of Antigravity ACP.");
           } else {
             notify(
-              "Commands: /agyr doctor | /agyr models | /agyr mode <bridged|native-acp> [default|auto-edit|yolo] | /agyr image <prompt> | /agyr login [method] | /agyr logout"
+              "Commands: /agyrs doctor | /agyrs models | /agyrs mode <bridged|native-acp> [default|auto-edit|yolo] | /agyrs image <prompt> | /agyrs login [method] | /agyrs logout"
             );
           }
         } catch (err) {
-          notify(`[agyr-omp] Error: ${err?.message || err}`);
+          notify(`[agyrs-omp] Error: ${err?.message || err}`);
         }
       },
     });

@@ -57,7 +57,7 @@ impl Default for PluginConfig {
             image_model: "gemini-4-hydrogen".to_string(),
             image_effort: "low".to_string(),
             sandbox: false,
-            disable_telemetry: false,
+            disable_telemetry: true,
             extra_args: Vec::new(),
         }
     }
@@ -87,13 +87,13 @@ pub struct ModelsCache {
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("AGYR_OMP_STATE_DIR") {
+    if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR") {
         if !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir);
         }
     }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".omp").join("agent").join("agyr-omp")
+    home.join(".omp").join("agent").join("agyrs-omp")
 }
 
 pub fn config_path() -> PathBuf {
@@ -118,19 +118,19 @@ impl PluginConfig {
             Ok(raw) => serde_json::from_str::<PluginConfig>(&raw).unwrap_or_default(),
             Err(_) => PluginConfig::default(),
         };
-        if let Ok(bin) = std::env::var("AGYR_OMP_AGY_BIN") {
+        if let Ok(bin) = std::env::var("AGYRS_OMP_AGY_BIN") {
             if !bin.trim().is_empty() {
                 cfg.agy_bin = Some(bin);
             }
         }
-        if let Ok(mode) = std::env::var("AGYR_OMP_TOOL_MODE") {
+        if let Ok(mode) = std::env::var("AGYRS_OMP_TOOL_MODE") {
             match mode.trim().to_ascii_lowercase().as_str() {
                 "bridged" => cfg.tool_mode = ToolMode::Bridged,
                 "native-acp" | "native" => cfg.tool_mode = ToolMode::NativeAcp,
                 _ => {}
             }
         }
-        if let Ok(pmode) = std::env::var("AGYR_OMP_PERMISSION_MODE") {
+        if let Ok(pmode) = std::env::var("AGYRS_OMP_PERMISSION_MODE") {
             match pmode.trim().to_ascii_lowercase().as_str() {
                 "default" => cfg.permission_mode = PermissionMode::Default,
                 "auto-edit" | "accept-edits" => cfg.permission_mode = PermissionMode::AutoEdit,
@@ -180,7 +180,7 @@ impl PluginConfig {
             }
         }
         anyhow::bail!(
-            "Could not find `agy` binary in PATH or ~/.local/bin/agy. Set AGYR_OMP_AGY_BIN or install Antigravity CLI."
+            "Could not find `agy` binary in PATH or ~/.local/bin/agy. Set AGYRS_OMP_AGY_BIN or install Antigravity CLI."
         )
     }
 }
