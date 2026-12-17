@@ -1,60 +1,103 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
   <defs>
-    <clipPath id="socialClip">
-      <rect x="0" y="0" width="1280" height="640"/>
-    </clipPath>
+    <linearGradient id="sCarbonBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141210"/>
+      <stop offset="55%" stop-color="#11100E"/>
+      <stop offset="100%" stop-color="#191310"/>
+    </linearGradient>
+
+    <radialGradient id="sLiftGlow" cx="988" cy="468" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5E1F" stop-opacity="0.38"/>
+      <stop offset="44%" stop-color="#FF5E1F" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF5E1F" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="sArchRust" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF8347"/>
+      <stop offset="48%" stop-color="#FF5E1F"/>
+      <stop offset="100%" stop-color="#DA410D"/>
+    </linearGradient>
+
+    <linearGradient id="sHorizonLine" x1="720" y1="0" x2="1240" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5E1F" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#FF5E1F" stop-opacity="0.35"/>
+      <stop offset="52%" stop-color="#FF884D" stop-opacity="0.95"/>
+      <stop offset="76%" stop-color="#FF5E1F" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#FF5E1F" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="sOrbit1" x1="670" y1="640" x2="1280" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5E1F" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#FF5E1F" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FAF6F0" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="sOrbit2" x1="760" y1="0" x2="1280" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAF6F0" stop-opacity="0"/>
+      <stop offset="55%" stop-color="#FAF6F0" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF5E1F" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <radialGradient id="sFloatShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#050403" stop-opacity="0.72"/>
+      <stop offset="65%" stop-color="#050403" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#050403" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="sGlowBlur" x="-30%" y="-200%" width="160%" height="500%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
   </defs>
-  <g clip-path="url(#socialClip)">
-    <rect x="0" y="0" width="1280" height="640" fill="#FF5E1F"/>
 
-    <!-- Right hero obsidian Antigravity arch + 12 crisp cream gravity-field rings (hull-based: zero V-creases) -->
-    <g transform="translate(1024, 320) scale(3.92) translate(-50, -50)">
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff672b" stroke="#ff672b" stroke-width="93.600" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="92.240" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff6d33" stroke="#ff6d33" stroke-width="85.800" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="84.440" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff743d" stroke="#ff743d" stroke-width="78.000" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="76.640" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff7d48" stroke="#ff7d48" stroke-width="70.200" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="68.840" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff8655" stroke="#ff8655" stroke-width="62.400" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="61.040" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff9062" stroke="#ff9062" stroke-width="54.600" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="53.240" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff9b70" stroke="#ff9b70" stroke-width="46.800" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="45.440" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffa67f" stroke="#ffa67f" stroke-width="39.000" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="37.640" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffb18e" stroke="#ffb18e" stroke-width="31.200" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="29.840" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffbd9e" stroke="#ffbd9e" stroke-width="23.400" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="22.040" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffc9ae" stroke="#ffc9ae" stroke-width="15.600" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="14.240" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffd5bf" stroke="#ffd5bf" stroke-width="7.800" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F" stroke="#FF5E1F" stroke-width="6.440" stroke-linejoin="round" stroke-linecap="round"/>
-      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 C 75 88, 70 84, 67 76 C 62 62, 59 38, 50 38 C 41 38, 38 62, 33 76 C 30 84, 25 88, 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#161412"/>
-    </g>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#sCarbonBg)"/>
+  <rect x="520" y="0" width="760" height="640" fill="url(#sLiftGlow)"/>
 
-    <!-- Left-aligned editorial wordmark + matched-measure subtitle with generous 38px vertical gap -->
-    <text
-      x="72"
-      y="314"
-      fill="#161412"
-      font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
-      font-size="104"
-      font-weight="700"
-      letter-spacing="-3.6"
-    >agyRS-omp</text>
-    <text
-      x="74"
-      y="398"
-      fill="#161412"
-      font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
-      font-size="28.6"
-      font-weight="500"
-      letter-spacing="-0.25"
-      opacity="0.92"
-    >Antigravity ACP for Oh-My-Pi, built in Rust</text>
+  <!-- Tightened orbital arcs (+26px clear channel behind wordmark) -->
+  <ellipse cx="988" cy="468" rx="315" ry="260" fill="none" stroke="url(#sOrbit1)" stroke-width="1.8"/>
+  <ellipse cx="988" cy="468" rx="210" ry="170" fill="none" stroke="url(#sOrbit2)" stroke-width="1.4" stroke-dasharray="5 9"/>
+  <path d="M 656 640 Q 930 220 1280 128" fill="none" stroke="url(#sOrbit1)" stroke-width="1.4"/>
+
+  <!-- On-curve orbital coordinate nodes -->
+  <circle cx="765" cy="284" r="3.8" fill="#FF5E1F" opacity="0.82"/>
+  <circle cx="1199" cy="275" r="3.2" fill="#FAF6F0" opacity="0.50"/>
+
+  <!-- Levitation horizon -->
+  <ellipse cx="988" cy="480" rx="150" ry="14" fill="url(#sFloatShadow)"/>
+  <rect x="858" y="472" width="260" height="4" rx="2" fill="#FF6E33" opacity="0.55" filter="url(#sGlowBlur)"/>
+  <line x1="720" y1="474" x2="1240" y2="474" stroke="url(#sHorizonLine)" stroke-width="2"/>
+
+  <!-- Floating Rust-orange Antigravity arch (44px crisp magnetic hover) -->
+  <g transform="translate(823, 140) scale(3.3)">
+    <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 C 75 88, 70 84, 67 76 C 62 62, 59 38, 50 38 C 41 38, 38 62, 33 76 C 30 84, 25 88, 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="url(#sArchRust)"/>
   </g>
+
+  <!-- Left editorial typography (dead-level vertically with hero arch) -->
+  <text
+    x="76"
+    y="290"
+    fill="#FAF6F0"
+    font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+    font-size="108"
+    font-weight="700"
+    letter-spacing="-3.8"
+  >agy<tspan fill="#FF5E1F">RS</tspan>-omp</text>
+
+  <text
+    x="80"
+    y="366"
+    fill="#C5BAB0"
+    font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+    font-size="30.5"
+    font-weight="400"
+    letter-spacing="-0.25"
+  >Antigravity ACP for Oh-My-Pi, built in Rust</text>
+
+  <text
+    x="80"
+    y="434"
+    fill="#9B8F84"
+    font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace"
+    font-size="18.5"
+    font-weight="500"
+    letter-spacing="0.6"
+  >ACP<tspan fill="#FF5E1F"> · </tspan>MCP BRIDGE<tspan fill="#FF5E1F"> · </tspan>HOOK GUARD<tspan fill="#FF5E1F"> · </tspan>NANO BANANA</text>
 </svg>
