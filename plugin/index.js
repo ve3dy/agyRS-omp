@@ -74,21 +74,27 @@ function loadCachedModelsSync() {
 }
 
 function resolveSidecarBinary() {
+  const exeName = process.platform === "win32" ? "agyrs-omp.exe" : "agyrs-omp";
+  const stateDir =
+    process.env.AGYRS_OMP_STATE_DIR ||
+    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
   const candidates = [
     process.env.AGYRS_OMP_BIN,
-    path.join(REPO_ROOT, "target", "release", "agyrs-omp"),
-    path.join(REPO_ROOT, "target", "debug", "agyrs-omp"),
-    "agyrs-omp",
+    path.join(REPO_ROOT, "bin", exeName),
+    path.join(REPO_ROOT, "target", "release", exeName),
+    path.join(REPO_ROOT, "target", "debug", exeName),
+    path.join(stateDir, "bin", exeName),
+    exeName,
   ].filter(Boolean);
 
   for (const candidate of candidates) {
-    if (candidate === "agyrs-omp") return candidate;
+    if (candidate === exeName) return candidate;
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
     } catch {}
   }
-  return path.join(REPO_ROOT, "target", "release", "agyrs-omp");
+  return path.join(REPO_ROOT, "target", "release", exeName);
 }
 
 export class AssistantEventStream {
@@ -854,10 +860,10 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  // Slash command: /agyrs <doctor|models|mode|image|login|logout>
+  // Slash command: /agyrs <doctor|models|mode|image|update|login|logout>
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("agyrs", {
-      description: "Manage Antigravity ACP Rust bridge (doctor|models|mode|image|login|logout)",
+      description: "Manage Antigravity ACP Rust bridge (doctor|models|mode|image|update|login|logout)",
       async handler(args, ctx) {
         latestCtx = ctx || latestCtx;
         const notify = (msg) => {
@@ -871,14 +877,35 @@ export default async function agyrsOmpExtension(pi) {
         try {
           if (sub === "doctor" || sub === "status") {
             const report = await bridge.request("doctor", { cwd: pi.cwd || process.cwd() });
-            notify(
-              [
-                `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
-                `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
-                `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
-                `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
-              ].join("\n")
-            );
+            const lines = [
+              `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
+              `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
+              `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, skipPermissions=${report.dangerouslySkipPermissions}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
+              `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
+            ];
+            if (report.update?.updateAvailable && report.update?.latestVersion) {
+              lines.push(
+                `Update available: v${report.update.latestVersion} (current v${report.update.currentVersion}) — run /agyrs update`
+              );
+            }
+            notify(lines.join("\n"));
+          } else if (sub === "update") {
+            const checkOnly = parts.includes("--check") || parts.includes("check");
+            const force = parts.includes("--force") || parts.includes("force");
+            if (checkOnly) {
+              const res = await bridge.request("check_update", { force: true });
+              if (res.updateAvailable && res.latestVersion) {
+                notify(
+                  `Update available: agyrs-omp v${res.latestVersion} (current v${res.currentVersion}). Run /agyrs update to install.`
+                );
+              } else {
+                notify(`agyrs-omp is up to date (v${res.currentVersion}).`);
+              }
+            } else {
+              notify("Checking and installing agyrs-omp update...");
+              const res = await bridge.request("update", { force });
+              notify(res.message || "Update completed.");
+            }
           } else if (sub === "models") {
             const res = await bridge.request("refresh_models", { cwd: pi.cwd || process.cwd() });
             registerWithModels(res.models || []);
@@ -923,7 +950,7 @@ export default async function agyrsOmpExtension(pi) {
             notify("Logged out of Antigravity ACP.");
           } else {
             notify(
-              "Commands: /agyrs doctor | /agyrs models | /agyrs mode <bridged|native-acp> [default|auto-edit|yolo] | /agyrs image <prompt> | /agyrs login [method] | /agyrs logout"
+              "Commands: /agyrs doctor | /agyrs models | /agyrs mode <bridged|native-acp> [yolo|auto-edit|default] | /agyrs image <prompt> | /agyrs update [--check|--force] | /agyrs login [method] | /agyrs logout"
             );
           }
         } catch (err) {
@@ -941,13 +968,32 @@ export default async function agyrsOmpExtension(pi) {
     }
   };
 
+  let notifiedUpdate = false;
   // Track active UI context, pre-warm ACP when using Antigravity, and clean up sessions cleanly.
   if (typeof pi.on === "function") {
     pi.on("session_start", (_event, ctx) => {
       latestCtx = ctx || latestCtx;
       const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
       if (activeProvider === PROVIDER_ID) {
-        bridge.request("warmup", { cwd: ctx?.cwd || pi.cwd || process.cwd() }).catch(() => {});
+        bridge
+          .request("warmup", { cwd: ctx?.cwd || pi.cwd || process.cwd() })
+          .then((res) => {
+            if (Array.isArray(res?.models) && res.models.length > 0) {
+              registerWithModels(res.models);
+            }
+            if (
+              !notifiedUpdate &&
+              res?.update?.updateAvailable &&
+              res?.update?.latestVersion &&
+              ctx?.ui?.notify
+            ) {
+              notifiedUpdate = true;
+              ctx.ui.notify(
+                `agyrs-omp v${res.update.latestVersion} available (current v${res.update.currentVersion}) — run /agyrs update`
+              );
+            }
+          })
+          .catch(() => {});
       }
     });
     pi.on("agent_start", (_event, ctx) => {

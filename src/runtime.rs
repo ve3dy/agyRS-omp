@@ -278,11 +278,10 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(ref im) = patch.image_model {
-                if !im.trim().is_empty() {
+            if let Some(ref im) = patch.image_model
+                && !im.trim().is_empty() {
                     cfg.image_model = im.trim().to_string();
                 }
-            }
             if let Some(ms) = patch.batch_coalesce_ms {
                 cfg.batch_coalesce_ms = ms.clamp(5, 500);
             }
@@ -290,12 +289,11 @@ impl Runtime {
                 cfg.tool_call_timeout_secs = secs.max(10);
                 self.mcp_server.set_tool_timeout_secs(cfg.tool_call_timeout_secs);
             }
-            if let Some(iso) = patch.isolate_gemini_dir {
-                if iso != cfg.isolate_gemini_dir {
+            if let Some(iso) = patch.isolate_gemini_dir
+                && iso != cfg.isolate_gemini_dir {
                     cfg.isolate_gemini_dir = iso;
                     restart_acp = true;
                 }
-            }
             cfg.save()?;
             cfg.clone()
         };
@@ -705,8 +703,8 @@ impl Runtime {
 
         // 1. Check whether we are resuming an in-flight ACP prompt with OMP `toolResult`s.
         let mut resumed_in_flight = false;
-        if sess.in_flight.is_some() {
-            if let Some(ref bridge) = sess.bridge {
+        if sess.in_flight.is_some()
+            && let Some(ref bridge) = sess.bridge {
                 let new_msgs = sess.sync.unsynced(&req.messages);
                 let mut matched_any = false;
                 let mut has_user_steering = false;
@@ -714,8 +712,8 @@ impl Runtime {
                 for m in new_msgs {
                     let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
                     if role == "toolResult" {
-                        if let Some(tc_id) = m.get("toolCallId").and_then(|v| v.as_str()) {
-                            if bridge.has_pending_call_id(tc_id) {
+                        if let Some(tc_id) = m.get("toolCallId").and_then(|v| v.as_str())
+                            && bridge.has_pending_call_id(tc_id) {
                                 let is_err = m
                                     .get("isError")
                                     .and_then(|v| v.as_bool())
@@ -730,7 +728,6 @@ impl Runtime {
                                 bridge.resolve_tool_result(tc_id, mcp_res);
                                 matched_any = true;
                             }
-                        }
                     } else if role != "assistant" {
                         has_user_steering = true;
                     }
@@ -748,7 +745,6 @@ impl Runtime {
                     sess.in_flight.take();
                 }
             }
-        }
 
         // 2. If not resuming an in-flight prompt, sync model/effort and start a new `session/prompt`.
         if !resumed_in_flight {
@@ -779,8 +775,8 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(ref eff) = desired_effort {
-                if sess.current_effort.as_deref() != Some(eff.as_str()) {
+            if let Some(ref eff) = desired_effort
+                && sess.current_effort.as_deref() != Some(eff.as_str()) {
                     match backend
                         .session_set_config_option(&sess.acp_session_id, "thought_level", eff)
                         .await
@@ -794,7 +790,6 @@ impl Runtime {
                         }
                     }
                 }
-            }
 
             if *cancel_rx.borrow() {
                 self.emit_aborted(&req.turn_id);
@@ -957,15 +952,16 @@ impl Runtime {
                     delta: text,
                 });
             }
-            SessionUpdateEvent::UsageUpdate { turn_usage, .. } => {
-                if let Some(u) = turn_usage {
-                    inflight.usage.observe_cumulative(&u);
-                    let live_delta = inflight.usage.peek_delta();
-                    self.emit_turn_event(TurnStreamEvent::Usage {
-                        turn_id: turn_id.to_string(),
-                        usage: live_delta,
-                    });
-                }
+            SessionUpdateEvent::UsageUpdate {
+                turn_usage: Some(u),
+                ..
+            } => {
+                inflight.usage.observe_cumulative(&u);
+                let live_delta = inflight.usage.peek_delta();
+                self.emit_turn_event(TurnStreamEvent::Usage {
+                    turn_id: turn_id.to_string(),
+                    usage: live_delta,
+                });
             }
             _ => {}
         }
@@ -1273,8 +1269,10 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut cfg = PluginConfig::default();
-        cfg.batch_coalesce_ms = 10;
+        let cfg = PluginConfig {
+            batch_coalesce_ms: 10,
+            ..Default::default()
+        };
         let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
 
         let tools = vec![OmpToolDef {

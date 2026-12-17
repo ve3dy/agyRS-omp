@@ -1,0 +1,483 @@
+use crate::config::{now_ms, update_check_path, write_file_atomic};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const GITHUB_REPO: &str = "ve3dy/agyRS-omp";
+const UPDATE_CHECK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseAssetInfo {
+    pub name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub checked_at_ms: u64,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAssetInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateApplyResult {
+    pub updated: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub method: String,
+    pub restart_required: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+pub fn platform_asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("agyrs-omp-darwin-arm64"),
+        ("macos", "x86_64") => Some("agyrs-omp-darwin-x64"),
+        ("linux", "x86_64") => Some("agyrs-omp-linux-x64"),
+        ("linux", "aarch64") => Some("agyrs-omp-linux-arm64"),
+        ("windows", "x86_64") => Some("agyrs-omp-windows-x64.exe"),
+        _ => None,
+    }
+}
+
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |raw: &str| -> (u64, u64, u64, bool) {
+        let stripped = raw.trim().trim_start_matches(['v', 'V']);
+        let (core, has_pre) = match stripped.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (stripped, false),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        // Non-prerelease (true) > prerelease (false) for identical major.minor.patch
+        (major, minor, patch, !has_pre)
+    };
+    parse(a).cmp(&parse(b))
+}
+
+fn load_cached_check() -> Option<UpdateCheckResult> {
+    let raw = std::fs::read_to_string(update_check_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_cached_check(res: &UpdateCheckResult) {
+    if let Ok(body) = serde_json::to_string_pretty(res) {
+        let _ = write_file_atomic(&update_check_path(), body.as_bytes());
+    }
+}
+
+fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("agyrs-omp/{}", current_version()))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+/// Check GitHub Releases for a newer version of `agyrs-omp`.
+/// When `force` is false, caches results for 24 hours in `update-check.json`.
+pub async fn check_for_update(force: bool) -> Result<UpdateCheckResult> {
+    let now = now_ms();
+    if !force
+        && let Some(cached) = load_cached_check()
+        && cached.current_version == current_version()
+        && now.saturating_sub(cached.checked_at_ms) < UPDATE_CHECK_TTL_MS
+    {
+        return Ok(cached);
+    }
+
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let client = http_client(HTTP_TIMEOUT)?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("failed to query GitHub Releases")?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let res = UpdateCheckResult {
+            current_version: current_version().to_string(),
+            latest_version: None,
+            update_available: false,
+            release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
+            checked_at_ms: now,
+            assets: vec![],
+        };
+        save_cached_check(&res);
+        return Ok(res);
+    }
+
+    if !resp.status().is_success() {
+        anyhow::bail!("GitHub Releases API returned HTTP {}", resp.status());
+    }
+
+    let rel: GitHubRelease = resp
+        .json()
+        .await
+        .context("failed to parse GitHub Release JSON")?;
+    let latest_clean = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let update_available =
+        compare_semver(&latest_clean, current_version()) == std::cmp::Ordering::Greater;
+
+    let assets = rel
+        .assets
+        .into_iter()
+        .map(|a| ReleaseAssetInfo {
+            name: a.name,
+            download_url: a.browser_download_url,
+        })
+        .collect();
+
+    let res = UpdateCheckResult {
+        current_version: current_version().to_string(),
+        latest_version: Some(latest_clean),
+        update_available,
+        release_url: rel.html_url,
+        checked_at_ms: now,
+        assets,
+    };
+    save_cached_check(&res);
+    Ok(res)
+}
+
+/// Apply an update from GitHub Releases (verifying SHA-256 checksums) or via git/cargo for
+/// source checkouts if no prebuilt asset exists for this platform.
+pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
+    let check = check_for_update(true).await?;
+    let Some(ref latest) = check.latest_version else {
+        // No GitHub release published yet — try git pull + cargo build if inside a git checkout.
+        if let Some(repo_root) = detect_git_repo_root() {
+            return update_from_git_checkout(&repo_root).await;
+        }
+        return Ok(UpdateApplyResult {
+            updated: false,
+            current_version: check.current_version,
+            latest_version: None,
+            method: "none".to_string(),
+            restart_required: false,
+            message: "No published GitHub release found yet.".to_string(),
+        });
+    };
+
+    if !force && !check.update_available {
+        return Ok(UpdateApplyResult {
+            updated: false,
+            current_version: check.current_version.clone(),
+            latest_version: Some(latest.clone()),
+            method: "none".to_string(),
+            restart_required: false,
+            message: format!("Already up to date (v{}).", check.current_version),
+        });
+    }
+
+    let target_asset = platform_asset_name().and_then(|want| {
+        check
+            .assets
+            .iter()
+            .find(|a| a.name == want)
+            .cloned()
+    });
+
+    if let Some(bin_asset) = target_asset {
+        let client = http_client(DOWNLOAD_TIMEOUT)?;
+
+        // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
+        let checksums = if let Some(sum_asset) = check
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        {
+            let text = client
+                .get(&sum_asset.download_url)
+                .send()
+                .await
+                .context("failed to download SHA256SUMS.txt")?
+                .error_for_status()?
+                .text()
+                .await?;
+            parse_sha256sums(&text)
+        } else {
+            HashMap::new()
+        };
+
+        let bin_bytes = client
+            .get(&bin_asset.download_url)
+            .send()
+            .await
+            .with_context(|| format!("failed to download {}", bin_asset.name))?
+            .error_for_status()?
+            .bytes()
+            .await?;
+
+        if let Some(expected_hex) = checksums.get(&bin_asset.name) {
+            verify_sha256(&bin_bytes, expected_hex, &bin_asset.name)?;
+        }
+
+        let current_exe =
+            std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
+        replace_executable_atomic(&current_exe, &bin_bytes)?;
+
+        // Also update `plugin/index.js` if shipped in the release and located alongside the install.
+        if let Some(js_asset) = check
+            .assets
+            .iter()
+            .find(|a| a.name == "plugin-index.js" || a.name == "index.js")
+            && let Some(plugin_js_path) = detect_installed_plugin_js(&current_exe)
+        {
+            let js_bytes = client
+                .get(&js_asset.download_url)
+                .send()
+                .await
+                .context("failed to download updated plugin/index.js")?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            if let Some(expected_hex) = checksums.get(&js_asset.name) {
+                verify_sha256(&js_bytes, expected_hex, &js_asset.name)?;
+            }
+            write_file_atomic(&plugin_js_path, &js_bytes)?;
+        }
+
+        return Ok(UpdateApplyResult {
+            updated: true,
+            current_version: check.current_version.clone(),
+            latest_version: Some(latest.clone()),
+            method: format!("release-binary ({})", bin_asset.name),
+            restart_required: true,
+            message: format!(
+                "Updated agyrs-omp v{} -> v{} ({}). Restart OMP to load the new binary.",
+                check.current_version, latest, bin_asset.name
+            ),
+        });
+    }
+
+    if let Some(repo_root) = detect_git_repo_root() {
+        return update_from_git_checkout(&repo_root).await;
+    }
+
+    anyhow::bail!(
+        "Release v{latest} has no prebuilt binary for {}-{}. Update manually from {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        check
+            .release_url
+            .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases"))
+    )
+}
+
+fn replace_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .context("current executable has no parent directory")?;
+    let tmp_path = parent.join(format!(".agyrs-omp-update-{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp_path, bytes)
+        .with_context(|| format!("failed to write update temp file {}", tmp_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let backup = dest.with_extension("exe.old");
+        let _ = std::fs::remove_file(&backup);
+        if dest.exists() {
+            std::fs::rename(dest, &backup)
+                .context("failed to move running Windows executable aside")?;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::rename(&backup, dest);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("failed to move new binary into place");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| format!("failed to replace {}", dest.display()));
+        }
+    }
+
+    Ok(())
+}
+
+fn detect_installed_plugin_js(current_exe: &Path) -> Option<PathBuf> {
+    // Case 1: standalone install `<install_dir>/bin/agyrs-omp` -> `<install_dir>/plugin/index.js`
+    if let Some(bin_dir) = current_exe.parent()
+        && let Some(install_dir) = bin_dir.parent()
+    {
+        let candidate = install_dir.join("plugin").join("index.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Case 2: cargo checkout `<repo>/target/release/agyrs-omp` -> `<repo>/plugin/index.js`
+    if let Some(repo_root) = current_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        let candidate = repo_root.join("plugin").join("index.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn detect_git_repo_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let repo_root = exe.parent()?.parent()?.parent()?;
+    if repo_root.join(".git").exists() && repo_root.join("Cargo.toml").is_file() {
+        Some(repo_root.to_path_buf())
+    } else {
+        None
+    }
+}
+
+async fn update_from_git_checkout(repo_root: &Path) -> Result<UpdateApplyResult> {
+    let status = tokio::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .context("failed to run git status")?;
+    if !status.stdout.is_empty() {
+        anyhow::bail!(
+            "Git checkout at {} has uncommitted changes; commit or stash them before running update.",
+            repo_root.display()
+        );
+    }
+
+    let pull = tokio::process::Command::new("git")
+        .args(["pull", "--ff-only"])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .context("failed to run git pull --ff-only")?;
+    if !pull.status.success() {
+        anyhow::bail!(
+            "git pull failed: {}",
+            String::from_utf8_lossy(&pull.stderr).trim()
+        );
+    }
+
+    let build = tokio::process::Command::new("cargo")
+        .args(["build", "--release"])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .context("failed to run cargo build --release")?;
+    if !build.status.success() {
+        anyhow::bail!(
+            "cargo build --release failed: {}",
+            String::from_utf8_lossy(&build.stderr).trim()
+        );
+    }
+
+    Ok(UpdateApplyResult {
+        updated: true,
+        current_version: current_version().to_string(),
+        latest_version: None,
+        method: "git-cargo-build".to_string(),
+        restart_required: true,
+        message: format!(
+            "Pulled latest main and rebuilt release binary in {}. Restart OMP to load the new binary.",
+            repo_root.display()
+        ),
+    })
+}
+
+pub fn parse_sha256sums(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
+            let clean_name = name.trim_start_matches('*');
+            map.insert(clean_name.to_string(), hash.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> Result<()> {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if actual_hex != expected_hex.trim().to_ascii_lowercase() {
+        anyhow::bail!(
+            "SHA-256 mismatch for {label}: expected {}, got {actual_hex}",
+            expected_hex.trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prerelease() {
+        assert_eq!(compare_semver("0.2.0", "0.1.0"), Ordering::Greater);
+        assert_eq!(compare_semver("v0.1.0", "0.1.0"), Ordering::Equal);
+        assert_eq!(compare_semver("0.1.0-beta.1", "0.1.0"), Ordering::Less);
+        assert_eq!(compare_semver("1.0.0", "0.9.9"), Ordering::Greater);
+    }
+
+    #[test]
+    fn parse_sha256sums_and_verify_digest() {
+        let data = b"agyrs-omp-test";
+        let mut h = Sha256::new();
+        h.update(data);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+
+        let sums = parse_sha256sums(&format!("{hex}  *agyrs-omp-darwin-arm64\n"));
+        assert_eq!(sums.get("agyrs-omp-darwin-arm64").unwrap(), &hex);
+        verify_sha256(data, &hex, "test-bin").unwrap();
+        assert!(verify_sha256(data, "0000", "test-bin").is_err());
+    }
+}

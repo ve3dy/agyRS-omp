@@ -82,13 +82,11 @@ impl PermissionPolicy {
                 if is_nano_banana_subagent_call(&params.tool_call) {
                     return PermissionDecision::Allow(allow_id);
                 }
-                if params.tool_call.name == "read_file" {
-                    if let Some(target) = extract_read_file_path(&params.tool_call) {
-                        if path_is_allowed(&target, allowed_refs) {
+                if params.tool_call.name == "read_file"
+                    && let Some(target) = extract_read_file_path(&params.tool_call)
+                        && path_is_allowed(&target, allowed_refs) {
                             return PermissionDecision::Allow(allow_id);
                         }
-                    }
-                }
                 PermissionDecision::Deny(deny_id)
             }
         }
@@ -182,11 +180,10 @@ fn path_is_allowed(target: &Path, allowed_refs: &HashSet<PathBuf>) -> bool {
             return true;
         }
         for allowed in allowed_refs {
-            if let Ok(a_canon) = std::fs::canonicalize(allowed) {
-                if a_canon == canon {
+            if let Ok(a_canon) = std::fs::canonicalize(allowed)
+                && a_canon == canon {
                     return true;
                 }
-            }
         }
     }
     false

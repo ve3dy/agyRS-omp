@@ -6,6 +6,7 @@ mod nano_banana;
 mod permissions;
 mod runtime;
 mod sync;
+mod updater;
 
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
 use crate::config::{PluginConfig, to_omp_model_json};
@@ -63,6 +64,15 @@ enum Commands {
         aspect_ratio: Option<String>,
         #[arg(long)]
         style: Option<String>,
+    },
+    /// Check for or apply updates to `agyrs-omp` from GitHub Releases (or git checkout)
+    Update {
+        /// Only check if a newer release is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already on the latest version
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -155,6 +165,16 @@ async fn run_async(command: Commands) -> Result<()> {
             };
             let res = run_nano_banana(&cfg, &req, None).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Commands::Update { check, force } => {
+            if check {
+                let res = updater::check_for_update(true).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let res = updater::perform_update(force).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
             Ok(())
         }
     }

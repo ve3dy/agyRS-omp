@@ -118,11 +118,10 @@ impl StdioAcpBackend {
         let bin = config.resolve_agy_bin()?;
         let mut args = vec!["acp".to_string(), "--stdio".to_string()];
 
-        if let Some(ref app_dir) = config.app_data_dir {
-            if !app_dir.trim().is_empty() {
+        if let Some(ref app_dir) = config.app_data_dir
+            && !app_dir.trim().is_empty() {
                 args.push(format!("--app_data_dir={app_dir}"));
             }
-        }
         if config.isolate_gemini_dir {
             let gemini_dir = ensure_isolated_gemini_dir(profile)?;
             args.push(format!("--gemini-dir={}", gemini_dir.display()));
@@ -221,8 +220,8 @@ impl AcpBackend for StdioAcpBackend {
                 "cwd": cwd.display().to_string(),
                 "mcpServers": mcp_servers,
             });
-            if let Some(append) = system_prompt_append {
-                if !append.trim().is_empty() {
+            if let Some(append) = system_prompt_append
+                && !append.trim().is_empty() {
                     params["_meta"] = json!({
                         "antigravity": {
                             "systemPrompt": {
@@ -231,7 +230,6 @@ impl AcpBackend for StdioAcpBackend {
                         }
                     });
                 }
-            }
             let val = self
                 .rpc
                 .request_with_timeout("session/new", params, Some(CONTROL_RPC_TIMEOUT))
@@ -286,26 +284,22 @@ impl AcpBackend for StdioAcpBackend {
                     tokio::select! {
                         _ = &mut stop_fwd_rx => {
                             while let Ok(notif) = broadcast_rx.try_recv() {
-                                if notif.method == "session/update" {
-                                    if let Some(ev) = parse_session_update(&notif.params) {
-                                        if ev.session_id() == fwd_sid {
+                                if notif.method == "session/update"
+                                    && let Some(ev) = parse_session_update(&notif.params)
+                                        && ev.session_id() == fwd_sid {
                                             let _ = fwd_tx.send(ev);
                                         }
-                                    }
-                                }
                             }
                             break;
                         }
                         recv = broadcast_rx.recv() => {
                             match recv {
                                 Ok(notif) => {
-                                    if notif.method == "session/update" {
-                                        if let Some(ev) = parse_session_update(&notif.params) {
-                                            if ev.session_id() == fwd_sid {
+                                    if notif.method == "session/update"
+                                        && let Some(ev) = parse_session_update(&notif.params)
+                                            && ev.session_id() == fwd_sid {
                                                 let _ = fwd_tx.send(ev);
                                             }
-                                        }
-                                    }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                     warn!(session_id = %fwd_sid, skipped, "ACP notification broadcast lagged");

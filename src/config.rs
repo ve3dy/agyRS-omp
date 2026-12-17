@@ -86,6 +86,7 @@ pub struct PluginConfig {
     pub dangerously_skip_permissions: bool,
     pub isolate_gemini_dir: bool,
     pub include_default_customizations: bool,
+    pub auto_update_check: bool,
     pub extra_args: Vec<String>,
 }
 
@@ -105,6 +106,7 @@ impl Default for PluginConfig {
             dangerously_skip_permissions: true,
             isolate_gemini_dir: true,
             include_default_customizations: false,
+            auto_update_check: true,
             extra_args: Vec::new(),
         }
     }
@@ -134,11 +136,10 @@ pub struct ModelsCache {
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR") {
-        if !override_dir.trim().is_empty() {
+    if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR")
+        && !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir);
         }
-    }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".omp").join("agent").join("agyrs-omp")
 }
@@ -149,6 +150,34 @@ pub fn config_path() -> PathBuf {
 
 pub fn models_cache_path() -> PathBuf {
     state_dir().join("models-cache.json")
+}
+
+pub fn update_check_path() -> PathBuf {
+    state_dir().join("update-check.json")
+}
+
+/// Atomically write a file by writing to a sibling temp file and renaming into place,
+/// preventing corruption when multiple OMP sessions run concurrently.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes)
+        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to rename into {}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn now_ms() -> u64 {
@@ -186,7 +215,7 @@ pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
                 GuardProfile::ImageRunner => "image",
                 GuardProfile::NativeAcp => unreachable!(),
             };
-            let quoted_exe = shell_single_quote(&exe.display().to_string());
+            let quoted_exe = quote_hook_command_path(&exe.display().to_string());
             let cmd = format!("{quoted_exe} hook-guard --mode {mode_arg}");
             let hooks_doc = json!({
                 "agyrs-omp-tool-guard": {
@@ -209,7 +238,7 @@ pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
                 .map(|existing| existing != body)
                 .unwrap_or(true);
             if needs_write {
-                std::fs::write(&hooks_path, body).with_context(|| {
+                write_file_atomic(&hooks_path, body.as_bytes()).with_context(|| {
                     format!("failed to write PreToolUse hooks at {}", hooks_path.display())
                 })?;
             }
@@ -219,8 +248,15 @@ pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn quote_hook_command_path(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 impl PluginConfig {
@@ -230,41 +266,39 @@ impl PluginConfig {
             Ok(raw) => serde_json::from_str::<PluginConfig>(&raw).unwrap_or_default(),
             Err(_) => PluginConfig::default(),
         };
-        if let Ok(bin) = std::env::var("AGYRS_OMP_AGY_BIN") {
-            if !bin.trim().is_empty() {
+        if let Ok(bin) = std::env::var("AGYRS_OMP_AGY_BIN")
+            && !bin.trim().is_empty() {
                 cfg.agy_bin = Some(bin);
             }
-        }
-        if let Ok(mode) = std::env::var("AGYRS_OMP_TOOL_MODE") {
-            if let Ok(parsed) = ToolMode::from_str(&mode) {
+        if let Ok(mode) = std::env::var("AGYRS_OMP_TOOL_MODE")
+            && let Ok(parsed) = ToolMode::from_str(&mode) {
                 cfg.tool_mode = parsed;
             }
-        }
-        if let Ok(pmode) = std::env::var("AGYRS_OMP_PERMISSION_MODE") {
-            if let Ok(parsed) = PermissionMode::from_str(&pmode) {
+        if let Ok(pmode) = std::env::var("AGYRS_OMP_PERMISSION_MODE")
+            && let Ok(parsed) = PermissionMode::from_str(&pmode) {
                 cfg.permission_mode = parsed;
             }
-        }
-        if let Ok(val) = std::env::var("AGYRS_OMP_ISOLATE_GEMINI_DIR") {
-            if let Some(b) = parse_env_bool(&val) {
+        if let Ok(val) = std::env::var("AGYRS_OMP_ISOLATE_GEMINI_DIR")
+            && let Some(b) = parse_env_bool(&val) {
                 cfg.isolate_gemini_dir = b;
             }
+        if let Ok(val) = std::env::var("AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS")
+            && let Some(b) = parse_env_bool(&val)
+        {
+            cfg.dangerously_skip_permissions = b;
         }
-        if let Ok(val) = std::env::var("AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS") {
-            if let Some(b) = parse_env_bool(&val) {
-                cfg.dangerously_skip_permissions = b;
-            }
+        if let Ok(val) = std::env::var("AGYRS_OMP_NO_UPDATE_CHECK")
+            && parse_env_bool(&val) == Some(true)
+        {
+            cfg.auto_update_check = false;
         }
         cfg
     }
 
     pub fn save(&self) -> Result<()> {
-        let dir = state_dir();
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create state dir {}", dir.display()))?;
         let path = config_path();
         let body = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, body)
+        write_file_atomic(&path, body.as_bytes())
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())
     }
@@ -276,19 +310,28 @@ impl PluginConfig {
                 return Ok(p);
             }
         }
+        #[cfg(windows)]
+        let bin_names: &[&str] = &["agy.exe", "agy.cmd", "agy"];
+        #[cfg(not(windows))]
+        let bin_names: &[&str] = &["agy"];
+
         if let Ok(path_var) = std::env::var("PATH") {
             for entry in std::env::split_paths(&path_var) {
-                let candidate = entry.join("agy");
-                if is_executable(&candidate) {
-                    return Ok(candidate);
+                for name in bin_names {
+                    let candidate = entry.join(name);
+                    if is_executable(&candidate) {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
         if let Some(home) = dirs::home_dir() {
-            for rel in [".local/bin/agy", ".antigravity/bin/agy", "bin/agy"] {
-                let candidate = home.join(rel);
-                if is_executable(&candidate) {
-                    return Ok(candidate);
+            for rel_dir in [".local/bin", ".antigravity/bin", "bin"] {
+                for name in bin_names {
+                    let candidate = home.join(rel_dir).join(name);
+                    if is_executable(&candidate) {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
@@ -351,9 +394,8 @@ impl ModelsCache {
     }
 
     pub fn save(&self) -> Result<()> {
-        let dir = state_dir();
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(models_cache_path(), serde_json::to_string_pretty(self)?)?;
+        let body = serde_json::to_string_pretty(self)?;
+        write_file_atomic(&models_cache_path(), body.as_bytes())?;
         Ok(())
     }
 }

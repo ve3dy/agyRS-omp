@@ -194,11 +194,10 @@ pub fn extract_system_prompt_text(val: Option<&Value>) -> Option<String> {
                     if !s.trim().is_empty() {
                         parts.push(s.to_string());
                     }
-                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                    if !t.trim().is_empty() {
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str())
+                    && !t.trim().is_empty() {
                         parts.push(t.to_string());
                     }
-                }
             }
             if parts.is_empty() {
                 None
@@ -241,12 +240,11 @@ pub fn build_system_prompt_append(
     renamed_tools: &[(String, String)],
 ) -> String {
     let mut out = String::new();
-    if let Some(sp) = omp_system_prompt {
-        if !sp.trim().is_empty() {
+    if let Some(sp) = omp_system_prompt
+        && !sp.trim().is_empty() {
             out.push_str(sp.trim());
             out.push_str("\n\n");
         }
-    }
 
     match tool_mode {
         ToolMode::Bridged => {
@@ -337,11 +335,10 @@ fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "text" => {
-                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                            if !t.is_empty() {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str())
+                            && !t.is_empty() {
                                 blocks.push(json!({ "type": "text", "text": t }));
                             }
-                        }
                     }
                     "image" => {
                         let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");

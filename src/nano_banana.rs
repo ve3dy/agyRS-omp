@@ -100,16 +100,14 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
         "Generate an image using the `image-generator` subagent (Nano Banana).\n\nPrompt:\n{}",
         req.prompt.trim()
     );
-    if let Some(ref ar) = req.aspect_ratio {
-        if !ar.trim().is_empty() {
+    if let Some(ref ar) = req.aspect_ratio
+        && !ar.trim().is_empty() {
             brief.push_str(&format!("\nAspect ratio: {}", ar.trim()));
         }
-    }
-    if let Some(ref style) = req.style {
-        if !style.trim().is_empty() {
+    if let Some(ref style) = req.style
+        && !style.trim().is_empty() {
             brief.push_str(&format!("\nStyle direction: {}", style.trim()));
         }
-    }
     if !req.reference_images.is_empty() {
         brief.push_str("\nReference image paths:\n");
         for img in &req.reference_images {
@@ -210,8 +208,8 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
 
     let mut inline_images = Vec::new();
     for p in &saved_paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            if bytes.len() <= MAX_INLINE_IMAGE_BYTES {
+        if let Ok(bytes) = std::fs::read(p)
+            && bytes.len() <= MAX_INLINE_IMAGE_BYTES {
                 let mime_type = sniff_image_mime(&bytes, p).to_string();
                 let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 inline_images.push(InlineImage {
@@ -220,7 +218,6 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
                     data,
                 });
             }
-        }
     }
 
     Ok(ImageGenResponse {
@@ -300,6 +297,17 @@ fn is_image_ext(path_str: &str) -> bool {
         || lower.ends_with(".gif")
 }
 
+fn looks_like_abs_path(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// Extract absolute paths to existing image files from free-form text, markdown, or JSON
 /// (including paths containing spaces when delimited by quotes, backticks, or newlines).
 pub fn extract_existing_image_paths(text: &str) -> Vec<PathBuf> {
@@ -310,8 +318,8 @@ pub fn extract_existing_image_paths(text: &str) -> Vec<PathBuf> {
         let cleaned = raw
             .trim()
             .trim_start_matches("file://")
-            .trim_end_matches(|c: char| matches!(c, '.' | ':' | '\\'));
-        if !cleaned.starts_with('/') || !is_image_ext(cleaned) {
+            .trim_end_matches(['.', ':', '\\']);
+        if !looks_like_abs_path(cleaned) || !is_image_ext(cleaned) {
             return;
         }
         let p = PathBuf::from(cleaned);

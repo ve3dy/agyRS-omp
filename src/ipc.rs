@@ -1,6 +1,7 @@
 use crate::config::{CUSTOM_API_ID, PROVIDER_ID, PluginConfig};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
 use crate::runtime::{ConfigPatch, OutboundEvent, Runtime, TurnRequest};
+use crate::updater;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,14 @@ enum IpcCommand {
         #[serde(default)]
         cwd: Option<String>,
     },
+    CheckUpdate {
+        #[serde(default)]
+        force: bool,
+    },
+    Update {
+        #[serde(default)]
+        force: bool,
+    },
     Login {
         #[serde(default)]
         method: Option<String>,
@@ -70,11 +79,10 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
     let wire_tx_for_events = wire_tx.clone();
     let event_fwd_task = tokio::spawn(async move {
         while let Some(ev) = event_rx.recv().await {
-            if let Ok(val) = serde_json::to_value(ev) {
-                if wire_tx_for_events.send(val).is_err() {
+            if let Ok(val) = serde_json::to_value(ev)
+                && wire_tx_for_events.send(val).is_err() {
                     break;
                 }
-            }
         }
     });
 
@@ -213,7 +221,18 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             runtime.warmup(&cwd).await?;
-            Ok(json!({ "warm": true }))
+            let models = runtime.get_omp_models().await;
+            let cfg = runtime.config_snapshot().await;
+            let update_check = if cfg.auto_update_check {
+                updater::check_for_update(false).await.ok()
+            } else {
+                None
+            };
+            Ok(json!({
+                "warm": true,
+                "models": models,
+                "update": update_check
+            }))
         }
         IpcCommand::RefreshModels { cwd } => {
             let cwd = cwd
@@ -258,7 +277,22 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
             let cwd = cwd
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            runtime.doctor_report(&cwd).await
+            let mut report = runtime.doctor_report(&cwd).await?;
+            let cfg = runtime.config_snapshot().await;
+            if cfg.auto_update_check
+                && let Ok(check) = updater::check_for_update(false).await
+            {
+                report["update"] = serde_json::to_value(check)?;
+            }
+            Ok(report)
+        }
+        IpcCommand::CheckUpdate { force } => {
+            let res = updater::check_for_update(force).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        IpcCommand::Update { force } => {
+            let res = updater::perform_update(force).await?;
+            Ok(serde_json::to_value(res)?)
         }
         IpcCommand::Login { method } => {
             let method = method.unwrap_or_else(|| "oauth-personal".to_string());

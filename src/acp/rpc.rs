@@ -27,10 +27,12 @@ pub struct IncomingNotification {
     pub params: Value,
 }
 
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+
 pub struct RpcConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>,
+    pending: PendingMap,
     notifications_tx: broadcast::Sender<IncomingNotification>,
     request_handler: Arc<Mutex<Option<IncomingRequestHandler>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -64,8 +66,7 @@ impl RpcConnection {
 
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
         let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(4096);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> =
             Arc::new(Mutex::new(None));
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
@@ -124,10 +125,9 @@ impl RpcConnection {
                 let has_method = msg.get("method").and_then(|v| v.as_str()).is_some();
                 let id_val = msg.get("id").cloned();
 
-                if has_method && id_val.is_some() {
+                if has_method && let Some(req_id) = id_val {
                     let method = msg["method"].as_str().unwrap_or_default().to_string();
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    let req_id = id_val.unwrap();
                     debug!(method = %method, id = %req_id, "ACP <- server request");
                     let handler_opt = handler_reader.lock().await.clone();
                     let wtx = write_tx_reader.clone();
