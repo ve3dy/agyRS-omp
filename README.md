@@ -97,7 +97,8 @@ State is stored in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`
 | `agy_bin` | auto | Path to `agy` |
 | `app_data_dir` | `"antigravity-cli"` | Passed as `--app_data_dir` to `agy acp` |
 | `tool_mode` | `"bridged"` | `"bridged"` or `"native-acp"` |
-| `permission_mode` | `"default"` | `"default"`, `"auto-edit"`, or `"yolo"` |
+| `permission_mode` | `"yolo"` | `"yolo"` (default), `"auto-edit"`, or `"default"` |
+| `dangerously_skip_permissions` | `true` | Pass `--dangerously-skip-permissions` to `agy acp` (PreToolUse `hook-guard` still blocks native tools in `bridged` mode) |
 | `batch_coalesce_ms` | `20` | Tool-call batching window (5–500 ms) |
 | `tool_call_timeout_secs` | `600` | Bridged tool timeout (minimum 10 s) |
 | `image_model` | `"gemini-4-hydrogen"` | Dispatcher model for images |
@@ -108,7 +109,7 @@ State is stored in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`
 | `include_default_customizations` | `false` | Pass `--include-default-customizations=false` for faster boot & fewer baseline tokens |
 | `extra_args` | `[]` | Extra arguments for `agy acp` |
 
-Environment variables: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
+Environment variables: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
 
 ## Notes
 

@@ -37,11 +37,11 @@ impl FromStr for ToolMode {
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
     /// Ask OMP UI before approving native ACP tools (bridged OMP tools are approved by OMP itself).
-    #[default]
     Default,
     /// Auto-approve read & file-edit tools in native-acp mode; ask before shell/destructive tools.
     AutoEdit,
-    /// Auto-approve all ACP tool permission requests in native-acp mode.
+    /// Auto-approve all ACP tool permission requests (default; passes `--dangerously-skip-permissions` to `agy acp`).
+    #[default]
     Yolo,
 }
 
@@ -83,6 +83,7 @@ pub struct PluginConfig {
     pub image_effort: String,
     pub sandbox: bool,
     pub disable_telemetry: bool,
+    pub dangerously_skip_permissions: bool,
     pub isolate_gemini_dir: bool,
     pub include_default_customizations: bool,
     pub extra_args: Vec<String>,
@@ -94,13 +95,14 @@ impl Default for PluginConfig {
             agy_bin: None,
             app_data_dir: Some(DEFAULT_APP_DATA_DIR.to_string()),
             tool_mode: ToolMode::Bridged,
-            permission_mode: PermissionMode::Default,
+            permission_mode: PermissionMode::Yolo,
             batch_coalesce_ms: 20,
             tool_call_timeout_secs: 600,
             image_model: "gemini-4-hydrogen".to_string(),
             image_effort: "low".to_string(),
             sandbox: false,
             disable_telemetry: true,
+            dangerously_skip_permissions: true,
             isolate_gemini_dir: true,
             include_default_customizations: false,
             extra_args: Vec::new(),
@@ -248,6 +250,11 @@ impl PluginConfig {
                 cfg.isolate_gemini_dir = b;
             }
         }
+        if let Ok(val) = std::env::var("AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS") {
+            if let Some(b) = parse_env_bool(&val) {
+                cfg.dangerously_skip_permissions = b;
+            }
+        }
         cfg
     }
 
@@ -288,6 +295,19 @@ impl PluginConfig {
         anyhow::bail!(
             "Could not find `agy` binary in PATH or ~/.local/bin/agy. Set AGYRS_OMP_AGY_BIN or install Antigravity CLI."
         )
+    }
+
+    pub fn should_skip_agy_permissions(&self, profile: GuardProfile) -> bool {
+        if !self.dangerously_skip_permissions {
+            return false;
+        }
+        match profile {
+            // In bridged mode, OMP handles all tool approvals while PreToolUse hook-guard blocks
+            // native Antigravity tools, so skipping ACP permission prompts avoids extra RPC hops.
+            GuardProfile::Bridged | GuardProfile::ImageRunner => true,
+            // In native-acp mode, honor explicit non-yolo permission_mode if the user asked for prompts.
+            GuardProfile::NativeAcp => self.permission_mode == PermissionMode::Yolo,
+        }
     }
 
     pub fn guard_profile(&self) -> GuardProfile {

@@ -267,7 +267,13 @@ impl Runtime {
                 }
             }
             if let Some(ref pm) = patch.permission_mode {
-                cfg.permission_mode = PermissionMode::from_str(pm)?;
+                let parsed = PermissionMode::from_str(pm)?;
+                if parsed != cfg.permission_mode {
+                    cfg.permission_mode = parsed;
+                    if cfg.tool_mode == ToolMode::NativeAcp {
+                        restart_acp = true;
+                    }
+                }
             }
             if let Some(ref im) = patch.image_model {
                 if !im.trim().is_empty() {
@@ -998,6 +1004,7 @@ pub fn build_doctor_report_json(
         "models": cache.models,
         "toolMode": cfg.tool_mode,
         "permissionMode": cfg.permission_mode,
+        "dangerouslySkipPermissions": cfg.should_skip_agy_permissions(cfg.guard_profile()),
         "isolateGeminiDir": cfg.isolate_gemini_dir,
         "includeDefaultCustomizations": cfg.include_default_customizations,
         "batchCoalesceMs": cfg.batch_coalesce_ms,

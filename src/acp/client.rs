@@ -130,6 +130,9 @@ impl StdioAcpBackend {
         if !config.include_default_customizations {
             args.push("--include-default-customizations=false".to_string());
         }
+        if config.should_skip_agy_permissions(profile) {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
         if config.sandbox {
             args.push("--sandbox".to_string());
         }
