@@ -370,17 +370,20 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            return meta.permissions().mode() & 0o111 != 0;
+        if !path.is_file() {
+            return false;
         }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
     }
-    true
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 impl ModelsCache {

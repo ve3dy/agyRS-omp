@@ -98,12 +98,27 @@ fn save_cached_check(res: &UpdateCheckResult) {
     }
 }
 
+fn github_token() -> Option<String> {
+    std::env::var("AGYRS_OMP_GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .or_else(|_| std::env::var("GH_TOKEN"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn http_client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .user_agent(format!("agyrs-omp/{}", current_version()))
-        .build()
-        .context("failed to build HTTP client")
+        .user_agent(format!("agyrs-omp/{}", current_version()));
+    if let Some(token) = github_token() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+            builder = builder.default_headers(headers);
+        }
+    }
+    builder.build().context("failed to build HTTP client")
 }
 
 /// Check GitHub Releases for a newer version of `agyrs-omp`.
