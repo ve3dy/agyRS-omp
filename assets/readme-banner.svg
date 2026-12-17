@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2400 640" width="2400" height="640">
+  <defs>
+    <clipPath id="bannerClip">
+      <rect x="0" y="0" width="2400" height="640" rx="44" ry="44"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#bannerClip)">
+    <rect x="0" y="0" width="2400" height="640" fill="#FFF7EC"/>
+
+    <!-- Top-left cropped Antigravity arch + 9 crisp concentric gravity-field contour stripes -->
+    <g transform="translate(36, 92) rotate(168) scale(5.4) translate(-50, -50)">
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffebdc" stroke="#ffebdc" stroke-width="90.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="87.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffe3d1" stroke="#ffe3d1" stroke-width="80.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="77.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffd8c2" stroke="#ffd8c2" stroke-width="70.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="67.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffcbb1" stroke="#ffcbb1" stroke-width="60.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="57.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffbe9f" stroke="#ffbe9f" stroke-width="50.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="47.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffaf8c" stroke="#ffaf8c" stroke-width="40.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="37.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffa077" stroke="#ffa077" stroke-width="30.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="27.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff9062" stroke="#ff9062" stroke-width="20.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="17.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff804c" stroke="#ff804c" stroke-width="10.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="7.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 C 75 88, 70 84, 67 76 C 62 62, 59 38, 50 38 C 41 38, 38 62, 33 76 C 30 84, 25 88, 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F"/>
+    </g>
+
+    <!-- Bottom-right cropped Antigravity arch + 9 crisp concentric gravity-field contour stripes -->
+    <g transform="translate(2364, 548) rotate(-12) scale(5.4) translate(-50, -50)">
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffebdc" stroke="#ffebdc" stroke-width="90.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="87.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffe3d1" stroke="#ffe3d1" stroke-width="80.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="77.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffd8c2" stroke="#ffd8c2" stroke-width="70.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="67.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffcbb1" stroke="#ffcbb1" stroke-width="60.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="57.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffbe9f" stroke="#ffbe9f" stroke-width="50.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="47.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffaf8c" stroke="#ffaf8c" stroke-width="40.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="37.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ffa077" stroke="#ffa077" stroke-width="30.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="27.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff9062" stroke="#ff9062" stroke-width="20.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="17.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#ff804c" stroke="#ff804c" stroke-width="10.000" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 L 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FFF7EC" stroke="#FFF7EC" stroke-width="7.900" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 C 75 88, 70 84, 67 76 C 62 62, 59 38, 50 38 C 41 38, 38 62, 33 76 C 30 84, 25 88, 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F"/>
+    </g>
+
+    <!-- Exactly centered horizontal lockup: Arch mark + agyRS-omp wordmark -->
+    <g id="lockup" transform="translate(21, 0)">
+      <g transform="translate(602, 152) scale(2.36)">
+        <path d="M 50 12 C 62 12, 70 22, 76 41 C 81 56, 86 68, 91 77 C 94 83, 89 88, 82 88 C 75 88, 70 84, 67 76 C 62 62, 59 38, 50 38 C 41 38, 38 62, 33 76 C 30 84, 25 88, 18 88 C 11 88, 6 83, 9 77 C 14 68, 19 56, 24 41 C 30 22, 38 12, 50 12 Z" fill="#FF5E1F"/>
+      </g>
+      <text
+        x="854"
+        y="328"
+        fill="#161412"
+        font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+        font-size="168"
+        font-weight="700"
+        letter-spacing="-5.5"
+      >agyRS-omp</text>
+    </g>
+
+    <!-- Centered editorial subtitle matching lockup width (~1055px) -->
+    <text
+      x="1200"
+      y="462"
+      text-anchor="middle"
+      fill="#161412"
+      font-family="'Helvetica Neue', Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+      font-size="54"
+      font-weight="400"
+      letter-spacing="-0.4"
+      opacity="0.92"
+    >Antigravity ACP for Oh-My-Pi, built in Rust</text>
+  </g>
+</svg>
