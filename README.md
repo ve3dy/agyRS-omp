@@ -19,14 +19,13 @@
 </p>
 
 <p align="center">
-  Run Google Antigravity models inside <a href="https://github.com/can1357/oh-my-pi">Oh-My-Pi</a> with exclusive OMP tool execution, exact token and speed counters, and Nano Banana image generation.
+  Run Google Antigravity models inside <a href="https://github.com/can1357/oh-my-pi">Oh-My-Pi</a> with exclusive OMP tool execution and Nano Banana image generation.
   <br>
   Mirrors: <a href="https://github.com/ve3dy/agyRS-omp">GitHub</a> · <a href="https://gitlab.com/ve3dy/agyRS-omp">GitLab</a>
 </p>
 
 ## Features
 
-- **Native OMP metrics:** Streams thinking, text, tool calls, `ttft`, `duration`, `reasoningTokens`, and exact per-step token and cache deltas so OMP's `tok/s` counter and context bar work like a built-in model.
 - **Exclusive OMP tools:** Bridges every OMP tool (`read`, `edit`, `write`, `bash`, `grep`, `find`, `glob`, `lsp`, `ast_edit`, `task`, `todo`, `web_search`, extensions, and MCP tools) over an authenticated loopback HTTP MCP server, while a fast Rust `PreToolUse` hook (`agyrs-omp hook-guard`) blocks native Antigravity tools including read-only `read_file`.
 - **Fast boot and low overhead:** Isolates `agy acp` in a dedicated `--gemini-dir` with `--include-default-customizations=false`, skips redundant config RPCs, warms up the ACP backend on `session_start`, and caches unchanged tool schemas across turns.
 - **No permission stalls:** Passes `--dangerously-skip-permissions` to `agy acp` by default so OMP stays in charge of tool approvals.
