@@ -1,4 +1,8 @@
 use crate::acp::protocol::SessionNewResult;
+use crate::accounts::{
+    AccountProfile, DEFAULT_ACCOUNT_ID, DEFAULT_FAILOVER_COOLDOWN_SECS, account_home_dir,
+    account_root_dir, validate_account_id,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -75,6 +79,10 @@ pub enum GuardProfile {
 pub struct PluginConfig {
     pub agy_bin: Option<String>,
     pub app_data_dir: Option<String>,
+    pub active_account: String,
+    pub accounts: Vec<AccountProfile>,
+    pub auto_failover: bool,
+    pub failover_cooldown_secs: u64,
     pub tool_mode: ToolMode,
     pub permission_mode: PermissionMode,
     pub batch_coalesce_ms: u64,
@@ -95,6 +103,10 @@ impl Default for PluginConfig {
         Self {
             agy_bin: None,
             app_data_dir: Some(DEFAULT_APP_DATA_DIR.to_string()),
+            active_account: DEFAULT_ACCOUNT_ID.to_string(),
+            accounts: vec![AccountProfile::default_system()],
+            auto_failover: true,
+            failover_cooldown_secs: DEFAULT_FAILOVER_COOLDOWN_SECS,
             tool_mode: ToolMode::Bridged,
             permission_mode: PermissionMode::Yolo,
             batch_coalesce_ms: 20,
@@ -187,19 +199,39 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Prepare an isolated `--gemini-dir` under `state_dir()` so `agy acp` does not load unrelated
-/// user Antigravity MCP servers/skills/rules and installs our compiled Rust `PreToolUse` guard
-/// hook for 100% tool-exclusivity enforcement (including read-only native tools like `read_file`).
-pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
+/// Prepare an isolated `--gemini-dir` under `state_dir()` (or under `accounts/<id>/` for isolated
+/// accounts) so `agy acp` does not load unrelated user Antigravity MCP servers/skills/rules and
+/// installs our compiled Rust `PreToolUse` guard hook for 100% tool-exclusivity enforcement.
+///
+/// For isolated accounts (`isolated_home == true`), also links `<gemini_dir>/<app_data_dir>` to
+/// `../home/.gemini/<app_data_dir>` so `agy acp` shares the exact file-based OAuth token written
+/// by `agy login` (and read by `agy login --status` / `agy usage` / `agy logout`).
+pub fn ensure_isolated_gemini_dir_for_account(
+    profile: GuardProfile,
+    account: &AccountProfile,
+    app_data_dir: Option<&str>,
+) -> Result<PathBuf> {
     let subdir = match profile {
         GuardProfile::Bridged => "agy-gemini-bridged",
         GuardProfile::NativeAcp => "agy-gemini-native",
         GuardProfile::ImageRunner => "agy-gemini-image",
     };
-    let root = state_dir().join(subdir);
+    let root = if account.isolated_home {
+        account_root_dir(&account.id).join(subdir)
+    } else {
+        state_dir().join(subdir)
+    };
     let config_dir = root.join("config");
     std::fs::create_dir_all(&config_dir)
         .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
+
+    if account.isolated_home {
+        let app_dir_name = app_data_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_APP_DATA_DIR);
+        link_isolated_app_data_dir(&root, &account.id, app_dir_name)?;
+    }
 
     let hooks_path = config_dir.join("hooks.json");
     match profile {
@@ -248,6 +280,83 @@ pub fn ensure_isolated_gemini_dir(profile: GuardProfile) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn link_isolated_app_data_dir(
+    gemini_dir: &Path,
+    account_id: &str,
+    app_dir_name: &str,
+) -> Result<()> {
+    let home_app_data = account_home_dir(account_id)
+        .join(".gemini")
+        .join(app_dir_name);
+    std::fs::create_dir_all(&home_app_data).with_context(|| {
+        format!(
+            "failed to create isolated home app data dir {}",
+            home_app_data.display()
+        )
+    })?;
+    let profile_app_data = gemini_dir.join(app_dir_name);
+
+    #[cfg(unix)]
+    {
+        let rel_target = PathBuf::from("..")
+            .join("home")
+            .join(".gemini")
+            .join(app_dir_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&profile_app_data) {
+            if meta.file_type().is_symlink() {
+                if std::fs::read_link(&profile_app_data).ok().as_deref() == Some(rel_target.as_path())
+                {
+                    return Ok(());
+                }
+                let _ = std::fs::remove_file(&profile_app_data);
+            } else if meta.is_dir() {
+                // Preserve any existing token files if an older version created a real dir here.
+                for rel_file in [
+                    "antigravity-oauth-token-unified",
+                    "antigravity-oauth-token-unified-session",
+                ] {
+                    let src = profile_app_data.join(rel_file);
+                    let dst = home_app_data.join(rel_file);
+                    if src.is_file() && !dst.exists() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&profile_app_data);
+            } else {
+                let _ = std::fs::remove_file(&profile_app_data);
+            }
+        }
+        std::os::unix::fs::symlink(&rel_target, &profile_app_data).with_context(|| {
+            format!(
+                "failed to symlink {} -> {}",
+                profile_app_data.display(),
+                rel_target.display()
+            )
+        })?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&profile_app_data)?;
+        for rel_file in [
+            "antigravity-oauth-token-unified",
+            "antigravity-oauth-token-unified-session",
+            "cache/onboarding.json",
+        ] {
+            let src = home_app_data.join(rel_file);
+            let dst = profile_app_data.join(rel_file);
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn quote_hook_command_path(s: &str) -> String {
     #[cfg(windows)]
     {
@@ -292,7 +401,190 @@ impl PluginConfig {
         {
             cfg.auto_update_check = false;
         }
+        if let Ok(val) = std::env::var("AGYRS_OMP_AUTO_FAILOVER")
+            && let Some(b) = parse_env_bool(&val)
+        {
+            cfg.auto_failover = b;
+        }
+        cfg.normalize_accounts();
+        if let Ok(acct) = std::env::var("AGYRS_OMP_ACCOUNT")
+            && let Ok(norm) = validate_account_id(&acct)
+            && cfg.find_account(&norm).is_some_and(|a| !a.disabled)
+        {
+            cfg.active_account = norm;
+        }
         cfg
+    }
+
+    pub fn normalize_accounts(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.accounts.len().max(1));
+        for mut acct in std::mem::take(&mut self.accounts) {
+            if let Ok(norm) = validate_account_id(&acct.id)
+                && seen.insert(norm.clone())
+            {
+                acct.id = norm;
+                cleaned.push(acct);
+            }
+        }
+        if cleaned.is_empty() {
+            cleaned.push(AccountProfile::default_system());
+        }
+        self.accounts = cleaned;
+        self.failover_cooldown_secs = self.failover_cooldown_secs.clamp(15, 3600);
+
+        let active_norm = validate_account_id(&self.active_account).ok();
+        let active_valid = active_norm
+            .as_deref()
+            .and_then(|id| self.accounts.iter().find(|a| a.id == id && !a.disabled))
+            .is_some();
+        if let Some(id) = active_norm.filter(|_| active_valid) {
+            self.active_account = id;
+        } else {
+            self.active_account = self
+                .accounts
+                .iter()
+                .find(|a| !a.disabled)
+                .unwrap_or(&self.accounts[0])
+                .id
+                .clone();
+        }
+    }
+
+    pub fn active_account_profile(&self) -> AccountProfile {
+        self.accounts
+            .iter()
+            .find(|a| a.id == self.active_account)
+            .cloned()
+            .or_else(|| self.accounts.first().cloned())
+            .unwrap_or_else(AccountProfile::default_system)
+    }
+
+    pub fn find_account(&self, raw_id: &str) -> Option<&AccountProfile> {
+        let norm = validate_account_id(raw_id).ok()?;
+        self.accounts.iter().find(|a| a.id == norm)
+    }
+
+    pub fn find_account_mut(&mut self, raw_id: &str) -> Option<&mut AccountProfile> {
+        let norm = validate_account_id(raw_id).ok()?;
+        self.accounts.iter_mut().find(|a| a.id == norm)
+    }
+
+    pub fn add_account(&mut self, raw_id: &str) -> Result<AccountProfile> {
+        self.normalize_accounts();
+        let profile = AccountProfile::new_isolated(raw_id)?;
+        if self.accounts.iter().any(|a| a.id == profile.id) {
+            anyhow::bail!("Account '{}' already exists", profile.id);
+        }
+        self.accounts.push(profile.clone());
+        Ok(profile)
+    }
+
+    pub fn set_active_account(&mut self, raw_id: &str) -> Result<AccountProfile> {
+        self.normalize_accounts();
+        let norm = validate_account_id(raw_id)?;
+        let Some(acct) = self.accounts.iter().find(|a| a.id == norm).cloned() else {
+            let names: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
+            anyhow::bail!(
+                "Unknown account '{norm}'. Available accounts: {}",
+                names.join(", ")
+            );
+        };
+        if acct.disabled {
+            anyhow::bail!(
+                "Account '{norm}' is disabled. Enable it first with `/agyrs account enable {norm}`"
+            );
+        }
+        self.active_account = norm;
+        Ok(acct)
+    }
+
+    pub fn remove_account(&mut self, raw_id: &str) -> Result<AccountProfile> {
+        self.normalize_accounts();
+        let norm = validate_account_id(raw_id)?;
+        if norm == DEFAULT_ACCOUNT_ID {
+            anyhow::bail!(
+                "Cannot remove the built-in '{DEFAULT_ACCOUNT_ID}' account. You can disable it instead."
+            );
+        }
+        let Some(pos) = self.accounts.iter().position(|a| a.id == norm) else {
+            anyhow::bail!("Unknown account '{norm}'");
+        };
+        if self.accounts.len() <= 1 {
+            anyhow::bail!("Cannot remove the last remaining account");
+        }
+        let removed = self.accounts.remove(pos);
+        if self.active_account == removed.id {
+            self.active_account = self
+                .accounts
+                .iter()
+                .find(|a| !a.disabled)
+                .unwrap_or(&self.accounts[0])
+                .id
+                .clone();
+        }
+        Ok(removed)
+    }
+
+    pub fn set_account_disabled(&mut self, raw_id: &str, disabled: bool) -> Result<AccountProfile> {
+        self.normalize_accounts();
+        let norm = validate_account_id(raw_id)?;
+        let Some(idx) = self.accounts.iter().position(|a| a.id == norm) else {
+            anyhow::bail!("Unknown account '{norm}'");
+        };
+        if disabled {
+            let other_enabled = self
+                .accounts
+                .iter()
+                .enumerate()
+                .any(|(i, a)| i != idx && !a.disabled);
+            if !other_enabled {
+                anyhow::bail!("Cannot disable '{norm}': at least one account must remain enabled");
+            }
+        }
+        self.accounts[idx].disabled = disabled;
+        if disabled
+            && self.active_account == norm
+            && let Some(next) = self.accounts.iter().find(|a| !a.disabled)
+        {
+            self.active_account = next.id.clone();
+        }
+        Ok(self.accounts[idx].clone())
+    }
+
+    pub fn update_account_metadata(
+        &mut self,
+        account_id: &str,
+        email: Option<String>,
+        tier_name: Option<String>,
+    ) -> bool {
+        let Some(acct) = self.find_account_mut(account_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if email.is_some() && acct.email != email {
+            acct.email = email;
+            changed = true;
+        }
+        if tier_name.is_some() && acct.tier_name != tier_name {
+            acct.tier_name = tier_name;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn clear_account_metadata(&mut self, account_id: &str) -> bool {
+        let Some(acct) = self.find_account_mut(account_id) else {
+            return false;
+        };
+        let changed = acct.email.is_some() || acct.tier_name.is_some();
+        acct.email = None;
+        acct.tier_name = None;
+        changed
+    }
+
+    pub fn enabled_account_count(&self) -> usize {
+        self.accounts.iter().filter(|a| !a.disabled).count()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -743,5 +1035,50 @@ mod tests {
             resolve_effort(&models, "gemini-4-neon", Some("high"), true).as_deref(),
             Some("low")
         );
+    }
+
+    #[test]
+    fn config_account_management_lifecycle() {
+        let mut cfg = PluginConfig::default();
+        assert_eq!(cfg.active_account, "default");
+        assert_eq!(cfg.accounts.len(), 1);
+        assert!(!cfg.active_account_profile().isolated_home);
+        assert!(cfg.auto_failover);
+
+        let work = cfg.add_account("Work").unwrap();
+        assert_eq!(work.id, "work");
+        assert!(work.isolated_home);
+        assert!(cfg.add_account("work").is_err());
+
+        cfg.set_active_account("work").unwrap();
+        assert_eq!(cfg.active_account, "work");
+
+        // Disabling active account auto-switches to remaining enabled account.
+        cfg.set_account_disabled("work", true).unwrap();
+        assert_eq!(cfg.active_account, "default");
+        // Cannot disable last enabled account.
+        assert!(cfg.set_account_disabled("default", true).is_err());
+        // Cannot switch to disabled account.
+        assert!(cfg.set_active_account("work").is_err());
+
+        cfg.set_account_disabled("work", false).unwrap();
+        cfg.set_active_account("work").unwrap();
+
+        // Removing active non-default account falls back to default.
+        assert!(cfg.remove_account("default").is_err());
+        let removed = cfg.remove_account("work").unwrap();
+        assert_eq!(removed.id, "work");
+        assert_eq!(cfg.active_account, "default");
+
+        // normalize_accounts recovers if active_account points to a disabled account.
+        cfg.add_account("backup").unwrap();
+        cfg.accounts
+            .iter_mut()
+            .find(|a| a.id == "backup")
+            .unwrap()
+            .disabled = true;
+        cfg.active_account = "backup".to_string();
+        cfg.normalize_accounts();
+        assert_eq!(cfg.active_account, "default");
     }
 }

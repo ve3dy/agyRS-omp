@@ -1,4 +1,5 @@
 use crate::acp::client::{AcpBackend, PermissionHandler, StdioAcpBackend};
+use crate::accounts::classify_failover_error;
 use crate::acp::protocol::SessionUpdateEvent;
 use crate::config::{GuardProfile, PluginConfig};
 use crate::permissions::{PermissionPolicy, decision_to_outcome_no_prompt};
@@ -68,11 +69,88 @@ pub async fn run_nano_banana(
         Box::pin(async move { decision_to_outcome_no_prompt(policy.evaluate(&params)) })
     });
 
-    let backend =
-        StdioAcpBackend::connect(config, GuardProfile::ImageRunner, Some(perm_handler)).await?;
-    let res = execute_image_session(backend.as_ref(), config, req, &cwd, cancel_rx).await;
-    backend.shutdown().await;
-    res
+    // Build ordered candidate accounts starting with the active account.
+    let mut cfg_norm = config.clone();
+    cfg_norm.normalize_accounts();
+    let enabled: Vec<_> = cfg_norm
+        .accounts
+        .iter()
+        .filter(|a| !a.disabled)
+        .cloned()
+        .collect();
+    let start_idx = enabled
+        .iter()
+        .position(|a| a.id == cfg_norm.active_account)
+        .unwrap_or(0);
+    let ordered: Vec<_> = if cfg_norm.auto_failover && enabled.len() > 1 {
+        (0..enabled.len())
+            .map(|offset| enabled[(start_idx + offset) % enabled.len()].clone())
+            .collect()
+    } else {
+        vec![cfg_norm.active_account_profile()]
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, account) in ordered.iter().enumerate() {
+        let backend = match StdioAcpBackend::connect_for_account(
+            &cfg_norm,
+            account,
+            GuardProfile::ImageRunner,
+            Some(Arc::clone(&perm_handler)),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if idx + 1 < ordered.len() && classify_failover_error(&msg).is_some() {
+                    errors.push(format!("{}: {msg}", account.id));
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        let res = execute_image_session(
+            backend.as_ref(),
+            &cfg_norm,
+            req,
+            &cwd,
+            cancel_rx.clone(),
+        )
+        .await;
+        backend.shutdown().await;
+
+        match res {
+            Ok(ok) => return Ok(ok),
+            Err(err) => {
+                let cancelled = cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+                let msg = format!("{err:#}");
+                if !cancelled
+                    && idx + 1 < ordered.len()
+                    && classify_failover_error(&msg).is_some()
+                {
+                    errors.push(format!("{}: {msg}", account.id));
+                    continue;
+                }
+                if !errors.is_empty() {
+                    errors.push(format!("{}: {msg}", account.id));
+                    anyhow::bail!(
+                        "All {} Antigravity accounts failed image generation: {}",
+                        errors.len(),
+                        errors.join(" | ")
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "All {} Antigravity accounts failed image generation: {}",
+        errors.len(),
+        errors.join(" | ")
+    )
 }
 
 async fn execute_image_session(

@@ -29,6 +29,8 @@
 - **Exclusive OMP tools:** Bridges every OMP tool (`read`, `edit`, `write`, `bash`, `grep`, `find`, `glob`, `lsp`, `ast_edit`, `task`, `todo`, `web_search`, extensions, and MCP tools) over an authenticated loopback HTTP MCP server, while a fast Rust `PreToolUse` hook (`agyrs-omp hook-guard`) blocks native Antigravity tools including read-only `read_file`.
 - **Fast boot and low overhead:** Isolates `agy acp` in a dedicated `--gemini-dir` with `--include-default-customizations=false`, skips redundant config RPCs, warms up the ACP backend on `session_start`, and caches unchanged tool schemas across turns.
 - **No permission stalls:** Passes `--dangerously-skip-permissions` to `agy acp` by default so OMP stays in charge of tool approvals.
+- **Multi-account pooling & failover:** Add isolated Google accounts via `/agyrs login` (automatically named from Gmail), fail over seamlessly on quota/429/auth/503 errors, and inspect live pooled or active-only quotas directly inside OMP's native `/usage` dashboard.
+- **Interactive `/agyrs` UX & autocompletion:** Tab-completes subcommands, flags, and account names in OMP, and opens native interactive pickers when arguments are omitted.
 - **Nano Banana image generation:** Exposes `antigravity_generate_image` and `/agyrs image` to every model in OMP.
 - **Built-in updater:** Checks GitHub Releases every 24 hours and updates in place with SHA-256 verification via `/agyrs update` or `agyrs-omp update`.
 
@@ -93,22 +95,43 @@ Models and thinking effort levels are discovered live from `agy acp` and cached 
 
 | Command | Description |
 | --- | --- |
-| `/agyrs doctor` (or `/agyrs status`) | Show ACP health, tier, discovered models, active modes, sessions, and update status |
+| `/agyrs doctor` (or `/agyrs status`) | Show ACP health, active account, failover state, tier, discovered models, modes, and sessions |
+| `/agyrs login [name\|method] [--no-login]` | Open interactive picker to add a new account or re-authenticate an existing one (or pass a new/existing `<name>` directly) |
+| `/agyrs logout [name] [--keep]` | Open interactive picker (or pass `<name>`) to sign out and remove an isolated account (`--keep` signs out only; `default` signs out only) |
+| `/agyrs account list [--usage]` | List all configured Antigravity accounts with live sign-in status, cooldowns, and optional quota |
+| `/agyrs account use [name]` | Open account picker (or pass `<name>`) to switch the active Antigravity account live |
+| `/agyrs account enable\|disable [name]` | Open picker (or pass `<name>`) to include or exclude an account from switching, failover, and pooled `/usage` |
+| `/agyrs account usage [name]` | Query live `agy usage` quota remaining across one or all accounts |
+| `/agyrs account failover [on\|off] [cooldown_secs]` | Open picker (or pass args) to configure automatic failover and cooldown duration (default `300s`) |
 | `/agyrs models` | Refresh models and effort levels from `agy acp` |
-| `/agyrs mode <bridged\|native-acp> [yolo\|auto-edit\|default]` | Switch tool execution and permission mode |
-| `/agyrs image <prompt>` | Generate an image with Nano Banana |
+| `/agyrs mode [bridged\|native-acp] [yolo\|auto-edit\|default]` | Open mode picker (or pass args) to switch tool execution and permission mode |
+| `/agyrs image [prompt]` | Open prompt input (or pass `<prompt>`) to generate an image with Nano Banana |
 | `/agyrs update [--check\|--force]` | Check for or install the latest GitHub Release |
-| `/agyrs login [oauth-personal\|gemini-api-key\|agent-platform]` | Authenticate through `agy acp` |
-| `/agyrs logout` | Sign out of Antigravity ACP |
 
 ### CLI
 
 ```bash
 agyrs-omp doctor
+agyrs-omp account list [--usage]
+agyrs-omp account add <name> [--login] [--no-browser]
+agyrs-omp account use <name>
+agyrs-omp account login [name] [--no-browser]
+agyrs-omp account logout [name]
+agyrs-omp account remove <name>
+agyrs-omp account enable <name> | disable <name>
+agyrs-omp account usage [name]
+agyrs-omp account failover --enabled <true|false> [--cooldown <secs>]
 agyrs-omp models [--cwd <path>] [--omp-format]
 agyrs-omp image "<prompt>" [-o out.png] [--ref img.png] [--aspect-ratio 16:9] [--style "..."]
 agyrs-omp update [--check] [--force]
 ```
+
+## Multi-Account & Auto-Failover
+
+- **`default` account**: Uses your normal Antigravity login (`agy login` / OS keychain) with zero migration needed.
+- **Additional accounts** (e.g. `/agyrs login` → `+ Add new account`, `/agyrs login work`, or `agyrs-omp account add work --login`): When no name is provided, the account is automatically named from the signed-in Google email (e.g. `alice@gmail.com` → `alice`), with atomic rollback if sign-in is cancelled or fails. Each account gets a private (`0700`) isolated home directory and `--gemini-dir` under `~/.omp/agent/agyrs-omp/accounts/<name>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, so `agy` stores separate per-account OAuth tokens on disk without touching or overwriting your OS keychain / primary login. Use `/agyrs logout` (or `/agyrs logout work`) to sign out and remove an isolated account.
+- **Native OMP `/usage` dashboard**: Quotas appear directly inside OMP's `/usage` command. When auto-failover is `on`, enabled accounts are pooled into 4 concise overview bars (`Gemini 5h`, `Gemini 7d`, `Claude/GPT 5h`, `Claude/GPT 7d`) with per-account breakdowns in Details (`Enter` / `d`); disabled accounts are excluded, and turning auto-failover `off` switches `/usage` to show only the active account's quota.
+- **Automatic failover** *(enabled by default)*: When a turn fails before streaming content due to quota exhaustion, HTTP 429 / `RESOURCE_EXHAUSTED`, auth errors (`Authentication required` / 401 / 403), or 503 overload, `agyrs-omp` puts the failed account into cooldown (respecting any retry-after hint or `failover_cooldown_secs`), switches to the next healthy enabled account, replays conversation history seamlessly, and completes the turn. Mid-stream failures arm the next account for subsequent turns without duplicating partial output.
 
 ## Modes
 
@@ -123,6 +146,10 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | --- | --- | --- |
 | `agy_bin` | auto | Path to `agy` binary |
 | `app_data_dir` | `"antigravity-cli"` | Passed as `--app_data_dir` to `agy acp` |
+| `active_account` | `"default"` | Currently active Antigravity account profile |
+| `accounts` | `[{"id":"default",...}]` | Configured account profiles (isolated named accounts stored under `accounts/<id>/`) |
+| `auto_failover` | `true` | Automatically fail over to the next healthy account on quota/rate-limit/auth errors |
+| `failover_cooldown_secs` | `300` | Default cooldown seconds before retrying a rate-limited account (15 to 3600 s) |
 | `tool_mode` | `"bridged"` | `"bridged"` or `"native-acp"` |
 | `permission_mode` | `"yolo"` | `"yolo"`, `"auto-edit"`, or `"default"` |
 | `dangerously_skip_permissions` | `true` | Pass `--dangerously-skip-permissions` to `agy acp` (`hook-guard` still blocks native tools in `bridged` mode) |
@@ -137,7 +164,7 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `auto_update_check` | `true` | Background 24h update check against GitHub Releases |
 | `extra_args` | `[]` | Additional flags passed to `agy acp` |
 
-Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
+Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_ACCOUNT`, `AGYRS_OMP_AUTO_FAILOVER`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
 
 ### Notes
 

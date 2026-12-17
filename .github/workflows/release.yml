@@ -82,9 +82,35 @@ jobs:
           (cd artifacts && sha256sum agyrs-omp-* plugin-index.js package.json > SHA256SUMS.txt)
           cat artifacts/SHA256SUMS.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > artifacts/RELEASE_NOTES.md
+          if [[ -s artifacts/RELEASE_NOTES.md ]]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            cat artifacts/RELEASE_NOTES.md
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            rm -f artifacts/RELEASE_NOTES.md
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: artifacts/*
+          name: ${{ inputs.tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'artifacts/RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          files: |
+            artifacts/agyrs-omp-*
+            artifacts/plugin-index.js
+            artifacts/package.json
+            artifacts/SHA256SUMS.txt

@@ -1,3 +1,4 @@
+mod accounts;
 mod acp;
 mod config;
 mod ipc;
@@ -8,6 +9,10 @@ mod runtime;
 mod sync;
 mod updater;
 
+use crate::accounts::{
+    account_root_dir, ensure_account_home_dir, probe_account_status, probe_account_usage,
+    run_cli_login, run_cli_logout, validate_account_id,
+};
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
 use crate::config::{PluginConfig, to_omp_model_json};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
@@ -73,6 +78,79 @@ enum Commands {
         /// Reinstall even if already on the latest version
         #[arg(long)]
         force: bool,
+    },
+    /// Manage multiple Antigravity accounts, switching, quota usage, and auto-failover
+    Account {
+        #[command(subcommand)]
+        action: AccountCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AccountCommand {
+    /// List configured accounts with live sign-in status (and optional quota usage)
+    List {
+        /// Also query live `agy usage` quota limits for signed-in accounts
+        #[arg(long)]
+        usage: bool,
+    },
+    /// Add a new isolated Antigravity account profile
+    Add {
+        /// Account profile name (lowercase letters, digits, '-' or '_')
+        name: String,
+        /// Sign in interactively right after creating the account
+        #[arg(long)]
+        login: bool,
+        /// Use paste-code flow instead of opening a browser (with --login)
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Switch the active Antigravity account
+    Use {
+        /// Account profile name
+        name: String,
+    },
+    /// Sign in to an Antigravity account (defaults to active account)
+    Login {
+        /// Account profile name (defaults to active account)
+        name: Option<String>,
+        /// Print sign-in URL and paste authorization code instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Sign out of an Antigravity account (defaults to active account)
+    Logout {
+        /// Account profile name (defaults to active account)
+        name: Option<String>,
+    },
+    /// Remove a non-default isolated account profile and its stored credentials
+    Remove {
+        /// Account profile name
+        name: String,
+    },
+    /// Enable an account for switching and auto-failover
+    Enable {
+        /// Account profile name
+        name: String,
+    },
+    /// Disable an account (excluded from auto-failover without deleting credentials)
+    Disable {
+        /// Account profile name
+        name: String,
+    },
+    /// Show live quota usage from `agy usage` for one or all accounts
+    Usage {
+        /// Optional account profile name (omit to check all accounts)
+        name: Option<String>,
+    },
+    /// Configure automatic failover on quota/auth errors
+    Failover {
+        /// Enable or disable auto-failover (on|off|true|false)
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Default cooldown seconds for a rate-limited account (15..3600)
+        #[arg(long)]
+        cooldown: Option<u64>,
     },
 }
 
@@ -175,6 +253,265 @@ async fn run_async(command: Commands) -> Result<()> {
                 let res = updater::perform_update(force).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
+            Ok(())
+        }
+        Commands::Account { action } => run_account_cli(cfg, action).await,
+    }
+}
+
+async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Result<()> {
+    use serde_json::json;
+
+    match action {
+        AccountCommand::List { usage } => {
+            let agy_bin = cfg.resolve_agy_bin().ok();
+            let mut rows = Vec::with_capacity(cfg.accounts.len());
+            let mut changed = false;
+            for acct in cfg.accounts.clone() {
+                let probe = match &agy_bin {
+                    Some(bin) => probe_account_status(bin, &acct).await.ok(),
+                    None => None,
+                };
+                if let Some(p) = &probe {
+                    if p.signed_in && p.email.is_some() {
+                        if cfg.update_account_metadata(&acct.id, p.email.clone(), None) {
+                            changed = true;
+                        }
+                    } else if !p.signed_in && cfg.clear_account_metadata(&acct.id) {
+                        changed = true;
+                    }
+                }
+                let mut row = json!({
+                    "id": acct.id,
+                    "active": acct.id == cfg.active_account,
+                    "isolatedHome": acct.isolated_home,
+                    "disabled": acct.disabled,
+                    "email": probe.as_ref().and_then(|p| p.email.clone()).or(acct.email.clone()),
+                    "tierName": acct.tier_name,
+                    "signedIn": probe.as_ref().map(|p| p.signed_in),
+                    "authMethod": probe.as_ref().and_then(|p| p.method.clone()),
+                });
+                if usage
+                    && let Some(bin) = &agy_bin
+                    && probe.as_ref().is_none_or(|p| p.signed_in)
+                {
+                    match probe_account_usage(bin, &acct).await {
+                        Ok(entries) => row["usage"] = serde_json::to_value(entries)?,
+                        Err(err) => row["usageError"] = json!(format!("{err:#}")),
+                    }
+                }
+                rows.push(row);
+            }
+            if changed {
+                let _ = cfg.save();
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "activeAccount": cfg.active_account,
+                    "autoFailover": cfg.auto_failover,
+                    "failoverCooldownSecs": cfg.failover_cooldown_secs,
+                    "accounts": rows,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Add {
+            name,
+            login,
+            no_browser,
+        } => {
+            let profile = cfg.add_account(&name)?;
+            ensure_account_home_dir(&profile.id)?;
+            cfg.save()?;
+            let mut email = None;
+            let mut signed_in = false;
+            if login {
+                let probe = run_cli_login(&cfg, &profile, no_browser).await?;
+                signed_in = probe.signed_in;
+                email = probe.email.clone();
+                if signed_in {
+                    cfg.set_active_account(&profile.id)?;
+                    cfg.update_account_metadata(&profile.id, probe.email, None);
+                    cfg.save()?;
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "added": true,
+                    "account": profile.id,
+                    "activeAccount": cfg.active_account,
+                    "isolatedHome": profile.isolated_home,
+                    "signedIn": signed_in,
+                    "email": email,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Use { name } => {
+            let from = cfg.active_account.clone();
+            let target = cfg.set_active_account(&name)?;
+            cfg.save()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "switched": from != target.id,
+                    "from": from,
+                    "activeAccount": target.id,
+                    "email": target.email,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Login { name, no_browser } => {
+            let target = match name {
+                Some(n) => {
+                    let norm = validate_account_id(&n)?;
+                    cfg.find_account(&norm)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?
+                }
+                None => cfg.active_account_profile(),
+            };
+            let probe = run_cli_login(&cfg, &target, no_browser).await?;
+            if probe.signed_in && cfg.update_account_metadata(&target.id, probe.email.clone(), None)
+            {
+                cfg.save()?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "account": target.id,
+                    "signedIn": probe.signed_in,
+                    "email": probe.email,
+                    "method": probe.method,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Logout { name } => {
+            let target = match name {
+                Some(n) => {
+                    let norm = validate_account_id(&n)?;
+                    cfg.find_account(&norm)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?
+                }
+                None => cfg.active_account_profile(),
+            };
+            run_cli_logout(&cfg, &target).await?;
+            if cfg.clear_account_metadata(&target.id) {
+                cfg.save()?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "account": target.id,
+                    "loggedOut": true,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Remove { name } => {
+            let removed = cfg.remove_account(&name)?;
+            cfg.save()?;
+            if removed.isolated_home {
+                let dir = account_root_dir(&removed.id);
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": removed.id,
+                    "activeAccount": cfg.active_account,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Enable { name } => {
+            let acct = cfg.set_account_disabled(&name, false)?;
+            cfg.save()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "account": acct.id,
+                    "disabled": acct.disabled,
+                    "activeAccount": cfg.active_account,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Disable { name } => {
+            let acct = cfg.set_account_disabled(&name, true)?;
+            cfg.save()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "account": acct.id,
+                    "disabled": acct.disabled,
+                    "activeAccount": cfg.active_account,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Usage { name } => {
+            let bin = cfg.resolve_agy_bin()?;
+            let targets = match name {
+                Some(n) => {
+                    let norm = validate_account_id(&n)?;
+                    let acct = cfg
+                        .find_account(&norm)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?;
+                    vec![acct]
+                }
+                None => cfg.accounts.clone(),
+            };
+            let mut rows = Vec::with_capacity(targets.len());
+            for acct in targets {
+                let status = probe_account_status(&bin, &acct).await.ok();
+                let mut row = json!({
+                    "id": acct.id,
+                    "active": acct.id == cfg.active_account,
+                    "email": status.as_ref().and_then(|s| s.email.clone()).or_else(|| acct.email.clone()),
+                    "signedIn": status.as_ref().map(|s| s.signed_in),
+                });
+                match &status {
+                    Some(p) if !p.signed_in => row["error"] = json!("not signed in"),
+                    _ => match probe_account_usage(&bin, &acct).await {
+                        Ok(entries) => row["usage"] = serde_json::to_value(entries)?,
+                        Err(err) => row["error"] = json!(format!("{err:#}")),
+                    },
+                }
+                rows.push(row);
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "activeAccount": cfg.active_account,
+                    "accounts": rows,
+                }))?
+            );
+            Ok(())
+        }
+        AccountCommand::Failover { enabled, cooldown } => {
+            if let Some(en) = enabled {
+                cfg.auto_failover = en;
+            }
+            if let Some(secs) = cooldown {
+                cfg.failover_cooldown_secs = secs.clamp(15, 3600);
+            }
+            cfg.save()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "autoFailover": cfg.auto_failover,
+                    "failoverCooldownSecs": cfg.failover_cooldown_secs,
+                }))?
+            );
             Ok(())
         }
     }

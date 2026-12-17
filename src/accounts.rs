@@ -1,0 +1,1060 @@
+use crate::config::{PluginConfig, state_dir};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+pub const DEFAULT_ACCOUNT_ID: &str = "default";
+pub const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 300;
+const AUTH_FAILURE_COOLDOWN_SECS: u64 = 600;
+const TRANSIENT_OVERLOAD_COOLDOWN_SECS: u64 = 60;
+const MIN_COOLDOWN_SECS: u64 = 15;
+const MAX_COOLDOWN_SECS: u64 = 3600;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountProfile {
+    pub id: String,
+    /// When false (`default`), inherits the user's real OS HOME & keychain.
+    /// When true, isolates HOME / XDG dirs under `state_dir()/accounts/<id>/home` so `agy`
+    /// stores separate per-account credentials via its file token store without touching the OS keychain.
+    pub isolated_home: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_name: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl Default for AccountProfile {
+    fn default() -> Self {
+        Self::default_system()
+    }
+}
+
+impl AccountProfile {
+    pub fn default_system() -> Self {
+        Self {
+            id: DEFAULT_ACCOUNT_ID.to_string(),
+            isolated_home: false,
+            email: None,
+            tier_name: None,
+            disabled: false,
+        }
+    }
+
+    pub fn new_isolated(id: impl Into<String>) -> Result<Self> {
+        let normalized = validate_account_id(&id.into())?;
+        Ok(Self {
+            id: normalized,
+            isolated_home: true,
+            email: None,
+            tier_name: None,
+            disabled: false,
+        })
+    }
+}
+
+/// Validate and normalize an account profile ID (`[a-z0-9][a-z0-9._-]{0,31}`, no `..` or trailing `.`).
+pub fn validate_account_id(raw: &str) -> Result<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        bail!("Account name cannot be empty");
+    }
+    if id.len() > 32 {
+        bail!("Account name '{id}' is too long (maximum 32 characters)");
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        bail!("Account name '{id}' must start with a letter or digit");
+    }
+    if id.ends_with('.') || id.contains("..") {
+        bail!("Invalid account name '{id}': cannot contain '..' or end with '.'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "Invalid account name '{id}': only lowercase letters, digits, '.', '-' and '_' are allowed"
+        );
+    }
+    Ok(id)
+}
+
+/// Derive a clean, unique account ID from a signed-in email address (e.g. `alice@gmail.com` -> `alice`,
+/// `bob.dev@gmail.com` -> `bob.dev`), falling back to `account-2`, `account-3`, … if no email is present.
+pub fn derive_account_id_from_email(
+    email: Option<&str>,
+    existing_ids: &HashSet<String>,
+) -> String {
+    let sanitize_slug = |raw: &str, max_len: usize| -> String {
+        let mut out = String::new();
+        let mut prev_sep = false;
+        for ch in raw.trim().to_ascii_lowercase().chars() {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                out.push(ch);
+                prev_sep = false;
+            } else if matches!(ch, '.' | '-' | '_') {
+                if out.is_empty() || (ch == '.' && prev_sep) {
+                    continue;
+                }
+                if ch == '.' && out.ends_with('.') {
+                    continue;
+                }
+                out.push(ch);
+                prev_sep = ch == '.';
+            } else if !out.is_empty() && !out.ends_with('-') && !out.ends_with('.') {
+                out.push('-');
+                prev_sep = false;
+            }
+        }
+        let trimmed = out.trim_matches(['.', '-', '_']);
+        let mut s: String = trimmed.chars().take(max_len).collect();
+        while s.ends_with('.') || s.ends_with('-') || s.ends_with('_') {
+            s.pop();
+        }
+        while s.contains("..") {
+            s = s.replace("..", ".");
+        }
+        s
+    };
+
+    let (local_slug, domain_slug) = match email.and_then(|e| e.trim().split_once('@')) {
+        Some((local, domain)) => {
+            let l = sanitize_slug(local, 32);
+            let dom_head = domain.split('.').next().unwrap_or("");
+            let d = sanitize_slug(dom_head, 12);
+            let d_opt = if d.is_empty() || matches!(d.as_str(), "gmail" | "googlemail") {
+                None
+            } else {
+                Some(d)
+            };
+            (l, d_opt)
+        }
+        None => (String::new(), None),
+    };
+
+    if !local_slug.is_empty() && validate_account_id(&local_slug).is_ok() {
+        if !existing_ids.contains(&local_slug) {
+            return local_slug;
+        }
+        if let Some(dom) = domain_slug {
+            let max_local = 32usize.saturating_sub(dom.len() + 1);
+            let prefix = local_slug[..local_slug.len().min(max_local)]
+                .trim_end_matches(['.', '-', '_']);
+            if !prefix.is_empty() {
+                let with_dom = format!("{prefix}-{dom}");
+                if validate_account_id(&with_dom).is_ok() && !existing_ids.contains(&with_dom) {
+                    return with_dom;
+                }
+            }
+        }
+        for n in 2..=999 {
+            let suffix = format!("-{n}");
+            let max_base = 32usize.saturating_sub(suffix.len());
+            let base = local_slug[..local_slug.len().min(max_base)]
+                .trim_end_matches(['.', '-', '_']);
+            if base.is_empty() {
+                break;
+            }
+            let candidate = format!("{base}{suffix}");
+            if validate_account_id(&candidate).is_ok() && !existing_ids.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    for n in 2..=9999 {
+        let candidate = format!("account-{n}");
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("account-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+pub fn accounts_root_dir() -> PathBuf {
+    state_dir().join("accounts")
+}
+
+pub fn account_root_dir(account_id: &str) -> PathBuf {
+    accounts_root_dir().join(account_id)
+}
+
+pub fn account_home_dir(account_id: &str) -> PathBuf {
+    account_root_dir(account_id).join("home")
+}
+
+/// Create an arbitrary isolated home directory with private permissions (`0700` on Unix).
+pub fn ensure_home_dir(home: &Path) -> Result<()> {
+    std::fs::create_dir_all(home)
+        .with_context(|| format!("failed to create account home dir {}", home.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Create the isolated home directory for an account with private permissions (`0700` on Unix).
+pub fn ensure_account_home_dir(account_id: &str) -> Result<PathBuf> {
+    let home = account_home_dir(account_id);
+    ensure_home_dir(&home)?;
+    Ok(home)
+}
+
+/// Environment variable overrides pointing `agy` at an isolated `home` directory using file token storage.
+pub fn env_overrides_for_isolated_home(home: &Path) -> Result<Vec<(String, String)>> {
+    ensure_home_dir(home)?;
+    let home_str = home.display().to_string();
+    let mut env = vec![
+        ("HOME".to_string(), home_str.clone()),
+        (
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        ),
+    ];
+
+    #[cfg(unix)]
+    {
+        let cfg_dir = home.join(".config");
+        let data_dir = home.join(".local").join("share");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+        env.push(("XDG_CONFIG_HOME".to_string(), cfg_dir.display().to_string()));
+        env.push(("XDG_DATA_HOME".to_string(), data_dir.display().to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let run_dir = home.join(".run");
+        let _ = std::fs::create_dir_all(&run_dir);
+        env.push(("XDG_RUNTIME_DIR".to_string(), run_dir.display().to_string()));
+        // Belt-and-suspenders alongside AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 so Secret Service
+        // is never contacted even on older `agy` builds.
+        env.push((
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            format!("unix:path={}/no-dbus", run_dir.display()),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        let appdata = home.join("AppData").join("Roaming");
+        let local_appdata = home.join("AppData").join("Local");
+        let _ = std::fs::create_dir_all(&appdata);
+        let _ = std::fs::create_dir_all(&local_appdata);
+        env.push(("USERPROFILE".to_string(), home_str));
+        env.push(("APPDATA".to_string(), appdata.display().to_string()));
+        env.push((
+            "LOCALAPPDATA".to_string(),
+            local_appdata.display().to_string(),
+        ));
+    }
+
+    Ok(env)
+}
+
+/// Environment variable overrides to isolate `agy` credentials for `account`.
+///
+/// - For `isolated_home == false` (`default`): returns an empty vec (inherits real OS HOME/keychain).
+/// - For `isolated_home == true`: sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and overrides `HOME`
+///   (plus XDG dirs on Unix, D-Bus isolation on Linux, and `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`
+///   on Windows) so `agy` uses its per-HOME file token store without ever reading or overwriting
+///   the shared OS keychain / Credential Manager.
+pub fn env_overrides_for_account(account: &AccountProfile) -> Result<Vec<(String, String)>> {
+    if !account.isolated_home {
+        return Ok(Vec::new());
+    }
+    let home = account_home_dir(&account.id);
+    env_overrides_for_isolated_home(&home)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverReason {
+    QuotaOrRateLimit,
+    AuthFailure,
+    CapacityOrOverloaded,
+}
+
+impl FailoverReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QuotaOrRateLimit => "quota/rate limit",
+            Self::AuthFailure => "authentication failure",
+            Self::CapacityOrOverloaded => "service overloaded",
+        }
+    }
+
+    pub fn default_cooldown_secs(self, configured_default: u64) -> u64 {
+        let base = configured_default.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
+        match self {
+            Self::QuotaOrRateLimit => base,
+            Self::AuthFailure => base.max(AUTH_FAILURE_COOLDOWN_SECS),
+            Self::CapacityOrOverloaded => base.min(TRANSIENT_OVERLOAD_COOLDOWN_SECS),
+        }
+    }
+}
+
+/// Classify whether an ACP/API error warrants automatic failover to another account.
+///
+/// Explicitly returns `None` for user cancellations and client/input errors (e.g. context length
+/// or invalid argument) where switching accounts cannot fix the request.
+pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
+    let lower = message.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // Never fail over on user aborts or invalid/oversized prompts.
+    for non_failover in [
+        "aborted",
+        "cancelled",
+        "canceled",
+        "invalid_argument",
+        "invalid argument",
+        "context length",
+        "maximum context",
+        "input token count exceeds",
+        "prompt is too long",
+        "request payload size exceeds",
+        "http 400",
+        "status 400",
+        "bad request",
+    ] {
+        if lower.contains(non_failover) {
+            return None;
+        }
+    }
+
+    // Quota / rate-limit errors.
+    for quota_pat in [
+        "resource_exhausted",
+        "resource exhausted",
+        "429",
+        "too many requests",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "quota exceeded",
+        "quota_exceeded",
+        "quota exhausted",
+        "weekly limit",
+        "five hour limit",
+        "5-hour limit",
+        "5 hour limit",
+        "usage limit",
+        "out of quota",
+        "limit reached",
+        "credit balance",
+    ] {
+        if lower.contains(quota_pat) {
+            return Some(FailoverReason::QuotaOrRateLimit);
+        }
+    }
+
+    // Auth / account-state failures.
+    for auth_pat in [
+        "authentication required",
+        "auth_required",
+        "not logged into antigravity",
+        "not signed in",
+        "unauthenticated",
+        "invalid_grant",
+        "token expired",
+        "token has been expired",
+        "auth_revoked",
+        "token revoked",
+        "ineligible tier",
+        "account suspended",
+        "account disabled",
+        "http 401",
+        "status 401",
+        "401 unauthorized",
+        "http 403",
+        "status 403",
+        "403 forbidden",
+        "stored credentials are invalid",
+    ] {
+        if lower.contains(auth_pat) {
+            return Some(FailoverReason::AuthFailure);
+        }
+    }
+
+    // Temporary capacity / overload errors that can succeed on another account/tier.
+    for cap_pat in [
+        "http 503",
+        "status 503",
+        "503 service unavailable",
+        "model is overloaded",
+        "server overloaded",
+        "capacity exhausted",
+        "no capacity available",
+    ] {
+        if lower.contains(cap_pat) {
+            return Some(FailoverReason::CapacityOrOverloaded);
+        }
+    }
+
+    None
+}
+
+/// Extract a cooldown hint in seconds from error text (e.g. "retry after 45s", "in 2m", "retry-after: 120").
+pub fn parse_retry_after_secs(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    for marker in [
+        "retry-after:",
+        "retry-after ",
+        "retry after ",
+        "retry in ",
+        "try again in ",
+        "reset in ",
+        "wait ",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim_start();
+            if let Some(secs) = parse_leading_duration_secs(rest) {
+                return Some(secs.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS));
+            }
+        }
+    }
+    None
+}
+
+fn parse_leading_duration_secs(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let val: u64 = s[..i].parse().ok()?;
+    let unit = s[i..].trim_start();
+    let secs = if unit.starts_with("ms") || unit.starts_with("millisecond") {
+        val.div_ceil(1000)
+    } else if unit.starts_with("min") || unit.starts_with('m') {
+        val.saturating_mul(60)
+    } else if unit.starts_with("hr") || unit.starts_with("hour") || unit.starts_with('h') {
+        val.saturating_mul(3600)
+    } else {
+        // Default seconds ("s", "sec", "seconds", or bare integer from Retry-After header)
+        val
+    };
+    Some(secs)
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountHealthEntry {
+    pub cooldown_until: Option<Instant>,
+    pub last_reason: Option<FailoverReason>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealthSnapshot {
+    pub in_cooldown: bool,
+    pub cooldown_remaining_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<FailoverReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct AccountHealthTracker {
+    entries: HashMap<String, AccountHealthEntry>,
+}
+
+impl AccountHealthTracker {
+    pub fn record_failure(
+        &mut self,
+        account_id: &str,
+        reason: FailoverReason,
+        err_msg: &str,
+        configured_cooldown_secs: u64,
+        now: Instant,
+    ) -> u64 {
+        let cooldown_secs = parse_retry_after_secs(err_msg)
+            .unwrap_or_else(|| reason.default_cooldown_secs(configured_cooldown_secs));
+        let entry = self
+            .entries
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountHealthEntry {
+                cooldown_until: None,
+                last_reason: None,
+                last_error: None,
+                consecutive_failures: 0,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.cooldown_until = Some(now + Duration::from_secs(cooldown_secs));
+        entry.last_reason = Some(reason);
+        entry.last_error = Some(truncate_error(err_msg, 240));
+        cooldown_secs
+    }
+
+    pub fn record_success(&mut self, account_id: &str) {
+        self.entries.remove(account_id);
+    }
+
+    pub fn clear(&mut self, account_id: &str) {
+        self.entries.remove(account_id);
+    }
+
+    pub fn cooldown_remaining_secs(&self, account_id: &str, now: Instant) -> u64 {
+        self.entries
+            .get(account_id)
+            .and_then(|e| e.cooldown_until)
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|d| d.as_secs().max(u64::from(d.subsec_nanos() > 0)))
+            .unwrap_or(0)
+    }
+
+    pub fn snapshot(&self, account_id: &str, now: Instant) -> AccountHealthSnapshot {
+        let rem = self.cooldown_remaining_secs(account_id, now);
+        match self.entries.get(account_id) {
+            Some(e) => AccountHealthSnapshot {
+                in_cooldown: rem > 0,
+                cooldown_remaining_secs: rem,
+                last_reason: e.last_reason,
+                last_error: e.last_error.clone(),
+                consecutive_failures: e.consecutive_failures,
+            },
+            None => AccountHealthSnapshot {
+                in_cooldown: false,
+                cooldown_remaining_secs: 0,
+                last_reason: None,
+                last_error: None,
+                consecutive_failures: 0,
+            },
+        }
+    }
+
+    /// Pick the next eligible enabled account after `current_id` in round-robin order,
+    /// excluding any IDs in `tried`.
+    ///
+    /// Prefers accounts NOT currently in cooldown; if every remaining untried account is in
+    /// cooldown, picks the one whose cooldown expires soonest so a turn still attempts every
+    /// enabled account at most once before failing.
+    pub fn pick_next_candidate(
+        &self,
+        accounts: &[AccountProfile],
+        current_id: &str,
+        tried: &HashSet<String>,
+        now: Instant,
+    ) -> Option<String> {
+        let enabled: Vec<&AccountProfile> = accounts.iter().filter(|a| !a.disabled).collect();
+        if enabled.is_empty() {
+            return None;
+        }
+
+        let start_idx = enabled
+            .iter()
+            .position(|a| a.id == current_id)
+            .map(|idx| (idx + 1) % enabled.len())
+            .unwrap_or(0);
+
+        let ordered: Vec<&AccountProfile> = (0..enabled.len())
+            .map(|offset| enabled[(start_idx + offset) % enabled.len()])
+            .filter(|a| !tried.contains(&a.id))
+            .collect();
+
+        if ordered.is_empty() {
+            return None;
+        }
+
+        // 1. Prefer the first untried account that is NOT in cooldown.
+        if let Some(healthy) = ordered
+            .iter()
+            .find(|a| self.cooldown_remaining_secs(&a.id, now) == 0)
+        {
+            return Some(healthy.id.clone());
+        }
+
+        // 2. Otherwise pick the untried account whose cooldown expires soonest.
+        ordered
+            .into_iter()
+            .min_by_key(|a| self.cooldown_remaining_secs(&a.id, now))
+            .map(|a| a.id.clone())
+    }
+}
+
+fn truncate_error(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAuthProbe {
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub raw_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaEntry {
+    pub model_group: String,
+    pub window: String,
+    pub remaining: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+/// Parse `agy login --status` stdout/stderr.
+/// Example: `Signed in as user@gmail.com (Google OAuth).`
+pub fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> AccountAuthProbe {
+    let combined = if stdout.trim().is_empty() {
+        stderr.trim().to_string()
+    } else {
+        stdout.trim().to_string()
+    };
+
+    if !success {
+        return AccountAuthProbe {
+            signed_in: false,
+            email: None,
+            method: None,
+            raw_output: combined,
+        };
+    }
+
+    let mut email = None;
+    let mut method = None;
+    if let Some(rest) = combined
+        .strip_prefix("Signed in as ")
+        .or_else(|| combined.strip_prefix("signed in as "))
+    {
+        let rest = rest.trim().trim_end_matches('.');
+        if let Some((left, right)) = rest.split_once('(') {
+            let e = left.trim();
+            if !e.is_empty() {
+                email = Some(e.to_string());
+            }
+            let m = right.trim().trim_end_matches(')').trim();
+            if !m.is_empty() {
+                method = Some(m.to_string());
+            }
+        } else if !rest.is_empty() {
+            email = Some(rest.to_string());
+        }
+    }
+
+    AccountAuthProbe {
+        signed_in: true,
+        email,
+        method,
+        raw_output: combined,
+    }
+}
+
+/// Parse tab-delimited `agy usage` output.
+/// Example row: `Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-23T10:49:59Z`
+pub fn parse_agy_usage_output(stdout: &str) -> Vec<QuotaEntry> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if parts.len() >= 3 && !parts[0].is_empty() && !parts[2].is_empty() {
+            let resets_at = parts
+                .get(3)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            rows.push(QuotaEntry {
+                model_group: parts[0].to_string(),
+                window: parts[1].to_string(),
+                remaining: parts[2].to_string(),
+                resets_at,
+            });
+        }
+    }
+    rows
+}
+
+/// Probe `agy login --status` using explicit environment overrides.
+async fn probe_status_with_env(
+    agy_bin: &Path,
+    env: &[(String, String)],
+) -> Result<AccountAuthProbe> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(["login", "--status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+        .await
+        .context("timed out probing `agy login --status`")?
+        .with_context(|| format!("failed to execute {} login --status", agy_bin.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_agy_login_status(&stdout, &stderr, output.status.success()))
+}
+
+/// Probe `agy login --status` for a specific account profile without disturbing any other account.
+pub async fn probe_account_status(
+    agy_bin: &Path,
+    account: &AccountProfile,
+) -> Result<AccountAuthProbe> {
+    let env = env_overrides_for_account(account)?;
+    probe_status_with_env(agy_bin, &env).await
+}
+
+/// Probe `agy usage` for a specific account profile.
+pub async fn probe_account_usage(
+    agy_bin: &Path,
+    account: &AccountProfile,
+) -> Result<Vec<QuotaEntry>> {
+    let env = env_overrides_for_account(account)?;
+    let mut cmd = Command::new(agy_bin);
+    cmd.arg("usage")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+        .await
+        .context("timed out running `agy usage`")?
+        .with_context(|| format!("failed to execute {} usage", agy_bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        bail!(
+            "agy usage failed for account '{}': {}",
+            account.id,
+            if msg.is_empty() { "unknown error" } else { msg }
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_agy_usage_output(&stdout))
+}
+
+/// Run interactive `agy login [--no-browser]` in the terminal for a specific account (CLI mode).
+pub async fn run_cli_login(
+    cfg: &PluginConfig,
+    account: &AccountProfile,
+    no_browser: bool,
+) -> Result<AccountAuthProbe> {
+    let bin = cfg.resolve_agy_bin()?;
+    let env = env_overrides_for_account(account)?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("login");
+    if no_browser {
+        cmd.arg("--no-browser");
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let status = cmd
+        .status()
+        .await
+        .with_context(|| format!("failed to run {} login", bin.display()))?;
+    if !status.success() {
+        bail!("`agy login` exited with status {status}");
+    }
+    probe_account_status(&bin, account).await
+}
+
+/// Run browser-based Google OAuth via `agy login` using explicit environment overrides.
+async fn run_browser_oauth_login_with_env(
+    agy_bin: &Path,
+    env: &[(String, String)],
+    label: &str,
+) -> Result<AccountAuthProbe> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.arg("login")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let output = tokio::time::timeout(OAUTH_LOGIN_TIMEOUT, cmd.output())
+        .await
+        .context("Google sign-in timed out after 3 minutes")?
+        .with_context(|| format!("failed to execute {} login", agy_bin.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        bail!("Google sign-in failed: {detail}");
+    }
+
+    let probe = probe_status_with_env(agy_bin, env).await?;
+    if !probe.signed_in {
+        bail!("Google sign-in completed, but account '{label}' is still not signed in");
+    }
+    Ok(probe)
+}
+
+/// Run browser-based Google OAuth via `agy login` without needing a TTY on stdin.
+/// Used by the IPC sidecar for `oauth-personal` instead of ACP's embedded `/onboarding` SPA.
+pub async fn run_browser_oauth_login(
+    agy_bin: &Path,
+    account: &AccountProfile,
+) -> Result<AccountAuthProbe> {
+    let env = env_overrides_for_account(account)?;
+    run_browser_oauth_login_with_env(agy_bin, &env, &account.id).await
+}
+
+/// Run browser-based Google OAuth in a staging isolated home directory (before final account ID is known).
+pub async fn run_browser_oauth_login_in_home(
+    agy_bin: &Path,
+    home: &Path,
+) -> Result<AccountAuthProbe> {
+    let env = env_overrides_for_isolated_home(home)?;
+    run_browser_oauth_login_with_env(agy_bin, &env, "new account").await
+}
+
+/// Run `agy logout` for a specific account (CLI mode).
+pub async fn run_cli_logout(cfg: &PluginConfig, account: &AccountProfile) -> Result<()> {
+    let bin = cfg.resolve_agy_bin()?;
+    let env = env_overrides_for_account(account)?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("logout");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+        .await
+        .context("timed out running `agy logout`")?
+        .with_context(|| format!("failed to run {} logout", bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("`agy logout` failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_id_validation() {
+        assert_eq!(validate_account_id("work").unwrap(), "work");
+        assert_eq!(validate_account_id("  Work_1-alt ").unwrap(), "work_1-alt");
+        assert_eq!(validate_account_id("bob.dev").unwrap(), "bob.dev");
+        assert!(validate_account_id("").is_err());
+        assert!(validate_account_id("../etc").is_err());
+        assert!(validate_account_id("a..b").is_err());
+        assert!(validate_account_id("trailing.").is_err());
+        assert!(validate_account_id(".leading").is_err());
+        assert!(validate_account_id("-leading-dash").is_err());
+        assert!(validate_account_id("bad space").is_err());
+        assert!(validate_account_id(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn derive_account_id_uses_email_local_part_and_disambiguates() {
+        let mut existing = HashSet::from(["default".to_string()]);
+        assert_eq!(
+            derive_account_id_from_email(Some("bob@gmail.com"), &existing),
+            "bob"
+        );
+        assert_eq!(
+            derive_account_id_from_email(Some("Bob.Dev@gmail.com"), &existing),
+            "bob.dev"
+        );
+        assert_eq!(
+            derive_account_id_from_email(Some("alice+work@gmail.com"), &existing),
+            "alice-work"
+        );
+
+        existing.insert("bob".to_string());
+        assert_eq!(
+            derive_account_id_from_email(Some("bob@company.com"), &existing),
+            "bob-company"
+        );
+        assert_eq!(
+            derive_account_id_from_email(Some("bob@gmail.com"), &existing),
+            "bob-2"
+        );
+        assert_eq!(derive_account_id_from_email(None, &existing), "account-2");
+    }
+
+    #[test]
+    fn failover_error_classification_covers_quota_auth_and_excludes_client_errors() {
+        assert_eq!(
+            classify_failover_error("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded"),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error("Five Hour Limit Remaining: 0% — usage limit reached"),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error("ACP RPC error (-32000): Authentication required"),
+            Some(FailoverReason::AuthFailure)
+        );
+        assert_eq!(
+            classify_failover_error("error getting token source: You are not logged into Antigravity."),
+            Some(FailoverReason::AuthFailure)
+        );
+        assert_eq!(
+            classify_failover_error("HTTP 503 Service Unavailable: model is overloaded"),
+            Some(FailoverReason::CapacityOrOverloaded)
+        );
+
+        // Must NOT trigger failover
+        assert_eq!(classify_failover_error("Aborted"), None);
+        assert_eq!(classify_failover_error("Request cancelled by user"), None);
+        assert_eq!(
+            classify_failover_error("HTTP 400 INVALID_ARGUMENT: the input token count exceeds the maximum"),
+            None
+        );
+        assert_eq!(
+            classify_failover_error("context length exceeded"),
+            None
+        );
+    }
+
+    #[test]
+    fn retry_after_parser_handles_units_and_clamping() {
+        assert_eq!(parse_retry_after_secs("HTTP 429: retry after 45s"), Some(45));
+        assert_eq!(parse_retry_after_secs("Please try again in 3m."), Some(180));
+        assert_eq!(parse_retry_after_secs("Retry-After: 5"), Some(MIN_COOLDOWN_SECS));
+        assert_eq!(parse_retry_after_secs("wait 10 hours"), Some(MAX_COOLDOWN_SECS));
+        assert_eq!(parse_retry_after_secs("no hint here"), None);
+    }
+
+    #[test]
+    fn health_tracker_round_robin_prefers_healthy_then_earliest_cooldown() {
+        let accounts = vec![
+            AccountProfile::default_system(),
+            AccountProfile::new_isolated("work").unwrap(),
+            AccountProfile::new_isolated("backup").unwrap(),
+            AccountProfile {
+                id: "off".to_string(),
+                isolated_home: true,
+                email: None,
+                tier_name: None,
+                disabled: true,
+            },
+        ];
+
+        let mut tracker = AccountHealthTracker::default();
+        let now = Instant::now();
+        tracker.record_failure("default", FailoverReason::QuotaOrRateLimit, "429", 300, now);
+
+        let mut tried = HashSet::new();
+        tried.insert("default".to_string());
+
+        // Should skip disabled "off" and pick healthy "work".
+        let next = tracker.pick_next_candidate(&accounts, "default", &tried, now);
+        assert_eq!(next.as_deref(), Some("work"));
+
+        // Put "work" in longer cooldown (600s) and "backup" in shorter cooldown (60s).
+        tracker.record_failure("work", FailoverReason::AuthFailure, "401", 300, now);
+        tracker.record_failure(
+            "backup",
+            FailoverReason::CapacityOrOverloaded,
+            "503 service unavailable",
+            300,
+            now,
+        );
+        // When both untried accounts are in cooldown, picks earliest expiry ("backup").
+        let next2 = tracker.pick_next_candidate(&accounts, "default", &tried, now);
+        assert_eq!(next2.as_deref(), Some("backup"));
+
+        // Once all enabled accounts have been tried, returns None.
+        tried.insert("work".to_string());
+        tried.insert("backup".to_string());
+        assert_eq!(
+            tracker.pick_next_candidate(&accounts, "backup", &tried, now),
+            None
+        );
+    }
+
+    #[test]
+    fn login_status_and_usage_parsers() {
+        let ok = parse_agy_login_status(
+            "Signed in as bob.dev@gmail.com (Google OAuth).\n",
+            "",
+            true,
+        );
+        assert!(ok.signed_in);
+        assert_eq!(ok.email.as_deref(), Some("bob.dev@gmail.com"));
+        assert_eq!(ok.method.as_deref(), Some("Google OAuth"));
+
+        let err = parse_agy_login_status("", "Error: not signed in; run 'agy login' to sign in", false);
+        assert!(!err.signed_in);
+        assert_eq!(err.email, None);
+
+        let usage = parse_agy_usage_output(
+            "Gemini Models\tWeekly Limit Remaining\t87%\t2026-12-23T10:49:59Z\n\
+             Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+        );
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].model_group, "Gemini Models");
+        assert_eq!(usage[0].remaining, "87%");
+        assert_eq!(usage[0].resets_at.as_deref(), Some("2026-12-23T10:49:59Z"));
+        assert_eq!(usage[1].resets_at, None);
+    }
+
+    #[test]
+    fn env_overrides_isolate_token_storage_for_named_accounts() {
+        let default_acct = AccountProfile::default_system();
+        assert!(env_overrides_for_account(&default_acct).unwrap().is_empty());
+
+        let work = AccountProfile::new_isolated("work-env-test").unwrap();
+        let env = env_overrides_for_account(&work).unwrap();
+        let map: HashMap<String, String> = env.into_iter().collect();
+        assert_eq!(
+            map.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str),
+            Some("1")
+        );
+        let expected_home = account_home_dir("work-env-test").display().to_string();
+        assert_eq!(map.get("HOME").map(String::as_str), Some(expected_home.as_str()));
+
+        // Clean up test directory if created under state_dir.
+        let _ = std::fs::remove_dir_all(account_root_dir("work-env-test"));
+    }
+}

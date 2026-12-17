@@ -64,9 +64,52 @@ enum IpcCommand {
     Login {
         #[serde(default)]
         method: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
     },
-    Logout,
+    Logout {
+        #[serde(default)]
+        account: Option<String>,
+    },
+    AccountList {
+        #[serde(default = "default_true")]
+        probe: bool,
+        #[serde(default)]
+        usage: bool,
+    },
+    AccountAdd {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        login: bool,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    AccountUse {
+        name: String,
+    },
+    AccountRemove {
+        name: String,
+    },
+    AccountSetEnabled {
+        name: String,
+        enabled: bool,
+    },
+    AccountUsage {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    AccountFailover {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(rename = "cooldownSecs", default)]
+        cooldown_secs: Option<u64>,
+    },
     Shutdown,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
@@ -294,17 +337,38 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
             let res = updater::perform_update(force).await?;
             Ok(serde_json::to_value(res)?)
         }
-        IpcCommand::Login { method } => {
+        IpcCommand::Login { method, account } => {
             let method = method.unwrap_or_else(|| "oauth-personal".to_string());
-            let backend = runtime.ensure_acp().await?;
-            let res = backend.authenticate(&method).await?;
-            Ok(json!({ "method": method, "result": res }))
+            runtime.login_account(account.as_deref(), &method).await
         }
-        IpcCommand::Logout => {
-            let backend = runtime.ensure_acp().await?;
-            let res = backend.logout().await?;
-            Ok(json!({ "result": res }))
+        IpcCommand::Logout { account } => runtime.logout_account(account.as_deref()).await,
+        IpcCommand::AccountList { probe, usage } => runtime.list_accounts(probe, usage).await,
+        IpcCommand::AccountAdd {
+            name,
+            login,
+            method,
+        } => {
+            let login_method = if login {
+                Some(method.as_deref().unwrap_or("oauth-personal"))
+            } else {
+                None
+            };
+            let clean_name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            runtime.add_account(clean_name, login_method).await
         }
+        IpcCommand::AccountUse { name } => runtime.switch_account(&name).await,
+        IpcCommand::AccountRemove { name } => runtime.remove_account(&name).await,
+        IpcCommand::AccountSetEnabled { name, enabled } => {
+            runtime.set_account_enabled(&name, enabled).await
+        }
+        IpcCommand::AccountUsage { name } => runtime.probe_usage(name.as_deref()).await,
+        IpcCommand::AccountFailover {
+            enabled,
+            cooldown_secs,
+        } => runtime.set_failover_config(enabled, cooldown_secs).await,
         IpcCommand::StartTurn { .. } | IpcCommand::CancelTurn { .. } | IpcCommand::Shutdown => {
             unreachable!("handled inline on IPC reader loop")
         }

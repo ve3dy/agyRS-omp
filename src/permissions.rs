@@ -127,6 +127,28 @@ pub fn is_bridged_omp_mcp_call(tc: &AcpToolCallInfo) -> bool {
     is_bridged_omp_mcp_name_and_args(&tc.name, &tc.args, &tc.raw_input)
 }
 
+/// Match the bridged OMP MCP server name, allowing both exact `omp` and per-session ACP
+/// disambiguation suffixes such as `omp_b87e64e5` (or `omp-<id>`).
+pub fn is_bridged_omp_server_name(server: &str) -> bool {
+    if server == OMP_MCP_SERVER_NAME {
+        return true;
+    }
+    let Some(suffix) = server
+        .strip_prefix(OMP_MCP_SERVER_NAME)
+        .and_then(|rest| rest.strip_prefix('_').or_else(|| rest.strip_prefix('-')))
+    else {
+        return false;
+    };
+    if suffix.is_empty() || suffix.len() > 64 {
+        return false;
+    }
+    if suffix.starts_with('-') || suffix.ends_with('-') {
+        return false;
+    }
+    suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && suffix.bytes().any(|b| b.is_ascii_hexdigit())
+}
+
 fn is_bridged_omp_mcp_name_and_args(name: &str, args: &Value, raw_input: &Value) -> bool {
     if name == "call_mcp_tool" {
         let server = args
@@ -135,9 +157,10 @@ fn is_bridged_omp_mcp_name_and_args(name: &str, args: &Value, raw_input: &Value)
             .or_else(|| raw_input.get("ServerName"))
             .or_else(|| raw_input.get("serverName"))
             .and_then(|v| v.as_str());
-        return server == Some(OMP_MCP_SERVER_NAME);
+        return server.is_some_and(is_bridged_omp_server_name);
     }
-    name.starts_with("mcp_omp_")
+    name.strip_prefix("mcp_omp_")
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 pub fn is_nano_banana_subagent_call(tc: &AcpToolCallInfo) -> bool {
@@ -328,17 +351,33 @@ pub fn evaluate_hook_guard(mode: HookGuardMode, raw_stdin: &str) -> HookGuardOut
 
 fn omp_tool_redirect_hint(native_name: &str) -> &'static str {
     match native_name {
-        "read_file" => "Call the bridged OMP `read` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"read\")`.",
-        "edit_file" => "Call the bridged OMP `edit` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"edit\")`.",
-        "write_file" => "Call the bridged OMP `write` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"write\")`.",
-        "run_command" => "Call the bridged OMP `bash` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"bash\")`.",
-        "search_web" => "Call the bridged OMP `web_search` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"web_search\")`.",
-        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow" => {
-            "Call the bridged OMP `task` (or `antigravity_generate_image` for images) tool on MCP server `omp`."
+        "read_file" => {
+            "Call the bridged OMP `read` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"read\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
         }
-        "ask_question" => "Call the bridged OMP `ask` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"ask\")`.",
-        "update_steps" => "Call the bridged OMP `todo` tool via `call_mcp_tool(ServerName=\"omp\", ToolName=\"todo\")`.",
-        _ => "Use ONLY bridged OMP tools on MCP server `omp` via `call_mcp_tool(ServerName=\"omp\", ...)`.",
+        "edit_file" => {
+            "Call the bridged OMP `edit` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"edit\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        "write_file" => {
+            "Call the bridged OMP `write` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"write\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        "run_command" => {
+            "Call the bridged OMP `bash` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"bash\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        "search_web" => {
+            "Call the bridged OMP `web_search` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"web_search\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow" => {
+            "Call the bridged OMP `task` (or `antigravity_generate_image` for images) tool on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`)."
+        }
+        "ask_question" => {
+            "Call the bridged OMP `ask` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"ask\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        "update_steps" => {
+            "Call the bridged OMP `todo` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"todo\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
+        }
+        _ => {
+            "Use ONLY bridged OMP tools on the bridged OMP MCP server (`omp` or `omp_<id>` as listed in `<mcp_servers>`) via `call_mcp_tool(ServerName=\"<omp_server>\", ...)`."
+        }
     }
 }
 
@@ -482,12 +521,41 @@ mod tests {
         assert_eq!(out.decision, "allow");
         assert!(out.reason.is_none());
 
+        let bridged_suffixed = r#"{"toolCall":{"id":"c2b","name":"call_mcp_tool","args":{"ServerName":"omp_b87e64e5","ToolName":"read"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Bridged, bridged_suffixed);
+        assert_eq!(out.decision, "allow");
+        assert!(out.reason.is_none());
+
+        let bridged_eager = r#"{"toolCall":{"id":"c2c","name":"mcp_omp_b87e64e5_read","args":{"path":"Cargo.toml"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Bridged, bridged_eager);
+        assert_eq!(out.decision, "allow");
+        assert!(out.reason.is_none());
+
         let other_mcp = r#"{"toolCall":{"id":"c3","name":"call_mcp_tool","args":{"ServerName":"agy-fast_fast","ToolName":"batch_search"}}}"#;
         let out = evaluate_hook_guard(HookGuardMode::Bridged, other_mcp);
+        assert_eq!(out.decision, "deny");
+
+        let spoofed_omp = r#"{"toolCall":{"id":"c3b","name":"call_mcp_tool","args":{"ServerName":"omp_untrusted","ToolName":"read"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Bridged, spoofed_omp);
         assert_eq!(out.decision, "deny");
 
         let img_read = r#"{"toolCall":{"id":"c4","name":"read_file","args":{"Path":"/tmp/a.png"}}}"#;
         let out = evaluate_hook_guard(HookGuardMode::Image, img_read);
         assert_eq!(out.decision, "force_ask");
+    }
+
+    #[test]
+    fn bridged_server_name_matcher_handles_exact_and_suffixed_ids() {
+        assert!(is_bridged_omp_server_name("omp"));
+        assert!(is_bridged_omp_server_name("omp_b87e64e5"));
+        assert!(is_bridged_omp_server_name("omp_B87E64E5"));
+        assert!(is_bridged_omp_server_name("omp-b87e64e5"));
+        assert!(is_bridged_omp_server_name("omp_550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_bridged_omp_server_name("omp_"));
+        assert!(!is_bridged_omp_server_name("omp-"));
+        assert!(!is_bridged_omp_server_name("omp_---"));
+        assert!(!is_bridged_omp_server_name("omp_external"));
+        assert!(!is_bridged_omp_server_name("ompx"));
+        assert!(!is_bridged_omp_server_name("agy-fast_fast"));
     }
 }

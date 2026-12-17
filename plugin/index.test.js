@@ -1,14 +1,28 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import {
+import agyrsOmpExtension, {
   AssistantEventStream,
+  buildOmpUsageReport,
   buildSystemPromptSignature,
   buildToolsSignature,
   emptyUsage,
+  formatAccountList,
+  formatAccountSwitchNotice,
+  formatAccountUsage,
   formatImageToolResult,
+  getAgyrsArgumentCompletions,
+  handleAgyrsAccountCommand,
+  handleAgyrsLoginCommand,
+  handleAgyrsLogoutCommand,
+  handleAgyrsModeCommand,
+  loadConfiguredAccountsSync,
   mapUsage,
   normalizeCachedModel,
   snapshotPartial,
+  suggestNextAccountName,
 } from "./index.js";
 
 test("mapUsage does not double-count thoughtTokens and includes cache tokens in total fallback", () => {
@@ -96,4 +110,799 @@ test("signatures and model normalization stay deterministic", () => {
   });
   assert.equal(imgRes.content.length, 2);
   assert.equal(imgRes.content[1].type, "image");
+});
+
+test("multi-account formatting helpers render status, cooldowns, usage, and failover notices", () => {
+  const listText = formatAccountList({
+    activeAccount: "work",
+    autoFailover: true,
+    failoverCooldownSecs: 300,
+    accounts: [
+      {
+        id: "default",
+        active: false,
+        isolatedHome: false,
+        disabled: false,
+        email: "primary@gmail.com",
+        signedIn: true,
+        health: { inCooldown: true, cooldownRemainingSecs: 240, lastReason: "quota_or_rate_limit" },
+      },
+      {
+        id: "work",
+        active: true,
+        isolatedHome: true,
+        disabled: false,
+        email: "work@company.com",
+        tierName: "Ultra",
+        signedIn: true,
+        health: { inCooldown: false, cooldownRemainingSecs: 0 },
+      },
+    ],
+  });
+  assert.match(listText, /active: work \| auto-failover: on, cooldown: 300s/);
+  assert.match(listText, /default\s+primary@gmail\.com.*cooldown 240s/);
+  assert.match(listText, /\* work\s+work@company\.com.*Ultra/);
+
+  const usageText = formatAccountUsage(
+    {
+      activeAccount: "default",
+      accounts: [
+        {
+          id: "default",
+          active: true,
+          email: "primary@gmail.com",
+          usage: [
+            {
+              modelGroup: "Gemini Models",
+              window: "Weekly Limit Remaining",
+              remaining: "87%",
+              resetsAt: "2026-12-23T10:49:59Z",
+            },
+          ],
+        },
+      ],
+    },
+    Date.parse("2026-12-17T16:49:59Z")
+  );
+  assert.match(usageText, /\* default \(primary@gmail\.com\)/);
+  assert.match(usageText, /Gemini 7d\s+87%\s+resets in 5d18h/);
+
+  const autoNotice = formatAccountSwitchNotice({
+    from: "default",
+    to: "work",
+    reason: "quota/rate limit",
+    automatic: true,
+    cooldownSecs: 300,
+  });
+  assert.equal(
+    autoNotice,
+    "[agyrs-omp] Auto-failover: switched account default -> work (quota/rate limit; default cooling down 300s)"
+  );
+});
+
+test("getAgyrsArgumentCompletions completes top-level subcommands, mode, update, login, and logout args", () => {
+  const sampleAccounts = [
+    { id: "default", active: true, disabled: false, email: "main@gmail.com", tierName: "Ultra", isolatedHome: false },
+    { id: "work", active: false, disabled: false, email: "work@co.com", tierName: null, isolatedHome: true },
+  ];
+  const opts = { getAccounts: () => sampleAccounts };
+
+  const topAll = getAgyrsArgumentCompletions("", opts);
+  assert.deepEqual(
+    topAll.map((i) => i.label),
+    ["doctor", "login", "logout", "account", "models", "mode", "image", "update"]
+  );
+  // No completion item should append a trailing space (prevents double spaces when pressing Space for nested args)
+  for (const item of topAll) {
+    assert.ok(!item.value.endsWith(" "), `unexpected trailing space in completion value: ${JSON.stringify(item.value)}`);
+  }
+  assert.equal(topAll.find((i) => i.label === "account").value, "account");
+  assert.equal(topAll.find((i) => i.label === "mode").value, "mode");
+  assert.equal(topAll.find((i) => i.label === "doctor").value, "doctor");
+  assert.equal(topAll.find((i) => i.label === "login").value, "login");
+  assert.equal(topAll.find((i) => i.label === "logout").value, "logout");
+
+  const filteredTop = getAgyrsArgumentCompletions("mo", opts);
+  assert.deepEqual(
+    filteredTop.map((i) => i.label),
+    ["models", "mode"]
+  );
+
+  // mode <bridged|native-acp> [yolo|auto-edit|default]
+  const toolModes = getAgyrsArgumentCompletions("mode ", opts);
+  assert.deepEqual(
+    toolModes.map((i) => i.value),
+    ["mode bridged", "mode native-acp"]
+  );
+  const permModes = getAgyrsArgumentCompletions("mode bridged ", opts);
+  assert.deepEqual(
+    permModes.map((i) => i.value),
+    ["mode bridged yolo", "mode bridged auto-edit", "mode bridged default"]
+  );
+  const filteredPerm = getAgyrsArgumentCompletions("mode native-acp au", opts);
+  assert.deepEqual(
+    filteredPerm.map((i) => i.value),
+    ["mode native-acp auto-edit"]
+  );
+  assert.equal(getAgyrsArgumentCompletions("mode bridged yolo ", opts), null);
+
+  // update [--check|--force]
+  const updateFlags = getAgyrsArgumentCompletions("update ", opts);
+  assert.deepEqual(
+    updateFlags.map((i) => i.value),
+    ["update --check", "update --force"]
+  );
+  const remainingUpdateFlags = getAgyrsArgumentCompletions("update --check ", opts);
+  assert.deepEqual(
+    remainingUpdateFlags.map((i) => i.value),
+    ["update --check --force"]
+  );
+  assert.equal(getAgyrsArgumentCompletions("update --check --force ", opts), null);
+
+  // login [add|<account>|<method>]
+  const loginFirst = getAgyrsArgumentCompletions("login ", opts);
+  assert.deepEqual(
+    loginFirst.map((i) => i.label),
+    ["add", "default", "work", "oauth-personal", "gemini-api-key", "agent-platform"]
+  );
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("login work ", opts).map((i) => i.label),
+    ["oauth-personal", "gemini-api-key", "agent-platform"]
+  );
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("login personal ", opts).map((i) => i.label),
+    ["--no-login", "oauth-personal", "gemini-api-key", "agent-platform"]
+  );
+  assert.equal(getAgyrsArgumentCompletions("login oauth-personal ", opts), null);
+
+  // logout [<account>] [--keep]
+  const logoutFirst = getAgyrsArgumentCompletions("logout ", opts);
+  assert.deepEqual(
+    logoutFirst.map((i) => i.value),
+    ["logout default", "logout work"]
+  );
+  assert.match(logoutFirst[0].description, /sign out\)$/);
+  assert.match(logoutFirst[1].description, /sign out & remove\)$/);
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("logout work ", opts).map((i) => i.value),
+    ["logout work --keep"]
+  );
+  assert.equal(getAgyrsArgumentCompletions("logout default ", opts), null);
+
+  // Terminal / free-form subcommands return null
+  assert.equal(getAgyrsArgumentCompletions("doctor ", opts), null);
+  assert.equal(getAgyrsArgumentCompletions("models ", opts), null);
+  assert.equal(getAgyrsArgumentCompletions("image a cat", opts), null);
+});
+
+test("getAgyrsArgumentCompletions completes account actions and dynamic account names", () => {
+  const sampleAccounts = [
+    { id: "default", active: true, disabled: false, email: "main@gmail.com", tierName: "Ultra", isolatedHome: false },
+    { id: "work", active: false, disabled: false, email: "work@co.com", tierName: null, isolatedHome: true },
+    { id: "backup", active: false, disabled: true, email: "old@gmail.com", tierName: null, isolatedHome: true },
+  ];
+  const opts = { getAccounts: () => sampleAccounts };
+
+  const actions = getAgyrsArgumentCompletions("account ", opts);
+  assert.deepEqual(
+    actions.map((i) => i.label),
+    ["list", "use", "usage", "enable", "disable", "failover"]
+  );
+
+  // list [--usage]
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account list ", opts).map((i) => i.value),
+    ["account list --usage"]
+  );
+  assert.equal(getAgyrsArgumentCompletions("account list --usage ", opts), null);
+
+  // use <enabled account>
+  const useItems = getAgyrsArgumentCompletions("account use ", opts);
+  assert.deepEqual(
+    useItems.map((i) => i.value),
+    ["account use default", "account use work"]
+  );
+  assert.match(useItems[0].description, /main@gmail\.com/);
+  assert.match(useItems[0].description, /active/);
+
+  // Legacy aliases still complete when typed explicitly
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account remove ", opts).map((i) => i.value),
+    ["account remove work", "account remove backup"]
+  );
+
+  // enable <disabled account> & disable <enabled account>
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account enable ", opts).map((i) => i.value),
+    ["account enable backup"]
+  );
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account disable ", opts).map((i) => i.value),
+    ["account disable default", "account disable work"]
+  );
+
+  // failover [on|off] [cooldown_secs]
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account failover ", opts).map((i) => i.value),
+    ["account failover on", "account failover off"]
+  );
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account failover on ", opts).map((i) => i.label),
+    ["60", "180", "300", "600"]
+  );
+});
+
+test("handleAgyrsLoginCommand supports interactive add-account picker and direct account names", async () => {
+  const sampleAccounts = [
+    { id: "default", active: true, isolatedHome: false, disabled: false, email: "main@gmail.com", tierName: "Ultra" },
+  ];
+  assert.equal(suggestNextAccountName(sampleAccounts), "account-2");
+
+  // 1. Interactive `/agyrs login` -> picks "+ Add new account" -> omits name so backend derives it from Gmail
+  const calls1 = [];
+  const notes1 = [];
+  let inputCalled = false;
+  const fakeBridge1 = {
+    async request(cmd, payload) {
+      calls1.push({ cmd, payload });
+      if (cmd === "account_list") return { accounts: sampleAccounts };
+      if (cmd === "account_add") return { account: payload.name || "alice", email: "alice@gmail.com", signedIn: true };
+      return {};
+    },
+  };
+  let seenOptions = null;
+  await handleAgyrsLoginCommand(["login"], {
+    bridge: fakeBridge1,
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(_title, options) {
+          seenOptions = options;
+          return options[0]; // "+ Add new account" is first when an account is already signed in
+        },
+        async input() {
+          inputCalled = true;
+          return "should-not-be-called";
+        },
+      },
+    },
+    notify: (m) => notes1.push(m),
+  });
+  assert.equal(inputCalled, false);
+  assert.match(seenOptions[0], /^\+ Add new account/);
+  assert.deepEqual(calls1[1], {
+    cmd: "account_add",
+    payload: { login: true, method: "oauth-personal" },
+  });
+  assert.match(notes1.at(-1), /Added and authenticated Antigravity account 'alice' as alice@gmail\.com/);
+
+  // 1b. Direct `/agyrs login add` omits name so backend derives it from signed-in Gmail
+  const calls1b = [];
+  await handleAgyrsLoginCommand(["login", "add"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls1b.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "account_add") return { account: payload.name || "alt", email: "alt@gmail.com" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls1b[1], {
+    cmd: "account_add",
+    payload: { login: true, method: "oauth-personal" },
+  });
+
+  // 2. Direct `/agyrs login personal` creates new isolated account automatically
+  const calls2 = [];
+  await handleAgyrsLoginCommand(["login", "personal"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls2.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "account_add") return { account: "personal", email: "p@gmail.com" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls2[1], {
+    cmd: "account_add",
+    payload: { name: "personal", login: true, method: "oauth-personal" },
+  });
+
+  // 3. Direct `/agyrs login default` re-authenticates existing account
+  const calls3 = [];
+  await handleAgyrsLoginCommand(["login", "default", "gemini-api-key"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls3.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "login") return { account: "default", method: "gemini-api-key" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls3[1], {
+    cmd: "login",
+    payload: { account: "default", method: "gemini-api-key" },
+  });
+});
+
+test("handleAgyrsLogoutCommand removes isolated accounts and signs out default", async () => {
+  const sampleAccounts = [
+    { id: "default", active: false, isolatedHome: false, disabled: false, email: "main@gmail.com" },
+    { id: "work", active: true, isolatedHome: true, disabled: false, email: "work@co.com" },
+  ];
+
+  // 1. Interactive `/agyrs logout` -> selects isolated "work" -> signs out & removes
+  const calls1 = [];
+  const notes1 = [];
+  await handleAgyrsLogoutCommand(["logout"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls1.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "logout") return { account: payload.account };
+        if (cmd === "account_remove") return { removed: payload.name, activeAccount: "default" };
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(_title, options) {
+          assert.match(options[0], /default.*sign out\)/);
+          assert.match(options[1], /work.*sign out & remove\)/);
+          return options[1];
+        },
+      },
+    },
+    notify: (m) => notes1.push(m),
+  });
+  assert.deepEqual(calls1.map((c) => c.cmd), ["account_list", "logout", "account_remove"]);
+  assert.deepEqual(calls1[2].payload, { name: "work" });
+  assert.match(notes1.at(-1), /Signed out and removed Antigravity account 'work'/);
+
+  // 2. `/agyrs logout work --keep` signs out only without removing
+  const calls2 = [];
+  await handleAgyrsLogoutCommand(["logout", "work", "--keep"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls2.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "logout") return { account: "work" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls2.map((c) => c.cmd), ["account_list", "logout"]);
+
+  // 3. `/agyrs logout default` signs out default without calling account_remove
+  const calls3 = [];
+  await handleAgyrsLogoutCommand(["logout", "default"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls3.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "logout") return { account: "default" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls3.map((c) => c.cmd), ["account_list", "logout"]);
+});
+
+test("loadConfiguredAccountsSync reads config.json and registers getArgumentCompletions on /agyrs", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-test-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "config.json"),
+      JSON.stringify({
+        active_account: "work",
+        accounts: [
+          { id: "default", isolated_home: false, email: "a@example.com", disabled: false },
+          { id: "work", isolated_home: true, email: "w@example.com", tier_name: "Pro", disabled: false },
+        ],
+      })
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({ models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+    );
+
+    const accounts = loadConfiguredAccountsSync(tmpDir);
+    assert.equal(accounts.length, 2);
+    assert.equal(accounts[1].id, "work");
+    assert.equal(accounts[1].active, true);
+    assert.equal(accounts[1].tierName, "Pro");
+
+    const prevStateDir = process.env.AGYRS_OMP_STATE_DIR;
+    process.env.AGYRS_OMP_STATE_DIR = tmpDir;
+    try {
+      let registeredCmd = null;
+      let registeredProvider = null;
+      const fakePi = {
+        registerProvider(id, def) {
+          registeredProvider = { id, def };
+        },
+        registerCommand(name, def) {
+          if (name === "agyrs") registeredCmd = def;
+        },
+        on() {},
+      };
+      await agyrsOmpExtension(fakePi);
+      assert.ok(registeredCmd, "expected /agyrs command to be registered");
+      assert.equal(typeof registeredCmd.getArgumentCompletions, "function");
+      assert.ok(registeredProvider?.def?.usage, "expected native OMP usage provider to be registered");
+      assert.equal(typeof registeredProvider.def.usage.fetchUsage, "function");
+      assert.equal(
+        registeredProvider.def.usage.minRefreshIntervalMs,
+        undefined,
+        "minRefreshIntervalMs must be omitted so OMP usage.invalidate() / refresh clears cached reports"
+      );
+      assert.equal(registeredProvider.def.usage.supports({ provider: "antigravity-acp" }), true);
+      assert.equal(registeredProvider.def.usage.supports({ provider: "other" }), false);
+      const items = registeredCmd.getArgumentCompletions("account use ");
+      assert.deepEqual(
+        items.map((i) => i.label),
+        ["default", "work"]
+      );
+    } finally {
+      if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
+      else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("buildOmpUsageReport pools multi-account agy usage rows into 4 compact OMP bars with per-account details", () => {
+  const now = Date.parse("2026-12-17T15:42:00Z");
+  const report = buildOmpUsageReport(
+    {
+      activeAccount: "alice",
+      accounts: [
+        {
+          id: "default",
+          active: false,
+          disabled: false,
+          email: "bob.dev@gmail.com",
+          usage: [
+            {
+              modelGroup: "Gemini Models",
+              window: "Weekly Limit Remaining",
+              remaining: "82%",
+              resetsAt: "2026-12-23T10:49:59Z",
+            },
+            {
+              modelGroup: "Gemini Models",
+              window: "Five Hour Limit Remaining",
+              remaining: "72%",
+              resetsAt: "2026-12-17T16:35:12Z",
+            },
+            {
+              modelGroup: "Claude and GPT models",
+              window: "Weekly Limit Remaining",
+              remaining: "100%",
+            },
+          ],
+        },
+        {
+          id: "alice",
+          active: true,
+          disabled: false,
+          email: "alice@gmail.com",
+          usage: [
+            {
+              modelGroup: "Gemini Models",
+              window: "Five Hour Limit Remaining",
+              remaining: "100%",
+              resetsAt: "2026-12-17T20:42:15Z",
+            },
+            {
+              modelGroup: "Gemini Models",
+              window: "Weekly Limit Remaining",
+              remaining: "100%",
+              resetsAt: "2026-12-24T06:42:53Z",
+            },
+            {
+              modelGroup: "Claude and GPT models",
+              window: "Weekly Limit Remaining",
+              remaining: "5%",
+              resetsAt: "2026-12-22T14:45:28Z",
+            },
+          ],
+        },
+        {
+          id: "paused",
+          active: false,
+          disabled: true,
+          email: "paused@gmail.com",
+          usage: [
+            {
+              modelGroup: "Gemini Models",
+              window: "Five Hour Limit Remaining",
+              remaining: "0%",
+            },
+          ],
+        },
+      ],
+    },
+    now
+  );
+
+  assert.equal(report.provider, "antigravity-acp");
+  assert.equal(report.fetchedAt, now);
+  assert.deepEqual(report.metadata, {
+    email: "alice@gmail.com",
+    accountId: "alice",
+    orgName: "2 accounts pooled",
+  });
+  assert.deepEqual(report.notes, ["2 accounts pooled (active: alice, 1 disabled)"]);
+
+  // Pooled into concise labels: Gemini before Claude/GPT, 5h before 7d (disabled account excluded)
+  assert.deepEqual(
+    report.limits.map((l) => l.label),
+    ["Gemini 5h", "Gemini 7d", "Claude/GPT 7d"]
+  );
+  // Gemini 5h: avg(100, 72) = 86% left, heaviest reset from `default` (16:35:12Z)
+  assert.equal(report.limits[0].amount.remaining, 86);
+  assert.equal(report.limits[0].amount.used, 14);
+  assert.equal(report.limits[0].status, "ok");
+  assert.equal(report.limits[0].window.resetsAt, Date.parse("2026-12-17T16:35:12Z"));
+  assert.deepEqual(report.limits[0].notes, ["alice*: 100% (5h)", "default: 72% (53m)"]);
+
+  // Gemini 7d: avg(100, 82) = 91% left
+  assert.equal(report.limits[1].amount.remaining, 91);
+  assert.equal(report.limits[1].amount.used, 9);
+  assert.equal(report.limits[1].status, "ok");
+  assert.deepEqual(report.limits[1].notes, ["alice*: 100% (6d15h)", "default: 82% (5d19h)"]);
+
+  // Claude/GPT 7d: avg(5, 100) = 52.5% left, mixed ok + warning => warning
+  assert.equal(report.limits[2].amount.remaining, 52.5);
+  assert.equal(report.limits[2].amount.used, 47.5);
+  assert.equal(report.limits[2].status, "warning");
+  assert.deepEqual(report.limits[2].notes, ["alice*: 5% (4d23h)", "default: 100%"]);
+
+  // Exhausted across all enabled accounts -> status exhausted & soonest reset wins
+  const exhausted = buildOmpUsageReport(
+    {
+      activeAccount: "default",
+      accounts: [
+        {
+          id: "default",
+          active: true,
+          usage: [{ modelGroup: "Gemini Models", window: "Five Hour Limit Remaining", remaining: "0%", resetsAt: "2026-12-17T18:00:00Z" }],
+        },
+        {
+          id: "alice",
+          active: false,
+          usage: [{ modelGroup: "Gemini Models", window: "Five Hour Limit Remaining", remaining: "0%", resetsAt: "2026-12-17T16:30:00Z" }],
+        },
+      ],
+    },
+    now
+  );
+  assert.equal(exhausted.limits[0].status, "exhausted");
+  assert.equal(exhausted.limits[0].window.resetsAt, Date.parse("2026-12-17T16:30:00Z"));
+
+  // Auto-failover off -> only active account's quota is shown (standby accounts excluded)
+  const failoverOff = buildOmpUsageReport(
+    {
+      activeAccount: "default",
+      autoFailover: false,
+      accounts: [
+        {
+          id: "default",
+          active: true,
+          disabled: false,
+          email: "bob.dev@gmail.com",
+          usage: [
+            { modelGroup: "Gemini Models", window: "Five Hour Limit Remaining", remaining: "60%", resetsAt: "2026-12-17T17:00:00Z" },
+            { modelGroup: "Gemini Models", window: "Weekly Limit Remaining", remaining: "75%", resetsAt: "2026-12-23T10:00:00Z" },
+          ],
+        },
+        {
+          id: "alice",
+          active: false,
+          disabled: false,
+          email: "alice@gmail.com",
+          usage: [
+            { modelGroup: "Gemini Models", window: "Five Hour Limit Remaining", remaining: "100%", resetsAt: "2026-12-17T20:00:00Z" },
+            { modelGroup: "Gemini Models", window: "Weekly Limit Remaining", remaining: "100%", resetsAt: "2026-12-24T10:00:00Z" },
+          ],
+        },
+      ],
+    },
+    now
+  );
+  assert.deepEqual(failoverOff.metadata, {
+    email: "bob.dev@gmail.com",
+    accountId: "default",
+  });
+  assert.deepEqual(failoverOff.notes, ["auto-failover off (active: default; 1 standby)"]);
+  assert.equal(failoverOff.limits.length, 2);
+  assert.equal(failoverOff.limits[0].amount.remaining, 60);
+  assert.equal(failoverOff.limits[1].amount.remaining, 75);
+  assert.equal(failoverOff.limits[0].notes, undefined);
+});
+
+test("handleAgyrsAccountCommand and handleAgyrsModeCommand open interactive pickers when args are omitted", async () => {
+  const twoAccounts = [
+    { id: "default", active: false, isolatedHome: false, disabled: false, email: "main@gmail.com", tierName: "Ultra" },
+    { id: "alice", active: true, isolatedHome: true, disabled: false, email: "alice@gmail.com", tierName: "Ultra" },
+  ];
+
+  // 1. `/agyrs account disable` (no name) -> shows enabled accounts picker -> disables chosen account
+  const disableCalls = [];
+  const disableNotes = [];
+  await handleAgyrsAccountCommand(["account", "disable"], {
+    bridge: {
+      async request(cmd, payload) {
+        disableCalls.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: twoAccounts, activeAccount: "alice", autoFailover: true, failoverCooldownSecs: 300 };
+        if (cmd === "account_set_enabled") return { account: payload.name, disabled: !payload.enabled, activeAccount: "default" };
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(title, options) {
+          assert.equal(title, "Disable Antigravity Account");
+          assert.equal(options.length, 2);
+          return options[1]; // alice
+        },
+      },
+    },
+    notify: (m) => disableNotes.push(m),
+  });
+  assert.deepEqual(disableCalls[1], {
+    cmd: "account_set_enabled",
+    payload: { name: "alice", enabled: false },
+  });
+  assert.match(disableNotes[0], /Account 'alice' disabled/);
+
+  // 2. `/agyrs account disable` when only 1 enabled account -> clear recovery message without picker
+  const singleNotes = [];
+  await handleAgyrsAccountCommand(["account", "disable"], {
+    bridge: {
+      async request(cmd) {
+        if (cmd === "account_list") return { accounts: [twoAccounts[0]], activeAccount: "default" };
+        return {};
+      },
+    },
+    ctx: { hasUI: true, ui: { async select() { throw new Error("should not open picker"); } } },
+    notify: (m) => singleNotes.push(m),
+  });
+  assert.match(singleNotes[0], /at least one Antigravity account must remain enabled/);
+
+  // 3. `/agyrs account enable` (no name) -> picks disabled account
+  const enableCalls = [];
+  await handleAgyrsAccountCommand(["account", "enable"], {
+    bridge: {
+      async request(cmd, payload) {
+        enableCalls.push({ cmd, payload });
+        if (cmd === "account_list") {
+          return {
+            accounts: [
+              twoAccounts[0],
+              { ...twoAccounts[1], disabled: true, active: false },
+            ],
+            activeAccount: "default",
+          };
+        }
+        if (cmd === "account_set_enabled") return { account: payload.name, disabled: false, activeAccount: "default" };
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(title, options) {
+          assert.equal(title, "Enable Antigravity Account");
+          assert.equal(options.length, 1);
+          assert.match(options[0], /^alice/);
+          return options[0];
+        },
+      },
+    },
+    notify: () => {},
+  });
+  assert.deepEqual(enableCalls[1], {
+    cmd: "account_set_enabled",
+    payload: { name: "alice", enabled: true },
+  });
+
+  // 4. `/agyrs account failover` (no args) -> shows toggle + cooldown presets -> toggles off
+  const failoverCalls = [];
+  const failoverNotes = [];
+  let failoverAuthChanged = 0;
+  await handleAgyrsAccountCommand(["account", "failover"], {
+    bridge: {
+      async request(cmd, payload) {
+        failoverCalls.push({ cmd, payload });
+        if (Object.keys(payload).length === 0) return { autoFailover: true, failoverCooldownSecs: 300 };
+        return { autoFailover: payload.enabled ?? true, failoverCooldownSecs: payload.cooldownSecs ?? 300 };
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(title, options) {
+          assert.match(title, /currently on, 300s cooldown/);
+          assert.equal(options[0], "Turn auto-failover OFF");
+          return options[0];
+        },
+        async input() { return undefined; },
+      },
+    },
+    notify: (m) => failoverNotes.push(m),
+    onAuthChanged: () => {
+      failoverAuthChanged += 1;
+    },
+  });
+  assert.deepEqual(failoverCalls[1], { cmd: "account_failover", payload: { enabled: false } });
+  assert.equal(failoverAuthChanged, 1);
+  assert.match(failoverNotes[0], /Auto-failover: off/);
+
+  // 5. `/agyrs account use` (no name) -> picks account and switches
+  const useCalls = [];
+  await handleAgyrsAccountCommand(["account", "use"], {
+    bridge: {
+      async request(cmd, payload) {
+        useCalls.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts: twoAccounts, activeAccount: "alice" };
+        if (cmd === "account_use") return { activeAccount: payload.name, email: "main@gmail.com" };
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(title, options) {
+          assert.equal(title, "Switch Active Antigravity Account");
+          return options[0];
+        },
+      },
+    },
+    notify: () => {},
+  });
+  assert.deepEqual(useCalls[1], { cmd: "account_use", payload: { name: "default" } });
+
+  // 6. `/agyrs mode` (no args) -> opens mode picker and updates config
+  const modeCalls = [];
+  await handleAgyrsModeCommand(["mode"], {
+    bridge: {
+      async request(cmd, payload) {
+        modeCalls.push({ cmd, payload });
+        return { tool_mode: payload.toolMode, permission_mode: payload.permissionMode };
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(title, options) {
+          assert.match(title, /Antigravity Tool Mode/);
+          assert.equal(options.length, 4);
+          return options[2]; // native-acp (auto-edit)
+        },
+      },
+    },
+    notify: () => {},
+  });
+  assert.deepEqual(modeCalls[0], {
+    cmd: "set_config",
+    payload: { toolMode: "native-acp", permissionMode: "auto-edit" },
+  });
 });

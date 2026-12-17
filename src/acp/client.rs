@@ -4,8 +4,10 @@ use crate::acp::protocol::{
     parse_session_update,
 };
 use crate::acp::rpc::{IncomingRequestHandler, RpcConnection};
+use crate::accounts::{AccountProfile, env_overrides_for_account};
 use crate::config::{
-    GuardProfile, ModelsCache, PluginConfig, build_models_cache, ensure_isolated_gemini_dir,
+    GuardProfile, ModelsCache, PluginConfig, build_models_cache,
+    ensure_isolated_gemini_dir_for_account,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -115,15 +117,30 @@ impl StdioAcpBackend {
         profile: GuardProfile,
         permission_handler: Option<PermissionHandler>,
     ) -> Result<Arc<Self>> {
+        let account = config.active_account_profile();
+        Self::connect_for_account(config, &account, profile, permission_handler).await
+    }
+
+    pub async fn connect_for_account(
+        config: &PluginConfig,
+        account: &AccountProfile,
+        profile: GuardProfile,
+        permission_handler: Option<PermissionHandler>,
+    ) -> Result<Arc<Self>> {
         let bin = config.resolve_agy_bin()?;
         let mut args = vec!["acp".to_string(), "--stdio".to_string()];
 
         if let Some(ref app_dir) = config.app_data_dir
-            && !app_dir.trim().is_empty() {
-                args.push(format!("--app_data_dir={app_dir}"));
-            }
+            && !app_dir.trim().is_empty()
+        {
+            args.push(format!("--app_data_dir={app_dir}"));
+        }
         if config.isolate_gemini_dir {
-            let gemini_dir = ensure_isolated_gemini_dir(profile)?;
+            let gemini_dir = ensure_isolated_gemini_dir_for_account(
+                profile,
+                account,
+                config.app_data_dir.as_deref(),
+            )?;
             args.push(format!("--gemini-dir={}", gemini_dir.display()));
         }
         if !config.include_default_customizations {
@@ -142,7 +159,8 @@ impl StdioAcpBackend {
             args.push(extra.clone());
         }
 
-        let rpc = RpcConnection::spawn(&bin, &args, &[])?;
+        let env_overrides = env_overrides_for_account(account)?;
+        let rpc = RpcConnection::spawn(&bin, &args, &env_overrides)?;
         if let Some(perm_cb) = permission_handler {
             let rpc_handler: IncomingRequestHandler = Arc::new(move |method, params| {
                 let perm_cb = Arc::clone(&perm_cb);
@@ -363,9 +381,27 @@ impl AcpBackend for StdioAcpBackend {
 
     fn logout(&self) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
-            self.rpc
-                .request_with_timeout("auth/logout", json!({}), Some(CONTROL_RPC_TIMEOUT))
+            match self
+                .rpc
+                .request_with_timeout("logout", json!({}), Some(CONTROL_RPC_TIMEOUT))
                 .await
+            {
+                Ok(v) => Ok(v),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("-32601") || msg.contains("Method not found") {
+                        self.rpc
+                            .request_with_timeout(
+                                "auth/logout",
+                                json!({}),
+                                Some(CONTROL_RPC_TIMEOUT),
+                            )
+                            .await
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
         })
     }
 }

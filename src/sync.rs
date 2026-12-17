@@ -11,6 +11,14 @@ use std::hash::{Hash, Hasher};
 const BLOCKED_OMP_IDENTITY: &str = "omp's trusted coding assistant";
 const SAFE_OMP_IDENTITY: &str = "the trusted coding assistant for omp";
 
+/// Total byte budget for `<omp_conversation_history>` replayed on a fresh/reconnected ACP session.
+/// Keeps history well below Antigravity's per-turn prompt truncation cap so the newest turns and
+/// the user's latest message are never tail-truncated.
+const MAX_HISTORY_TRANSCRIPT_BYTES: usize = 48_000;
+const MAX_HISTORY_MESSAGE_BYTES: usize = 8_000;
+const MAX_HISTORY_TOOL_RESULT_BYTES: usize = 3_000;
+const MAX_HISTORY_TOOL_ARGS_BYTES: usize = 1_000;
+
 /// Tracks cumulative ACP `turnUsage` within a single `session/prompt` and yields exact per-step
 /// deltas for each OMP assistant turn (intermediate `toolUse` turns and final `stop` turn).
 #[derive(Debug, Clone, Default)]
@@ -105,12 +113,10 @@ impl ConversationSync {
         let mut blocks = Vec::new();
 
         if self.synced_hashes.is_empty() && unsynced.len() > 1 {
-            let mut transcript = String::from("<omp_conversation_history>\n");
-            for m in &unsynced[..unsynced.len() - 1] {
-                append_transcript_message(&mut transcript, m);
-            }
-            transcript
-                .push_str("</omp_conversation_history>\n\nContinue from the latest message below:");
+            let transcript = build_history_transcript(
+                &unsynced[..unsynced.len() - 1],
+                MAX_HISTORY_TRANSCRIPT_BYTES,
+            );
             blocks.push(json!({ "type": "text", "text": transcript }));
             if let Some(last) = unsynced.last() {
                 append_message_as_acp_blocks(&mut blocks, last);
@@ -259,11 +265,13 @@ pub fn build_system_prompt_append(
                      You are acting as a model inside Oh-My-Pi (OMP). ALL built-in Antigravity tools \
                      (`read_file`, `edit_file`, `write_file`, `run_command`, `search_web`, `invoke_subagent`, \
                      `ask_question`, `update_steps`, etc.) are hard-blocked by the host.\n\
-                     Perform EVERY tool action exclusively via MCP server `omp` using `call_mcp_tool(ServerName=\"omp\", ToolName=\"<omp_tool_name>\", Arguments={...})` \
-                     (or eager `mcp_omp_<tool>` if exposed). Tool names on server `omp` match the OMP tool names documented above verbatim.\n",
+                     Perform EVERY tool action exclusively via the bridged OMP MCP server listed in `<mcp_servers>` \
+                     (named `omp` or suffixed such as `omp_<id>` — always pass that exact server name as `ServerName`) \
+                     using `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"<omp_tool_name>\", Arguments={...})` \
+                     (or eager `mcp_omp_*` tools if exposed). Tool names on that server match the OMP tool names documented above verbatim.\n",
                 );
                 if !renamed_tools.is_empty() {
-                    out.push_str("Sanitized MCP tool name mappings (OMP -> `omp` server):\n");
+                    out.push_str("Sanitized MCP tool name mappings (OMP -> bridged OMP MCP server):\n");
                     for (omp_name, mcp_name) in renamed_tools {
                         out.push_str(&format!("- `{omp_name}` -> `{mcp_name}`\n"));
                     }
@@ -289,7 +297,7 @@ fn format_tool_choice_directive(tool_choice: Option<&Value>) -> Option<String> {
                     .to_string(),
             ),
             "required" | "any" => Some(
-                "[OMP toolChoice=required] You MUST invoke an appropriate bridged tool on MCP server `omp` on this turn."
+                "[OMP toolChoice=required] You MUST invoke an appropriate bridged tool on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`) on this turn."
                     .to_string(),
             ),
             _ => None,
@@ -303,7 +311,7 @@ fn format_tool_choice_directive(tool_choice: Option<&Value>) -> Option<String> {
                 return None;
             }
             Some(format!(
-                "[OMP toolChoice] You MUST call the bridged OMP tool `{name}` on MCP server `omp` on this turn."
+                "[OMP toolChoice] You MUST call the bridged OMP tool `{name}` on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`) on this turn."
             ))
         }
         _ => None,
@@ -371,33 +379,140 @@ fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
     }
 }
 
+fn build_history_transcript(history: &[Value], max_bytes: usize) -> String {
+    const HEADER: &str = "<omp_conversation_history>\n";
+    const FOOTER: &str = "</omp_conversation_history>\n\nContinue from the latest message below:";
+    const OMISSION_RESERVE: usize = 80;
+
+    let mut entries: Vec<String> = Vec::with_capacity(history.len());
+    for m in history {
+        let mut entry = String::new();
+        append_transcript_message(&mut entry, m);
+        if !entry.is_empty() {
+            entries.push(entry);
+        }
+    }
+
+    let body_budget = max_bytes.saturating_sub(HEADER.len() + FOOTER.len() + OMISSION_RESERVE);
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    // Walk newest -> oldest so older turns are dropped first and the most recent context survives.
+    for entry in entries.iter().rev() {
+        if used + entry.len() <= body_budget {
+            used += entry.len();
+            kept_rev.push(entry.clone());
+        } else if kept_rev.is_empty() && body_budget > 0 {
+            let mut clipped = truncate_middle_utf8(entry, body_budget);
+            if !clipped.ends_with('\n') {
+                clipped.push('\n');
+            }
+            kept_rev.push(clipped);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let omitted = entries.len().saturating_sub(kept_rev.len());
+    let mut out = String::with_capacity(HEADER.len() + used + FOOTER.len() + OMISSION_RESERVE);
+    out.push_str(HEADER);
+    if omitted > 0 {
+        out.push_str(&format!(
+            "[... {omitted} older turn(s) omitted to fit context budget ...]\n"
+        ));
+    }
+    for entry in kept_rev.into_iter().rev() {
+        out.push_str(&entry);
+    }
+    out.push_str(FOOTER);
+    out
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut start = min_bytes.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn truncate_middle_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes < 64 {
+        return s[..floor_char_boundary(s, max_bytes)].to_string();
+    }
+    let omitted_est = s.len().saturating_sub(max_bytes);
+    let marker = format!("\n[... truncated ~{omitted_est} bytes ...]\n");
+    if max_bytes <= marker.len() + 16 {
+        return s[..floor_char_boundary(s, max_bytes)].to_string();
+    }
+    let keep = max_bytes - marker.len();
+    let head_budget = (keep * 2) / 3;
+    let tail_budget = keep - head_budget;
+    let head_end = floor_char_boundary(s, head_budget);
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_budget));
+    let actual_omitted = tail_start.saturating_sub(head_end);
+    let exact_marker = format!("\n[... truncated {actual_omitted} bytes ...]\n");
+    let mut out = String::with_capacity(head_end + exact_marker.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(&exact_marker);
+    out.push_str(&s[tail_start..]);
+    out
+}
+
 fn append_transcript_message(out: &mut String, msg: &Value) {
     let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
     match role {
         "user" => {
+            let mut body = String::new();
+            append_text_extract(&mut body, msg.get("content"));
+            let body = truncate_middle_utf8(&body, MAX_HISTORY_MESSAGE_BYTES);
             out.push_str("[user]\n");
-            append_text_extract(out, msg.get("content"));
-            out.push('\n');
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
         }
         "assistant" => {
-            out.push_str("[assistant]\n");
+            let mut body = String::new();
             if let Some(Value::Array(arr)) = msg.get("content") {
                 for item in arr {
                     match item.get("type").and_then(|v| v.as_str()) {
                         Some("text") => {
                             if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                                out.push_str(t);
-                                out.push('\n');
+                                body.push_str(t);
+                                body.push('\n');
                             }
                         }
                         Some("toolCall") => {
                             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let args = item.get("arguments").cloned().unwrap_or(Value::Null);
-                            out.push_str(&format!("[called tool `{name}` with {args}]\n"));
+                            let args_raw = item
+                                .get("arguments")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "null".to_string());
+                            let args = truncate_middle_utf8(&args_raw, MAX_HISTORY_TOOL_ARGS_BYTES);
+                            body.push_str(&format!("[called tool `{name}` with {args}]\n"));
                         }
                         _ => {}
                     }
                 }
+            }
+            let body = truncate_middle_utf8(&body, MAX_HISTORY_MESSAGE_BYTES);
+            out.push_str("[assistant]\n");
+            out.push_str(&body);
+            if !body.is_empty() && !body.ends_with('\n') {
+                out.push('\n');
             }
         }
         "toolResult" => {
@@ -405,13 +520,19 @@ fn append_transcript_message(out: &mut String, msg: &Value) {
                 .get("toolName")
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool");
+            let mut body = String::new();
+            append_text_extract(&mut body, msg.get("content"));
+            let body = truncate_middle_utf8(&body, MAX_HISTORY_TOOL_RESULT_BYTES);
             out.push_str(&format!("[toolResult `{name}`]\n"));
-            append_text_extract(out, msg.get("content"));
-            out.push('\n');
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
         }
         "bashExecution" => {
             let cmd = msg.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let output = msg.get("output").and_then(|v| v.as_str()).unwrap_or("");
+            let output_raw = msg.get("output").and_then(|v| v.as_str()).unwrap_or("");
+            let output = truncate_middle_utf8(output_raw, MAX_HISTORY_TOOL_RESULT_BYTES);
             out.push_str(&format!("[user bash `{cmd}`]\n{output}\n"));
         }
         "compactionSummary" | "branchSummary" => {
@@ -421,6 +542,7 @@ fn append_transcript_message(out: &mut String, msg: &Value) {
                 .or_else(|| msg.get("content").and_then(|v| v.as_str()))
                 .unwrap_or("");
             if !summary.is_empty() {
+                let summary = truncate_middle_utf8(summary, MAX_HISTORY_MESSAGE_BYTES);
                 out.push_str(&format!("[{role}]\n{summary}\n"));
             }
         }
@@ -428,6 +550,7 @@ fn append_transcript_message(out: &mut String, msg: &Value) {
             let mut buf = String::new();
             append_text_extract(&mut buf, msg.get("content"));
             if !buf.is_empty() {
+                let buf = truncate_middle_utf8(&buf, MAX_HISTORY_MESSAGE_BYTES);
                 out.push_str(&format!("[{other}]\n{buf}\n"));
             }
         }
@@ -512,6 +635,44 @@ mod tests {
         assert_eq!(fresh[1]["text"], "inspect this");
         assert_eq!(fresh[2]["type"], "image");
         assert!(fresh[3]["text"].as_str().unwrap().contains("`yield`"));
+    }
+
+    #[test]
+    fn history_transcript_drops_oldest_turns_and_caps_huge_tool_outputs() {
+        let huge_output = "X".repeat(20_000);
+        let history = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "oldest-turn-marker"}]}),
+            json!({"role": "toolResult", "toolName": "bash", "content": [{"type": "text", "text": huge_output}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "recent-question-marker"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "recent-answer-marker"}]}),
+        ];
+
+        let transcript = build_history_transcript(&history, 900);
+        assert!(transcript.len() <= 1024);
+        assert!(transcript.starts_with("<omp_conversation_history>\n"));
+        assert!(transcript.ends_with("</omp_conversation_history>\n\nContinue from the latest message below:"));
+        assert!(transcript.contains("older turn(s) omitted"));
+        assert!(!transcript.contains("oldest-turn-marker"));
+        assert!(transcript.contains("recent-question-marker"));
+        assert!(transcript.contains("recent-answer-marker"));
+
+        // Even inside a generous budget, individual huge tool outputs are bounded so they don't blow up prompts.
+        let full_budget = build_history_transcript(&history, MAX_HISTORY_TRANSCRIPT_BYTES);
+        assert!(full_budget.len() < 8_000);
+        assert!(full_budget.contains("truncated"));
+        assert!(full_budget.contains("recent-answer-marker"));
+    }
+
+    #[test]
+    fn bridged_system_prompt_mentions_suffixed_omp_server_name() {
+        let tools = vec![OmpToolDef {
+            name: "read".into(),
+            description: "Read file".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let append = build_system_prompt_append(None, ToolMode::Bridged, &tools, &[]);
+        assert!(append.contains("<mcp_servers>"));
+        assert!(append.contains("omp_<id>"));
     }
 
     #[test]
