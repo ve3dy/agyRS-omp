@@ -1,0 +1,296 @@
+use crate::acp::protocol::JsonRpcError;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tracing::{debug, warn};
+
+pub type IncomingRequestHandler = Arc<
+    dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<Value, JsonRpcError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone)]
+pub struct IncomingNotification {
+    pub method: String,
+    pub params: Value,
+}
+
+pub struct RpcConnection {
+    next_id: AtomicU64,
+    write_tx: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>,
+    notifications_tx: broadcast::Sender<IncomingNotification>,
+    request_handler: Arc<Mutex<Option<IncomingRequestHandler>>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    child: Mutex<Option<Child>>,
+}
+
+impl RpcConnection {
+    pub fn spawn(bin: &Path, args: &[String], env_overrides: &[(String, String)]) -> Result<Arc<Self>> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {} {:?}", bin.display(), args))?;
+
+        let stdin = child.stdin.take().context("missing child stdin")?;
+        let stdout = child.stdout.take().context("missing child stdout")?;
+        let stderr = child.stderr.take().context("missing child stderr")?;
+
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+        let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(2048);
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> = Arc::new(Mutex::new(None));
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+
+        // Writer task
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = write_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Stderr capture task
+        let stderr_tail_clone = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                debug!(target: "agy_acp_stderr", "{}", line);
+                let mut q = stderr_tail_clone.lock().await;
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back(line);
+            }
+        });
+
+        let conn = Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            write_tx: write_tx.clone(),
+            pending: Arc::clone(&pending),
+            notifications_tx: notifications_tx.clone(),
+            request_handler: Arc::clone(&request_handler),
+            stderr_tail,
+            child: Mutex::new(Some(child)),
+        });
+
+        // Stdout reader task
+        let pending_reader = Arc::clone(&pending);
+        let handler_reader = Arc::clone(&request_handler);
+        let write_tx_reader = write_tx;
+        let notif_tx_reader = notifications_tx;
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let msg: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!("ignoring non-JSON line from agy acp stdout: {err}");
+                        continue;
+                    }
+                };
+
+                let has_method = msg.get("method").and_then(|v| v.as_str()).is_some();
+                let id_val = msg.get("id").cloned();
+
+                if has_method && id_val.is_some() {
+                    // Server -> Client JSON-RPC request (e.g. session/request_permission)
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let req_id = id_val.unwrap();
+                    debug!(method = %method, id = %req_id, "ACP <- server request");
+                    let handler_opt = handler_reader.lock().await.clone();
+                    let wtx = write_tx_reader.clone();
+                    tokio::spawn(async move {
+                        let response = match handler_opt {
+                            Some(handler) => match handler(method.clone(), params).await {
+                                Ok(result) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": result
+                                }),
+                                Err(err) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": err
+                                }),
+                            },
+                            None => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("No client handler registered for {method}")
+                                }
+                            }),
+                        };
+                        if let Ok(serialized) = serde_json::to_string(&response) {
+                            let _ = wtx.send(serialized);
+                        }
+                    });
+                } else if has_method {
+                    // Notification
+                    let method = msg["method"].as_str().unwrap_or_default().to_string();
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    debug!(
+                        method = %method,
+                        update = %params.pointer("/update/sessionUpdate").and_then(|v| v.as_str()).unwrap_or(""),
+                        "ACP <- notification"
+                    );
+                    let _ = notif_tx_reader.send(IncomingNotification { method, params });
+                } else if let Some(id_num) = id_val.and_then(|v| v.as_u64()) {
+                    // Response to our outgoing request
+                    debug!(id = id_num, has_error = msg.get("error").is_some(), "ACP <- response");
+                    let tx = pending_reader.lock().await.remove(&id_num);
+                    if let Some(tx) = tx {
+                        if let Some(err_val) = msg.get("error") {
+                            let err = serde_json::from_value::<JsonRpcError>(err_val.clone())
+                                .unwrap_or_else(|_| JsonRpcError {
+                                    code: -32000,
+                                    message: err_val.to_string(),
+                                    data: None,
+                                });
+                            let _ = tx.send(Err(err));
+                        } else {
+                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                            let _ = tx.send(Ok(res));
+                        }
+                    }
+                }
+            }
+
+            // EOF: fail all pending requests
+            let mut map = pending_reader.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(JsonRpcError {
+                    code: -32099,
+                    message: "agy acp process exited unexpectedly".to_string(),
+                    data: None,
+                }));
+            }
+        });
+
+        Ok(conn)
+    }
+
+    pub async fn set_request_handler(&self, handler: IncomingRequestHandler) {
+        let mut guard = self.request_handler.lock().await;
+        *guard = Some(handler);
+    }
+
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<IncomingNotification> {
+        self.notifications_tx.subscribe()
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        let line = serde_json::to_string(&payload)?;
+        debug!(id = id, method = %method, bytes = line.len(), "ACP -> request");
+        if self.write_tx.send(line).is_err() {
+            self.pending.lock().await.remove(&id);
+            anyhow::bail!("agy acp stdin closed while sending {method}");
+        }
+
+        match rx.await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(rpc_err)) => {
+                let stderr = self.recent_stderr().await;
+                if stderr.is_empty() {
+                    anyhow::bail!(
+                        "ACP RPC error on {method} (code {}): {}",
+                        rpc_err.code,
+                        rpc_err.message
+                    )
+                } else {
+                    anyhow::bail!(
+                        "ACP RPC error on {method} (code {}): {}\nRecent agy stderr:\n{}",
+                        rpc_err.code,
+                        rpc_err.message,
+                        stderr
+                    )
+                }
+            }
+            Err(_) => {
+                let stderr = self.recent_stderr().await;
+                anyhow::bail!(
+                    "ACP RPC channel dropped while awaiting {method}. Recent stderr:\n{stderr}"
+                )
+            }
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        let line = serde_json::to_string(&payload)?;
+        self.write_tx
+            .send(line)
+            .map_err(|_| anyhow::anyhow!("agy acp stdin closed while notifying {method}"))
+    }
+
+    pub async fn recent_stderr(&self) -> String {
+        let q = self.stderr_tail.lock().await;
+        q.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let mut guard = self.child.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        }
+    }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "agyr-omp",
+  "version": "0.1.0",
+  "description": "Rust-powered Google Antigravity ACP provider and Nano Banana image bridge for Oh-My-Pi (OMP)",
+  "type": "module",
+  "main": "./plugin/index.js",
+  "omp": {
+    "extensions": [
+      "./plugin/index.js"
+    ]
+  },
+  "pi": {
+    "extensions": [
+      "./plugin/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "cargo build --release",
+    "test": "cargo test"
+  }
+}
