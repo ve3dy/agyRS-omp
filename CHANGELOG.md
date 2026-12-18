@@ -2,6 +2,15 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.2] - 2026-12-18
+
+### Security
+- **Windows / multi-profile logout token cleanup:** `sync_isolated_token_files` now mirrors token deletions from `home` into copied profile directories on Windows, and logout/removal explicitly purges OAuth token files across `home` and all `agy-gemini-{bridged,native,image}` directories so logged-out accounts can never remain authenticated or resurrect.
+- **Owner-only permissions & path validation:** State, account, XDG (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`), and isolated `--gemini-dir` directories are created atomically with `0700` permissions (propagating `chmod` errors), sensitive files (`config.json`, `models-cache.json`, `update-check.json`, `hooks.json`, copied tokens) are written atomically with `0600`, `app_data_dir` is validated against path traversal, and Windows reserved device names are rejected in account IDs.
+- **Account lifecycle concurrency & removal safety:** Serialized account mutations (`add`, `switch`, `remove`, `enable/disable`, `login`, `logout`, `try_failover`) to eliminate TOCTOU account confusion; prevented duplicate `add_account` races from overwriting existing account directories; added advisory file-locked reload-merge config saves; shut down active ACP backends and purged/removed isolated directories before finalizing removal; and surfaced remote sign-out warnings in `/agyrs logout`.
+- **Updater token scoping & download allowlist:** Scoped ambient `GITHUB_TOKEN`/`GH_TOKEN` (`set_sensitive(true)`) strictly to `api.github.com` metadata requests, removed auth headers from public asset downloads, and enforced HTTPS + GitHub host allowlisting on release asset download URLs.
+- **MCP auth, stderr secret redaction & permission guards:** Verified loopback MCP bearer tokens (with `black_box` constant-time comparison) before JSON body parsing; redacted `Bearer`, `ya29.*`, `1//*`, and `AIza*` tokens from captured `agy acp` stderr; unregistered orphaned session bridges if turns abort/switch during `session/new`; and stopped passing `--dangerously-skip-permissions` to `ImageRunner` or unisolated `Bridged` mode.
+
 ## [0.1.1] - 2026-12-18
 
 ### What's New
