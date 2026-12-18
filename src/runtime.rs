@@ -2085,6 +2085,7 @@ impl Runtime {
         }
 
         // 2. If not resuming an in-flight prompt, sync model/effort and start a new `session/prompt`.
+        let mut model_set_err: Option<String> = None;
         if !resumed_in_flight {
             let desired_effort = {
                 let models = self.models_cache.read().await;
@@ -2103,13 +2104,19 @@ impl Runtime {
                 {
                     Ok(opts) => {
                         let (m, e) = extract_current_model_and_effort(&opts);
-                        sess.current_model = m.or_else(|| Some(req.model_id.clone()));
+                        // Only cache what ACP actually confirmed; when `agy` is offline and its
+                        // model catalog is empty, `opts` omits `model` and caching `req.model_id`
+                        // optimistically would prevent subsequent turns from re-applying it once
+                        // connectivity recovers.
+                        sess.current_model = m;
                         if e.is_some() {
                             sess.current_effort = e;
                         }
                     }
                     Err(err) => {
-                        warn!(model = %req.model_id, "failed to set ACP model: {err:#}");
+                        let err_text = format!("{err:#}");
+                        warn!(model = %req.model_id, "failed to set ACP model: {err_text}");
+                        model_set_err = Some(err_text);
                     }
                 }
             }
@@ -2121,8 +2128,11 @@ impl Runtime {
                     .await
                 {
                     Ok(opts) => {
-                        let (_, e) = extract_current_model_and_effort(&opts);
-                        sess.current_effort = e.or_else(|| Some(eff.clone()));
+                        let (m, e) = extract_current_model_and_effort(&opts);
+                        if m.is_some() {
+                            sess.current_model = m;
+                        }
+                        sess.current_effort = e;
                     }
                     Err(err) => {
                         warn!(effort = %eff, "failed to set ACP thought_level: {err:#}");
@@ -2148,17 +2158,30 @@ impl Runtime {
 
         // 3. Drive the in-flight prompt until bridged tool batch, completion, failure, or cancellation.
         let coalesce = Duration::from_millis(cfg.batch_coalesce_ms.clamp(5, 500));
-        let outcome = self
+        let mut outcome = self
             .drive_in_flight(backend.as_ref(), &mut sess, &req.turn_id, coalesce, cancel_rx)
             .await;
 
         // Only commit `req.messages` once the turn succeeds or pauses for tools, so failed or
         // aborted turns never leave unsent messages marked as synced.
-        if matches!(
-            outcome,
-            AttemptOutcome::Turn(TurnOutcome::Completed | TurnOutcome::PausedForTools)
-        ) {
-            sess.sync.commit(&req.messages);
+        match &mut outcome {
+            AttemptOutcome::Turn(TurnOutcome::Completed | TurnOutcome::PausedForTools) => {
+                sess.sync.commit(&req.messages);
+            }
+            AttemptOutcome::Failed { message, .. } => {
+                let model_confirmed = sess.current_model.as_deref() == Some(req.model_id.as_str());
+                if is_missing_model_executor_error(message) || model_set_err.is_some() {
+                    sess.current_model = None;
+                    sess.current_effort = None;
+                }
+                *message = enrich_prompt_failure_message(
+                    std::mem::take(message),
+                    &req.model_id,
+                    model_set_err.as_deref(),
+                    model_confirmed,
+                );
+            }
+            AttemptOutcome::Turn(TurnOutcome::Aborted) => {}
         }
 
         Ok(outcome)
@@ -2424,6 +2447,34 @@ fn extract_current_model_and_effort(
         .and_then(|c| c.current_value.clone())
         .filter(|s| !s.trim().is_empty());
     (model, effort)
+}
+
+fn is_missing_model_executor_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("plan model not specified") || lower.contains("failed to construct executor")
+}
+
+fn enrich_prompt_failure_message(
+    message: String,
+    model_id: &str,
+    model_set_err: Option<&str>,
+    model_confirmed: bool,
+) -> String {
+    if is_missing_model_executor_error(&message) {
+        if let Some(set_err) = model_set_err {
+            return format!(
+                "{message} (failed to select model '{model_id}': {set_err}; check network connectivity and Antigravity auth)"
+            );
+        }
+        if !model_confirmed {
+            return format!(
+                "{message} (Antigravity ACP has no model catalog loaded for '{model_id}'; usually caused by offline/timed-out network access to Google APIs or missing auth — retry once online)"
+            );
+        }
+    } else if let Some(set_err) = model_set_err {
+        return format!("{message} (model '{model_id}' config error: {set_err})");
+    }
+    message
 }
 
 fn map_acp_stop_reason(raw: &str) -> &'static str {
@@ -3670,6 +3721,255 @@ mod tests {
         assert!(
             !second_prompt_json.contains("Continue."),
             "retry must not fall back to 'Continue.': {second_prompt_json}"
+        );
+    }
+
+    struct OfflineModelRecoveryBackend {
+        alive: AtomicBool,
+        online: AtomicBool,
+        fail_set_config_when_offline: bool,
+        set_config_calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl OfflineModelRecoveryBackend {
+        fn new(fail_set_config_when_offline: bool) -> Arc<Self> {
+            Arc::new(Self {
+                alive: AtomicBool::new(true),
+                online: AtomicBool::new(false),
+                fail_set_config_when_offline,
+                set_config_calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl AcpBackend for OfflineModelRecoveryBackend {
+        fn init_info(&self) -> &InitializeResult {
+            static INIT: std::sync::LazyLock<InitializeResult> =
+                std::sync::LazyLock::new(|| InitializeResult {
+                    protocol_version: 1,
+                    agent_info: None,
+                    auth_methods: vec![],
+                    agent_capabilities: Value::Null,
+                });
+            &INIT
+        }
+
+        fn is_alive(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async move { self.alive.load(Ordering::SeqCst) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.alive.store(false, Ordering::SeqCst);
+            })
+        }
+
+        fn session_new<'a>(
+            &'a self,
+            _cwd: &'a Path,
+            _mcp_servers: Vec<McpHttpServer>,
+            _system_prompt_append: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<SessionNewResult>> {
+            Box::pin(async move {
+                Ok(SessionNewResult {
+                    session_id: "offline_sid".into(),
+                    models: None,
+                    modes: None,
+                    config_options: vec![],
+                    meta: None,
+                })
+            })
+        }
+
+        fn session_set_config_option<'a>(
+            &'a self,
+            _session_id: &'a str,
+            config_id: &'a str,
+            value: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<ConfigOption>>> {
+            let cid = config_id.to_string();
+            let val = value.to_string();
+            Box::pin(async move {
+                self.set_config_calls.lock().await.push((cid.clone(), val.clone()));
+                if !self.online.load(Ordering::SeqCst) {
+                    if self.fail_set_config_when_offline && cid == "model" {
+                        anyhow::bail!("dial tcp 172.217.114.4:443: i/o timeout");
+                    }
+                    return Ok(vec![]);
+                }
+                Ok(vec![
+                    ConfigOption {
+                        id: "model".into(),
+                        name: "Model".into(),
+                        category: Some("model".into()),
+                        kind: Some("select".into()),
+                        current_value: Some("gemini-4-neon".into()),
+                        options: vec![],
+                    },
+                    ConfigOption {
+                        id: "thought_level".into(),
+                        name: "Thought Level".into(),
+                        category: None,
+                        kind: Some("select".into()),
+                        current_value: Some("high".into()),
+                        options: vec![],
+                    },
+                ])
+            })
+        }
+
+        fn start_prompt(&self, _session_id: String, _prompt_blocks: Vec<Value>) -> PromptStream {
+            let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+            let (done_tx, done_rx) = oneshot::channel();
+            let online = self.online.load(Ordering::SeqCst);
+            let worker = tokio::spawn(async move {
+                if !online {
+                    let _ = done_tx.send(Err(
+                        "failed to construct executor: plan model not specified; you must specify a valid model"
+                            .to_string(),
+                    ));
+                } else {
+                    let _ = updates_tx.send(SessionUpdateEvent::AgentMessageChunk {
+                        session_id: "offline_sid".into(),
+                        text: "online-ok".into(),
+                    });
+                    let _ = done_tx.send(Ok(PromptResult {
+                        stop_reason: "end_turn".into(),
+                        usage: None,
+                        meta: None,
+                    }));
+                }
+            });
+            PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+        }
+
+        fn session_cancel(&self, _session_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn session_close<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn authenticate<'a>(&'a self, _method_id: &'a str) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move { Ok(json!({})) })
+        }
+
+        fn logout(&self) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async move { Ok(json!({})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_unconfirmed_model_option_is_not_cached_and_recovers_on_retry() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = OfflineModelRecoveryBackend::new(false);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        // Turn 1 while offline: `session_set_config_option` returns empty `configOptions`,
+        // prompt fails with `plan model not specified`.
+        let c1 = rt.register_turn("off1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("off1", "s_off", "hello"), c1)
+            .await;
+
+        let mut err_msg = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::Error { message, .. },
+            } = ev
+            {
+                err_msg = message;
+            }
+        }
+        assert!(err_msg.contains("plan model not specified"), "got: {err_msg}");
+        assert!(
+            err_msg.contains("no model catalog loaded"),
+            "expected connectivity diagnostic hint, got: {err_msg}"
+        );
+
+        // Connectivity recovers: Turn 2 on the SAME session must re-send `model` config option.
+        backend.online.store(true, Ordering::SeqCst);
+        let c2 = rt.register_turn("off2").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("off2", "s_off", "hello"), c2)
+            .await;
+
+        let mut reply = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::TextDelta { delta, .. },
+            } = ev
+            {
+                reply.push_str(&delta);
+            }
+        }
+        assert_eq!(reply, "online-ok");
+
+        // Turn 3 on the same session (continuing conversation history): model + effort are now
+        // confirmed, so no extra `set_config_option` RPC should fire.
+        let calls_after_turn2 = backend.set_config_calls.lock().await.len();
+        let c3 = rt.register_turn("off3").await;
+        let mut req3 = simple_turn_req("off3", "s_off", "hello");
+        req3.messages.push(json!({"role": "assistant", "content": [{"type": "text", "text": "online-ok"}]}));
+        req3.messages.push(json!({"role": "user", "content": [{"type": "text", "text": "follow up"}]}));
+        Arc::clone(&rt).run_turn(req3, c3).await;
+
+        let calls = backend.set_config_calls.lock().await;
+        let model_calls = calls.iter().filter(|(k, _)| k == "model").count();
+        assert_eq!(
+            model_calls, 2,
+            "model option must be sent on offline turn 1 and retried on recovered turn 2, not skipped or repeated on turn 3: {calls:?}"
+        );
+        assert_eq!(
+            calls.len(),
+            calls_after_turn2,
+            "confirmed model and effort must not trigger redundant set_config_option RPCs on turn 3: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_set_config_error_is_surfaced_when_prompt_fails() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = OfflineModelRecoveryBackend::new(true);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("err1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("err1", "s_err", "hello"), c1)
+            .await;
+
+        let mut err_msg = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::Error { message, .. },
+            } = ev
+            {
+                err_msg = message;
+            }
+        }
+        assert!(err_msg.contains("plan model not specified"), "got: {err_msg}");
+        assert!(
+            err_msg.contains("dial tcp 172.217.114.4:443: i/o timeout"),
+            "expected underlying set_config_option error to be surfaced, got: {err_msg}"
         );
     }
 }
