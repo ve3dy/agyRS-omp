@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.6] - 2026-12-18
+
+### Fixes
+- **ACP model state recovery after offline/failed config sync:** Only cache `current_model` and `current_effort` on a session when Antigravity ACP confirms them in `configOptions`, so sessions started while offline automatically re-apply the model on the next turn once connectivity returns instead of staying stuck on `plan model not specified`.
+- **Clearer model-selection diagnostics:** Reset cached model/effort on `plan model not specified` / `failed to construct executor` or `session/set_config_option` failures, and include the underlying `set_config_option` error or an offline/model-catalog hint in the surfaced error message.
+
 ## [0.1.5] - 2026-12-18
 
 ### Fixes
