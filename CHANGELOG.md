@@ -2,6 +2,14 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.3] - 2026-12-18
+
+### Fixes
+- **Nano Banana image runner (`hook-guard` & ACP policy):** Allowed internal `generate_image` and `send_message` tools invoked by Antigravity's `image-generator` subagent in `ImageRunner` mode while keeping `read_file` path-gated and all other built-in tools blocked. Fixed Nano Banana startup cancellation, preserved per-account failover errors, logged config-option warnings, and registered/unregistered IPC `generate_image` turns synchronously to prevent cancel races and `active_turns` leaks.
+- **Multi-account switching, failover & lifecycle:** Persisted auto-failover switches atomically via locked `update_on_disk`, excluded `AuthFailure` accounts from all-in-cooldown fallback, tightened 429 boundary and duration parsing, avoided spawning fresh ACP subprocesses solely for logout, made `doctor` degrade gracefully with stale-metadata cleanup, persisted `tier_name` during warmup, and avoided advancing conversation sync state on failed turns.
+- **ACP RPC, MCP bridge, sync & updater:** Hardened ACP stdout/stderr readers against non-UTF-8 output (`read_until` + lossy UTF-8), added RAII cleanup for dropped/timed-out pending RPC requests, drained pending callers on shutdown, unified isolated `app_data_dir` resolution, raised loopback MCP server body limit to 32 MiB with `tools.listChanged: false`, preserved history sync framing for structured/image blocks, and fixed prerelease/build-metadata semver comparison in the updater.
+- **OMP plugin shim:** Hashed the full system prompt signature, validated `schemaVersion === 1` on cached models, surfaced explicit errors for invalid `AGYRS_OMP_BIN`, honored already-expired `options.deadline`, fixed `/agyrs login` and `/agyrs account add` flag/positional parsing, improved tab completions (disabled-account filtering, `logout --keep`), surfaced `logoutWarning` notifications, validated `failover` args, and unified post-auth/pool refresh handling.
+
 ## [0.1.2] - 2026-12-18
 
 ### Security
