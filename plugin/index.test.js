@@ -11,19 +11,28 @@ import agyrsOmpExtension, {
   emptyUsage,
   formatAccountList,
   formatAccountSwitchNotice,
+  buildPulsingStatusSpans,
   formatAccountUsage,
   formatImageToolResult,
   getAgyrsArgumentCompletions,
   handleAgyrsAccountCommand,
+  handleAgyrsImageCommand,
   handleAgyrsLoginCommand,
   handleAgyrsLogoutCommand,
   handleAgyrsModeCommand,
+  IMAGE_LOADING_WIDGET_KEY,
+  IMAGE_MESSAGE_TYPE,
+  IMAGE_PULSE_FRAMES,
   loadCachedModelsSync,
   loadConfiguredAccountsSync,
   mapUsage,
   normalizeCachedModel,
+  readImageDimensions,
+  renderNanoBananaImageNode,
   resolveSidecarBinary,
   snapshotPartial,
+  sniffImageMimeFromBytes,
+  startImageLoadingIndicator,
   suggestNextAccountName,
 } from "./index.js";
 
@@ -1241,4 +1250,199 @@ test("streamSimple aborts immediately without spawning sidecar when options.dead
     else process.env.AGYRS_OMP_BIN = prevBin;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("readImageDimensions & sniffImageMimeFromBytes parse PNG, JPEG, GIF, and WebP headers", () => {
+  // Real PNG in repo
+  const iconBytes = fs.readFileSync(path.resolve("assets/icon.png"));
+  assert.equal(sniffImageMimeFromBytes(iconBytes), "image/png");
+  const iconDims = readImageDimensions(iconBytes);
+  assert.ok(iconDims && iconDims.width > 0 && iconDims.height > 0);
+
+  // Minimal synthetic JPEG with APP0 + SOF0 (640x480)
+  const jpeg = Uint8Array.from([
+    0xff, 0xd8,
+    0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    0x01, 0xe0, // height = 480
+    0x02, 0x80, // width = 640
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+  assert.equal(sniffImageMimeFromBytes(jpeg), "image/jpeg");
+  assert.deepEqual(readImageDimensions(jpeg), { width: 640, height: 480 });
+
+  // Minimal GIF89a (320x200)
+  const gif = Uint8Array.from([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    0x40, 0x01, // width = 320 LE
+    0xc8, 0x00, // height = 200 LE
+  ]);
+  assert.equal(sniffImageMimeFromBytes(gif), "image/gif");
+  assert.deepEqual(readImageDimensions(gif), { width: 320, height: 200 });
+
+  // Minimal WebP VP8X (1024x768 -> stored as width-1, height-1)
+  const webp = new Uint8Array(30);
+  webp.set(Buffer.from("RIFF"), 0);
+  webp.set(Buffer.from("WEBP"), 8);
+  webp.set(Buffer.from("VP8X"), 12);
+  const wMinus1 = 1024 - 1;
+  const hMinus1 = 768 - 1;
+  webp[24] = wMinus1 & 0xff;
+  webp[25] = (wMinus1 >> 8) & 0xff;
+  webp[26] = (wMinus1 >> 16) & 0xff;
+  webp[27] = hMinus1 & 0xff;
+  webp[28] = (hMinus1 >> 8) & 0xff;
+  webp[29] = (hMinus1 >> 16) & 0xff;
+  assert.equal(sniffImageMimeFromBytes(webp), "image/webp");
+  assert.deepEqual(readImageDimensions(webp), { width: 1024, height: 768 });
+
+  assert.equal(readImageDimensions(new Uint8Array([1, 2, 3])), null);
+});
+
+test("handleAgyrsImageCommand mounts pulsing loading widget and sends inline image message", async () => {
+  const iconPath = path.resolve("assets/icon.png");
+  const iconB64 = fs.readFileSync(iconPath).toString("base64");
+
+  const registeredBlobs = [];
+  const mockHostTui = {
+    tui: {
+      jsx: (kind, props) => ({ kind, props }),
+      signal: (init) => {
+        let v = init;
+        const fn = () => v;
+        fn.set = (next) => { v = next; };
+        return fn;
+      },
+      onCleanup: () => {},
+    },
+    blobs: {
+      registerBlob: (bytes, mime) => {
+        const id = `blob_${registeredBlobs.length + 1}`;
+        registeredBlobs.push({ id, size: bytes.length, mime });
+        return id;
+      },
+    },
+  };
+
+  const widgetCalls = [];
+  const sentMessages = [];
+  const notifications = [];
+  let capturedWidgetDuringRequest = null;
+
+  const bridge = {
+    async request(method, payload) {
+      assert.equal(method, "generate_image");
+      assert.equal(payload.params.prompt, "a watercolor cat");
+      // Verify loading widget is active while request is in flight
+      assert.equal(widgetCalls.length, 1);
+      assert.equal(widgetCalls[0].key, IMAGE_LOADING_WIDGET_KEY);
+      assert.equal(widgetCalls[0].opts?.placement, "aboveEditor");
+      capturedWidgetDuringRequest = widgetCalls[0].value();
+      return {
+        savedPaths: [iconPath],
+        rawText: iconPath,
+        images: [{ path: iconPath, mimeType: "image/png", data: iconB64 }],
+      };
+    },
+  };
+
+  await handleAgyrsImageCommand("a watercolor cat", {
+    bridge,
+    ctx: {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setWidget: (key, value, opts) => widgetCalls.push({ key, value, opts }),
+        notify: (m) => notifications.push(m),
+      },
+    },
+    pi: {
+      sendMessage: (msg) => sentMessages.push(msg),
+    },
+    notify: (m) => notifications.push(m),
+    cwd: process.cwd(),
+    hostTui: mockHostTui,
+  });
+
+  // Loading widget was mounted with pulsing spans and then cleared on completion
+  assert.equal(capturedWidgetDuringRequest.kind, "text");
+  const initialSpans = capturedWidgetDuringRequest.props.spans();
+  assert.equal(initialSpans[0].t, IMAGE_PULSE_FRAMES[0].glyph);
+  assert.match(initialSpans[1].t, /Generating image/);
+  assert.equal(widgetCalls.length, 2);
+  assert.equal(widgetCalls[1].key, IMAGE_LOADING_WIDGET_KEY);
+  assert.equal(widgetCalls[1].value, undefined);
+
+  // Result was delivered via custom message (excluded from LLM context) with inline image renderable
+  assert.equal(notifications.length, 0);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].customType, IMAGE_MESSAGE_TYPE);
+  assert.equal(sentMessages[0].display, true);
+  assert.equal(sentMessages[0].excludeFromContext, true);
+  assert.deepEqual(sentMessages[0].details.savedPaths, [iconPath]);
+  assert.ok(registeredBlobs.length >= 1);
+
+  const rendered = renderNanoBananaImageNode(
+    {
+      prompt: sentMessages[0].details.prompt,
+      savedPaths: sentMessages[0].details.savedPaths,
+      showHeader: true,
+    },
+    mockHostTui
+  );
+  assert.equal(rendered.kind, "col");
+  const imageChild = rendered.props.children.find((c) => c.kind === "image");
+  assert.ok(imageChild, "expected an inline <image> node");
+  assert.ok(imageChild.props.blob);
+  assert.ok(imageChild.props.w > 0 && imageChild.props.h > 0);
+  assert.deepEqual(imageChild.props.max, { w: "60ch", h: "24em" });
+});
+
+test("handleAgyrsImageCommand clears loading widget on error and falls back to notify without hostTui", async () => {
+  const widgetCalls = [];
+  const notifications = [];
+  await assert.rejects(
+    () =>
+      handleAgyrsImageCommand("broken prompt", {
+        bridge: {
+          async request() {
+            throw new Error("boom");
+          },
+        },
+        ctx: {
+          hasUI: true,
+          mode: "tui",
+          ui: {
+            setWidget: (key, value, opts) => widgetCalls.push({ key, value, opts }),
+            notify: (m) => notifications.push(m),
+          },
+        },
+        pi: { sendMessage() {} },
+        notify: (m) => notifications.push(m),
+        cwd: process.cwd(),
+        hostTui: null,
+      }),
+    /boom/
+  );
+  assert.equal(widgetCalls.length, 2);
+  assert.equal(widgetCalls[1].value, undefined);
+
+  // Pulsing status spans cycle cleanly across frames and format elapsed time
+  const s0 = buildPulsingStatusSpans({ frameIndex: 0, prompt: "sunset", startedAt: 1000, now: 4200 });
+  const s3 = buildPulsingStatusSpans({ frameIndex: 3, prompt: "sunset", startedAt: 1000, now: 4200 });
+  assert.equal(s0[0].t, IMAGE_PULSE_FRAMES[0].glyph);
+  assert.equal(s3[0].t, IMAGE_PULSE_FRAMES[3].glyph);
+  assert.ok(s3.some((sp) => sp.t === " (3s)"));
+});
+
+test("startImageLoadingIndicator falls back to notify when setWidget is unavailable", () => {
+  const notified = [];
+  const stop = startImageLoadingIndicator(
+    { hasUI: true, ui: { notify: (m) => notified.push(m) } },
+    { hostTui: null, prompt: "cat" }
+  );
+  assert.equal(notified.length, 1);
+  assert.match(notified[0], /Generating image/);
+  stop(); // idempotent no-op
 });
