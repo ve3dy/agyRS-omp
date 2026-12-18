@@ -646,9 +646,13 @@ export async function handleAgyrsLogoutCommand(parts, { bridge, ctx, notify, onA
       // Rust `remove_account` already signs out remotely, purges credentials, and removes the profile.
       const res = await bridge.request("account_remove", { name: id });
       onAuthChanged?.();
-      if (res?.logoutWarning) {
+      const warnings = [
+        res?.logoutWarning ? `remote sign-out failed (${res.logoutWarning})` : null,
+        res?.cleanupWarning ? `directory cleanup incomplete (${res.cleanupWarning})` : null,
+      ].filter(Boolean);
+      if (warnings.length > 0) {
         notify(
-          `Removed Antigravity account '${res.removed}', but remote sign-out failed (${res.logoutWarning}). Active account: ${res.activeAccount}`
+          `Removed Antigravity account '${res.removed}', with warning: ${warnings.join("; ")}. Active account: ${res.activeAccount}`
         );
       } else {
         notify(
@@ -874,9 +878,13 @@ export async function handleAgyrsAccountCommand(
     }
     const res = await bridge.request("account_remove", { name });
     onAuthChanged?.();
-    if (res?.logoutWarning) {
+    const warnings = [
+      res?.logoutWarning ? `remote sign-out failed (${res.logoutWarning})` : null,
+      res?.cleanupWarning ? `directory cleanup incomplete (${res.cleanupWarning})` : null,
+    ].filter(Boolean);
+    if (warnings.length > 0) {
       notify(
-        `Removed account '${res.removed}', but remote sign-out failed (${res.logoutWarning}). Active account: ${res.activeAccount}`
+        `Removed account '${res.removed}', with warning: ${warnings.join("; ")}. Active account: ${res.activeAccount}`
       );
     } else {
       notify(`Removed account '${res.removed}'. Active account: ${res.activeAccount}`);

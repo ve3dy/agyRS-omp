@@ -14,7 +14,9 @@ use crate::accounts::{
     run_cli_login, run_cli_logout, validate_account_id,
 };
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
-use crate::config::{PluginConfig, purge_isolated_account_tokens, to_omp_model_json};
+use crate::config::{
+    PluginConfig, purge_isolated_account_tokens, remove_dir_all_resilient, to_omp_model_json,
+};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
 use crate::permissions::{HookGuardMode, evaluate_hook_guard};
 use crate::runtime::build_doctor_report_json;
@@ -339,7 +341,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 let profile = c.add_account(&name)?;
                 let root = account_root_dir(&profile.id);
                 if root.exists() {
-                    std::fs::remove_dir_all(&root).map_err(|e| {
+                    remove_dir_all_resilient(&root).map_err(|e| {
                         anyhow::anyhow!(
                             "failed to clear leftover directory {} before creating account: {e}",
                             root.display()
@@ -473,7 +475,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 purge_isolated_account_tokens(&target.id, cfg.app_data_dir.as_deref())?;
                 let dir = account_root_dir(&target.id);
                 if dir.exists() {
-                    std::fs::remove_dir_all(&dir).map_err(|e| {
+                    remove_dir_all_resilient(&dir).map_err(|e| {
                         anyhow::anyhow!(
                             "failed to remove isolated account directory {}: {e}",
                             dir.display()

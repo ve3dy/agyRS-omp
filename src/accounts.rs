@@ -1,4 +1,4 @@
-use crate::config::{PluginConfig, create_private_dir_all, state_dir};
+use crate::config::{PluginConfig, create_private_dir_all, remove_dir_all_resilient, state_dir};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -230,7 +230,7 @@ pub fn sweep_stale_pending_account_dirs() {
             && let Ok(modified) = meta.modified()
             && modified.elapsed().unwrap_or_default() >= stale_after
         {
-            let _ = std::fs::remove_dir_all(&path);
+            let _ = remove_dir_all_resilient(&path);
         }
     }
 }
@@ -282,16 +282,12 @@ pub fn env_overrides_for_isolated_home(home: &Path) -> Result<Vec<(String, Strin
 
     #[cfg(windows)]
     {
-        let appdata = home.join("AppData").join("Roaming");
-        let local_appdata = home.join("AppData").join("Local");
-        let _ = std::fs::create_dir_all(&appdata);
-        let _ = std::fs::create_dir_all(&local_appdata);
+        // Only override `USERPROFILE` (used by `agy` to resolve `<home>\.gemini\<app_data_dir>`).
+        // Do NOT override `APPDATA` or `LOCALAPPDATA`: browsers spawned by `agy login` (Chrome,
+        // Edge, Brave, Firefox) read `LOCALAPPDATA`/`APPDATA` for their user profile directory,
+        // so redirecting them causes a blank browser profile to be created inside `.pending-*`
+        // and leaves open handles that break directory promotion with `Access is denied (os error 5)`.
         env.push(("USERPROFILE".to_string(), home_str));
-        env.push(("APPDATA".to_string(), appdata.display().to_string()));
-        env.push((
-            "LOCALAPPDATA".to_string(),
-            local_appdata.display().to_string(),
-        ));
     }
 
     Ok(env)
@@ -301,9 +297,10 @@ pub fn env_overrides_for_isolated_home(home: &Path) -> Result<Vec<(String, Strin
 ///
 /// - For `isolated_home == false` (`default`): returns an empty vec (inherits real OS HOME/keychain).
 /// - For `isolated_home == true`: sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and overrides `HOME`
-///   (plus XDG dirs on Unix, D-Bus isolation on Linux, and `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`
-///   on Windows) so `agy` uses its per-HOME file token store without ever reading or overwriting
-///   the shared OS keychain / Credential Manager.
+///   (plus XDG dirs on Unix, D-Bus isolation on Linux, and `USERPROFILE` on Windows, intentionally
+///   leaving `APPDATA`/`LOCALAPPDATA` untouched so browsers launched during OAuth use the user's
+///   real browser profile) so `agy` uses its per-HOME file token store without ever reading or
+///   overwriting the shared OS keychain / Credential Manager.
 pub fn env_overrides_for_account(account: &AccountProfile) -> Result<Vec<(String, String)>> {
     if !account.isolated_home {
         return Ok(Vec::new());
@@ -1181,9 +1178,16 @@ mod tests {
         );
         let expected_home = account_home_dir("work-env-test").display().to_string();
         assert_eq!(map.get("HOME").map(String::as_str), Some(expected_home.as_str()));
+        assert!(!map.contains_key("APPDATA"));
+        assert!(!map.contains_key("LOCALAPPDATA"));
+        #[cfg(windows)]
+        assert_eq!(
+            map.get("USERPROFILE").map(String::as_str),
+            Some(expected_home.as_str())
+        );
 
         // Clean up test directory if created under state_dir.
-        let _ = std::fs::remove_dir_all(account_root_dir("work-env-test"));
+        let _ = remove_dir_all_resilient(&account_root_dir("work-env-test"));
     }
 
     #[test]

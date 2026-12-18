@@ -9,7 +9,8 @@ use crate::acp::client::{AcpBackend, PermissionHandler, PromptStream, StdioAcpBa
 use crate::acp::protocol::{AcpUsage, McpHttpServer, PermissionOutcome, SessionUpdateEvent};
 use crate::config::{
     DiscoveredModel, ModelsCache, PermissionMode, PluginConfig, ToolMode, default_fallback_models,
-    purge_isolated_account_tokens, resolve_effort, to_omp_model_json,
+    move_staged_account_dir, purge_isolated_account_tokens, remove_dir_all_resilient,
+    resolve_effort, to_omp_model_json,
 };
 use crate::mcp::bridge::{
     EmittedToolCall, OmpToolDef, SessionBridge, fingerprint_tools, omp_tool_result_to_mcp,
@@ -853,7 +854,7 @@ impl Runtime {
             let probe = match run_browser_oauth_login_in_home(&agy_bin, &staging_home).await {
                 Ok(p) => p,
                 Err(err) => {
-                    let _ = std::fs::remove_dir_all(&staging_root);
+                    let _ = remove_dir_all_resilient(&staging_root);
                     return Err(err);
                 }
             };
@@ -888,22 +889,13 @@ impl Runtime {
                         let final_root = account_root_dir(&final_id);
                         // Safe to clean stale unowned directory only after confirming `final_id`
                         // is NOT registered in `accounts`.
-                        if final_root.exists() {
-                            std::fs::remove_dir_all(&final_root).with_context(|| {
-                                format!(
-                                    "failed to clear stale unowned directory {}",
-                                    final_root.display()
-                                )
-                            })?;
-                        }
-                        std::fs::rename(&staging_root, &final_root).with_context(|| {
-                            format!(
-                                "failed to move authenticated account dir to {}",
-                                final_root.display()
-                            )
-                        })?;
+                        move_staged_account_dir(
+                            &staging_root,
+                            &final_root,
+                            target_cfg.app_data_dir.as_deref(),
+                        )?;
                     } else {
-                        let _ = std::fs::remove_dir_all(&staging_root);
+                        let _ = remove_dir_all_resilient(&staging_root);
                     }
                     Ok((profile, prev))
                 };
@@ -916,7 +908,7 @@ impl Runtime {
                 match res {
                     Ok(pair) => pair,
                     Err(err) => {
-                        let _ = std::fs::remove_dir_all(&staging_root);
+                        let _ = remove_dir_all_resilient(&staging_root);
                         return Err(err);
                     }
                 }
@@ -960,7 +952,7 @@ impl Runtime {
                 if self.persist_config {
                     let root = account_root_dir(&profile.id);
                     if root.exists() {
-                        std::fs::remove_dir_all(&root).with_context(|| {
+                        remove_dir_all_resilient(&root).with_context(|| {
                             format!(
                                 "failed to clear leftover directory {} before creating new account",
                                 root.display()
@@ -1008,7 +1000,7 @@ impl Runtime {
                     if self.persist_config && profile.isolated_home {
                         let dir = account_root_dir(&profile.id);
                         if dir.exists() {
-                            let _ = std::fs::remove_dir_all(&dir);
+                            let _ = remove_dir_all_resilient(&dir);
                         }
                     }
                     if prev_active != profile.id {
@@ -1105,19 +1097,28 @@ impl Runtime {
 
         // Only delete the isolated directory when `isolated_home == true` (NEVER touch real $HOME).
         let mut logout_warning: Option<String> = None;
+        let mut cleanup_warning: Option<String> = None;
         if self.persist_config && removed.isolated_home {
             if let Err(err) = run_cli_logout(&cfg_snap, &removed).await {
                 logout_warning = Some(format!("{err:#}"));
             }
             purge_isolated_account_tokens(&removed.id, cfg_snap.app_data_dir.as_deref())?;
             let dir = account_root_dir(&removed.id);
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).with_context(|| {
-                    format!(
-                        "failed to remove isolated account directory {}",
-                        dir.display()
-                    )
-                })?;
+            if dir.exists()
+                && let Err(err) = remove_dir_all_resilient(&dir)
+            {
+                // Tokens are already purged and the account is already removed from config.json;
+                // if an external process still holds a handle on Windows, surface a warning rather
+                // than failing an already-committed removal.
+                warn!(
+                    "Removed account '{}' and purged tokens, but could not delete {}: {err}",
+                    removed.id,
+                    dir.display()
+                );
+                cleanup_warning = Some(format!(
+                    "failed to remove {}: {err}",
+                    dir.display()
+                ));
             }
         }
 
@@ -1127,6 +1128,9 @@ impl Runtime {
         });
         if let Some(warn_msg) = logout_warning {
             resp["logoutWarning"] = json!(warn_msg);
+        }
+        if let Some(warn_msg) = cleanup_warning {
+            resp["cleanupWarning"] = json!(warn_msg);
         }
         Ok(resp)
     }
