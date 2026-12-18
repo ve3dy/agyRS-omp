@@ -27,7 +27,22 @@ pub struct IncomingNotification {
     pub params: Value,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+type PendingMap =
+    Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+
+struct PendingGuard {
+    pending: PendingMap,
+    id: u64,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
 
 pub struct RpcConnection {
     next_id: AtomicU64,
@@ -66,7 +81,7 @@ impl RpcConnection {
 
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
         let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(4096);
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> =
             Arc::new(Mutex::new(None));
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
@@ -91,15 +106,28 @@ impl RpcConnection {
         // Stderr capture task (redacts Bearer / Google OAuth / API-key tokens before storing or logging)
         let stderr_tail_clone = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                let sanitized = redact_secrets(&line);
-                debug!(target: "agy_acp_stderr", "{}", sanitized);
-                let mut q = stderr_tail_clone.lock().await;
-                if q.len() >= 64 {
-                    q.pop_front();
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let line = line.trim_end_matches(['\r', '\n']);
+                        let sanitized = redact_secrets(line);
+                        debug!(target: "agy_acp_stderr", "{}", sanitized);
+                        let mut q = stderr_tail_clone.lock().await;
+                        if q.len() >= 64 {
+                            q.pop_front();
+                        }
+                        q.push_back(sanitized);
+                    }
+                    Err(err) => {
+                        debug!(target: "agy_acp_stderr", "stderr read error: {err}");
+                        break;
+                    }
                 }
-                q.push_back(sanitized);
             }
         });
 
@@ -109,8 +137,19 @@ impl RpcConnection {
         let write_tx_reader = write_tx.clone();
         let notif_tx_reader = notifications_tx.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!("agy acp stdout read error: {err}");
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&buf);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -174,7 +213,10 @@ impl RpcConnection {
                         has_error = msg.get("error").is_some(),
                         "ACP <- response"
                     );
-                    let tx = pending_reader.lock().await.remove(&id_num);
+                    let tx = pending_reader
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id_num);
                     if let Some(tx) = tx {
                         if let Some(err_val) = msg.get("error") {
                             let err = serde_json::from_value::<JsonRpcError>(err_val.clone())
@@ -192,8 +234,11 @@ impl RpcConnection {
                 }
             }
 
-            let mut map = pending_reader.lock().await;
-            for (_, tx) in map.drain() {
+            let drained: Vec<_> = {
+                let mut map = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
+                map.drain().collect()
+            };
+            for (_, tx) in drained {
                 let _ = tx.send(Err(JsonRpcError {
                     code: -32099,
                     message: "agy acp process exited unexpectedly".to_string(),
@@ -235,7 +280,14 @@ impl RpcConnection {
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+        };
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -246,7 +298,6 @@ impl RpcConnection {
         let line = serde_json::to_string(&payload)?;
         debug!(id = id, method = %method, bytes = line.len(), "ACP -> request");
         if self.write_tx.send(line).is_err() {
-            self.pending.lock().await.remove(&id);
             anyhow::bail!("agy acp stdin closed while sending {method}");
         }
 
@@ -254,7 +305,6 @@ impl RpcConnection {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(res) => res,
                 Err(_) => {
-                    self.pending.lock().await.remove(&id);
                     let stderr = self.recent_stderr().await;
                     anyhow::bail!(
                         "ACP RPC timed out after {}s on {method}. Recent stderr:\n{stderr}",
@@ -327,6 +377,17 @@ impl RpcConnection {
         let mut tasks = self.tasks.lock().await;
         for handle in tasks.drain(..) {
             handle.abort();
+        }
+        let drained: Vec<_> = {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (_, tx) in drained {
+            let _ = tx.send(Err(JsonRpcError {
+                code: -32000,
+                message: "ACP connection shut down".to_string(),
+                data: None,
+            }));
         }
     }
 }

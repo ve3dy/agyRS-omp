@@ -304,13 +304,6 @@ impl Runtime {
         }))
     }
 
-    fn save_config_if_enabled(&self, cfg: &PluginConfig) -> Result<()> {
-        if self.persist_config {
-            cfg.save()?;
-        }
-        Ok(())
-    }
-
     async fn mutate_config<T, F>(&self, mutate: F) -> Result<T>
     where
         F: FnOnce(&mut PluginConfig) -> Result<T>,
@@ -328,51 +321,57 @@ impl Runtime {
     }
 
     pub async fn update_config(&self, patch: ConfigPatch) -> Result<PluginConfig> {
-        let mut restart_acp = false;
-        let updated = {
-            let mut cfg = self.config.write().await;
-            if let Some(ref tm) = patch.tool_mode {
-                let parsed = ToolMode::from_str(tm)?;
-                if parsed != cfg.tool_mode {
-                    cfg.tool_mode = parsed;
-                    restart_acp = true;
-                }
-            }
-            if let Some(ref pm) = patch.permission_mode {
-                let parsed = PermissionMode::from_str(pm)?;
-                if parsed != cfg.permission_mode {
-                    cfg.permission_mode = parsed;
-                    if cfg.tool_mode == ToolMode::NativeAcp {
+        let (updated, restart_acp, new_timeout) = self
+            .mutate_config(|cfg| {
+                let mut restart_acp = false;
+                let mut new_timeout = None;
+                if let Some(tm) = &patch.tool_mode {
+                    let parsed = ToolMode::from_str(tm)?;
+                    if parsed != cfg.tool_mode {
+                        cfg.tool_mode = parsed;
                         restart_acp = true;
                     }
                 }
-            }
-            if let Some(ref im) = patch.image_model
-                && !im.trim().is_empty() {
+                if let Some(pm) = &patch.permission_mode {
+                    let parsed = PermissionMode::from_str(pm)?;
+                    if parsed != cfg.permission_mode {
+                        cfg.permission_mode = parsed;
+                        if cfg.tool_mode == ToolMode::NativeAcp {
+                            restart_acp = true;
+                        }
+                    }
+                }
+                if let Some(im) = &patch.image_model
+                    && !im.trim().is_empty()
+                {
                     cfg.image_model = im.trim().to_string();
                 }
-            if let Some(ms) = patch.batch_coalesce_ms {
-                cfg.batch_coalesce_ms = ms.clamp(5, 500);
-            }
-            if let Some(secs) = patch.tool_call_timeout_secs {
-                cfg.tool_call_timeout_secs = secs.max(10);
-                self.mcp_server.set_tool_timeout_secs(cfg.tool_call_timeout_secs);
-            }
-            if let Some(iso) = patch.isolate_gemini_dir
-                && iso != cfg.isolate_gemini_dir {
+                if let Some(ms) = patch.batch_coalesce_ms {
+                    cfg.batch_coalesce_ms = ms.clamp(5, 500);
+                }
+                if let Some(secs) = patch.tool_call_timeout_secs {
+                    cfg.tool_call_timeout_secs = secs.max(10);
+                    new_timeout = Some(cfg.tool_call_timeout_secs);
+                }
+                if let Some(iso) = patch.isolate_gemini_dir
+                    && iso != cfg.isolate_gemini_dir
+                {
                     cfg.isolate_gemini_dir = iso;
                     restart_acp = true;
                 }
-            if let Some(af) = patch.auto_failover {
-                cfg.auto_failover = af;
-            }
-            if let Some(secs) = patch.failover_cooldown_secs {
-                cfg.failover_cooldown_secs = secs.clamp(15, 3600);
-            }
-            self.save_config_if_enabled(&cfg)?;
-            cfg.clone()
-        };
+                if let Some(af) = patch.auto_failover {
+                    cfg.auto_failover = af;
+                }
+                if let Some(secs) = patch.failover_cooldown_secs {
+                    cfg.failover_cooldown_secs = secs.clamp(15, 3600);
+                }
+                Ok((cfg.clone(), restart_acp, new_timeout))
+            })
+            .await?;
 
+        if let Some(secs) = new_timeout {
+            self.mcp_server.set_tool_timeout_secs(secs);
+        }
         if restart_acp {
             // Switching tool_mode or isolation profile requires respawning `agy acp` with the new
             // `--gemini-dir` PreToolUse hook profile and resetting sessions cleanly.
@@ -394,21 +393,42 @@ impl Runtime {
         self.permission_broker.reply(permission_id, allowed).await;
     }
 
+    async fn persist_account_tier_if_changed(&self, account_id: &str, tier: String) {
+        let needs_update = {
+            let cfg = self.config.read().await;
+            cfg.find_account(account_id)
+                .is_some_and(|a| a.tier_name.as_deref() != Some(tier.as_str()))
+        };
+        if needs_update {
+            let acct = account_id.to_string();
+            let _ = self
+                .mutate_config(|cfg| {
+                    cfg.update_account_metadata(&acct, None, Some(tier));
+                    Ok(())
+                })
+                .await;
+        }
+    }
+
     /// Pre-connect the ACP process AND boot its Go language server + OAuth + model catalog
     /// in the background so the user's first prompt skips the ~1s cold start completely.
     pub async fn warmup(&self, cwd: &Path) -> Result<()> {
-        let backend = self.ensure_acp().await?;
+        let (account_id, backend) = self.ensure_acp_with_account().await?;
         if self
             .backend_warmed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             match discover_models(backend.as_ref(), cwd).await {
-                Ok(cache) if !cache.models.is_empty() => {
-                    let _ = cache.save();
-                    *self.models_cache.write().await = cache.models;
+                Ok(cache) => {
+                    if !cache.models.is_empty() {
+                        let _ = cache.save();
+                        *self.models_cache.write().await = cache.models;
+                    }
+                    if let Some(tier) = cache.tier_name {
+                        self.persist_account_tier_if_changed(&account_id, tier).await;
+                    }
                 }
-                Ok(_) => {}
                 Err(err) => {
                     self.backend_warmed.store(false, Ordering::SeqCst);
                     debug!("background ACP warmup probe failed: {err:#}");
@@ -418,88 +438,104 @@ impl Runtime {
         Ok(())
     }
 
-    pub async fn ensure_acp(&self) -> Result<Arc<dyn AcpBackend>> {
-        let (_, backend) = self.ensure_acp_with_account().await?;
-        Ok(backend)
-    }
-
     pub async fn ensure_acp_with_account(&self) -> Result<(String, Arc<dyn AcpBackend>)> {
-        let cfg_snapshot = self.config.read().await.clone();
-        let desired_account = cfg_snapshot.active_account.clone();
+        for _attempt in 0..3 {
+            let cfg_snapshot = self.config.read().await.clone();
+            let desired_account = cfg_snapshot.active_account.clone();
 
-        let mut guard = self.acp.lock().await;
-        let mut reconnected = false;
-        let mut stale_backend: Option<Arc<dyn AcpBackend>> = None;
+            let mut guard = self.acp.lock().await;
+            let mut reconnected = false;
+            let mut stale_backend: Option<Arc<dyn AcpBackend>> = None;
 
-        if let Some(active) = guard.as_ref() {
-            if active.account_id == desired_account && active.backend.is_alive().await {
-                return Ok((active.account_id.clone(), Arc::clone(&active.backend)));
+            if let Some(active) = guard.as_ref() {
+                if active.account_id == desired_account && active.backend.is_alive().await {
+                    return Ok((active.account_id.clone(), Arc::clone(&active.backend)));
+                }
+                if active.account_id != desired_account {
+                    info!(
+                        from = %active.account_id,
+                        to = %desired_account,
+                        "active account changed; respawning agy acp backend"
+                    );
+                    stale_backend = guard.take().map(|a| a.backend);
+                } else {
+                    warn!("existing agy acp process is no longer alive; reconnecting");
+                    stale_backend = guard.take().map(|a| a.backend);
+                }
+                reconnected = true;
             }
-            if active.account_id != desired_account {
-                info!(
-                    from = %active.account_id,
-                    to = %desired_account,
-                    "active account changed; respawning agy acp backend"
-                );
-                stale_backend = guard.take().map(|a| a.backend);
-            } else {
-                warn!("existing agy acp process is no longer alive; reconnecting");
-                stale_backend = guard.take().map(|a| a.backend);
-            }
-            reconnected = true;
-        }
 
-        let cfg_arc = Arc::clone(&self.config);
-        let broker = Arc::clone(&self.permission_broker);
+            let cfg_arc = Arc::clone(&self.config);
+            let broker = Arc::clone(&self.permission_broker);
 
-        let perm_handler: PermissionHandler = Arc::new(move |params| {
-            let cfg_arc = Arc::clone(&cfg_arc);
-            let broker = Arc::clone(&broker);
-            Box::pin(async move {
-                let policy = {
-                    let c = cfg_arc.read().await;
-                    PermissionPolicy::from_modes(c.tool_mode, c.permission_mode)
-                };
-                match policy.evaluate(&params) {
-                    PermissionDecision::Allow(opt_id) | PermissionDecision::Deny(opt_id) => {
-                        PermissionOutcome::Selected(opt_id)
-                    }
-                    PermissionDecision::AskHost {
-                        title,
-                        tool_name,
-                        summary,
-                        allow_option_id,
-                        deny_option_id,
-                    } => {
-                        let allowed = broker.ask(title, tool_name, summary).await;
-                        if allowed {
-                            PermissionOutcome::Selected(allow_option_id)
-                        } else if !deny_option_id.is_empty() {
-                            PermissionOutcome::Selected(deny_option_id)
-                        } else {
-                            PermissionOutcome::Cancelled
+            let perm_handler: PermissionHandler = Arc::new(move |params| {
+                let cfg_arc = Arc::clone(&cfg_arc);
+                let broker = Arc::clone(&broker);
+                Box::pin(async move {
+                    let policy = {
+                        let c = cfg_arc.read().await;
+                        PermissionPolicy::from_modes(c.tool_mode, c.permission_mode)
+                    };
+                    match policy.evaluate(&params) {
+                        PermissionDecision::Allow(opt_id) | PermissionDecision::Deny(opt_id) => {
+                            PermissionOutcome::Selected(opt_id)
+                        }
+                        PermissionDecision::AskHost {
+                            title,
+                            tool_name,
+                            summary,
+                            allow_option_id,
+                            deny_option_id,
+                        } => {
+                            let allowed = broker.ask(title, tool_name, summary).await;
+                            if allowed {
+                                PermissionOutcome::Selected(allow_option_id)
+                            } else if !deny_option_id.is_empty() {
+                                PermissionOutcome::Selected(deny_option_id)
+                            } else {
+                                PermissionOutcome::Cancelled
+                            }
                         }
                     }
+                })
+            });
+
+            let backend = (self.connector)(cfg_snapshot, perm_handler).await?;
+
+            // Re-verify `active_account` after spawning (TOCTOU guard): if another task switched
+            // or removed the account while we were connecting, shut down this stale backend
+            // instead of caching it, and retry for the new active account.
+            let current_active = self.config.read().await.active_account.clone();
+            if current_active != desired_account {
+                drop(guard);
+                backend.shutdown().await;
+                if let Some(old) = stale_backend {
+                    old.shutdown().await;
                 }
-            })
-        });
+                if reconnected {
+                    self.clear_stale_sessions().await;
+                }
+                continue;
+            }
 
-        let backend = (self.connector)(cfg_snapshot, perm_handler).await?;
-        *guard = Some(ActiveBackend {
-            account_id: desired_account.clone(),
-            backend: Arc::clone(&backend),
-        });
-        self.backend_warmed.store(false, Ordering::SeqCst);
-        drop(guard);
+            *guard = Some(ActiveBackend {
+                account_id: desired_account.clone(),
+                backend: Arc::clone(&backend),
+            });
+            self.backend_warmed.store(false, Ordering::SeqCst);
+            drop(guard);
 
-        if let Some(old) = stale_backend {
-            old.shutdown().await;
+            if let Some(old) = stale_backend {
+                old.shutdown().await;
+            }
+            if reconnected {
+                // Clear stale ACP session IDs from the dead/old process so the next turn starts cleanly.
+                self.clear_stale_sessions().await;
+            }
+            return Ok((desired_account, backend));
         }
-        if reconnected {
-            // Clear stale ACP session IDs from the dead/old process so the next turn starts cleanly.
-            self.clear_stale_sessions().await;
-        }
-        Ok((desired_account, backend))
+
+        anyhow::bail!("Active account changed repeatedly while connecting ACP backend")
     }
 
     async fn clear_stale_sessions(&self) {
@@ -527,6 +563,7 @@ impl Runtime {
     async fn reset_acp_backend_with_cancel(&self, cancel_turns: bool) {
         if cancel_turns {
             self.cancel_all_turns().await;
+            self.permission_broker.cancel_all().await;
         }
         let drained: Vec<Arc<Mutex<ManagedSession>>> = {
             let mut map = self.sessions.lock().await;
@@ -565,26 +602,33 @@ impl Runtime {
         }
     }
 
-    pub async fn refresh_models(&self, cwd: &Path) -> Result<ModelsCache> {
+    async fn refresh_models_with_backend(
+        &self,
+        cwd: &Path,
+    ) -> Result<(Arc<dyn AcpBackend>, ModelsCache)> {
         let (account_id, backend) = self.ensure_acp_with_account().await?;
         let cache = discover_models(backend.as_ref(), cwd).await?;
         if !cache.models.is_empty() {
             let _ = cache.save();
             *self.models_cache.write().await = cache.models.clone();
         }
-        if cache.tier_name.is_some() {
-            let mut cfg = self.config.write().await;
-            if cfg.update_account_metadata(&account_id, None, cache.tier_name.clone()) {
-                let _ = self.save_config_if_enabled(&cfg);
-            }
+        if let Some(tier) = &cache.tier_name {
+            self.persist_account_tier_if_changed(&account_id, tier.clone())
+                .await;
         }
+        Ok((backend, cache))
+    }
+
+    pub async fn refresh_models(&self, cwd: &Path) -> Result<ModelsCache> {
+        let (_, cache) = self.refresh_models_with_backend(cwd).await?;
         Ok(cache)
     }
 
     pub async fn doctor_report(&self, cwd: &Path) -> Result<Value> {
-        let backend = self.ensure_acp().await?;
-        let cache = self.refresh_models(cwd).await?;
-        // Opportunistically refresh active account email via `agy login --status`.
+        let acp_res = self.refresh_models_with_backend(cwd).await;
+
+        // Opportunistically refresh active account email via `agy login --status`,
+        // clearing stale metadata if the account is no longer signed in.
         {
             let (agy_bin_opt, active_acct) = {
                 let cfg = self.config.read().await;
@@ -592,28 +636,70 @@ impl Runtime {
             };
             if let Some(bin) = agy_bin_opt
                 && let Ok(probe) = probe_account_status(&bin, &active_acct).await
-                && probe.signed_in
-                && probe.email.is_some()
             {
-                let mut cfg = self.config.write().await;
-                if cfg.update_account_metadata(&active_acct.id, probe.email, None) {
-                    let _ = self.save_config_if_enabled(&cfg);
+                if probe.signed_in && probe.email.is_some() {
+                    if active_acct.email != probe.email {
+                        let acct_id = active_acct.id.clone();
+                        let email = probe.email;
+                        let _ = self
+                            .mutate_config(|cfg| {
+                                cfg.update_account_metadata(&acct_id, email, None);
+                                Ok(())
+                            })
+                            .await;
+                    }
+                } else if !probe.signed_in
+                    && (active_acct.email.is_some() || active_acct.tier_name.is_some())
+                {
+                    let acct_id = active_acct.id.clone();
+                    let _ = self
+                        .mutate_config(|cfg| {
+                            cfg.clear_account_metadata(&acct_id);
+                            Ok(())
+                        })
+                        .await;
                 }
             }
         }
+
         let cfg = self.config_snapshot().await;
         let agy_bin = cfg
             .resolve_agy_bin()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "not-found".to_string());
         let active_sessions = self.active_session_count().await;
-        Ok(build_doctor_report_json(
-            &agy_bin,
-            backend.init_info(),
-            &cache,
-            &cfg,
-            active_sessions,
-        ))
+
+        match acp_res {
+            Ok((backend, cache)) => Ok(build_doctor_report_json(
+                &agy_bin,
+                backend.init_info(),
+                &cache,
+                &cfg,
+                active_sessions,
+            )),
+            Err(err) => {
+                let active_acct = cfg.active_account_profile();
+                Ok(json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                    "agyBin": agy_bin,
+                    "activeAccount": active_acct.id,
+                    "activeAccountEmail": active_acct.email,
+                    "accountCount": cfg.accounts.len(),
+                    "enabledAccountCount": cfg.enabled_account_count(),
+                    "autoFailover": cfg.auto_failover,
+                    "failoverCooldownSecs": cfg.failover_cooldown_secs,
+                    "toolMode": cfg.tool_mode,
+                    "permissionMode": cfg.permission_mode,
+                    "dangerouslySkipPermissions": cfg.should_skip_agy_permissions(cfg.guard_profile()),
+                    "isolateGeminiDir": cfg.isolate_gemini_dir,
+                    "includeDefaultCustomizations": cfg.include_default_customizations,
+                    "batchCoalesceMs": cfg.batch_coalesce_ms,
+                    "activeSessions": active_sessions,
+                    "config": &cfg,
+                }))
+            }
+        }
     }
 
     /// List all configured accounts with optional live auth & quota probes plus runtime cooldown health.
@@ -637,21 +723,36 @@ impl Runtime {
                     auth_probes.insert(id, probe);
                 }
             }
-            // Persist any newly discovered emails.
-            let mut changed = false;
-            {
-                let mut cfg = self.config.write().await;
-                for (id, probe) in &auth_probes {
-                    if probe.signed_in && probe.email.is_some() {
-                        if cfg.update_account_metadata(id, probe.email.clone(), None) {
-                            changed = true;
-                        }
-                    } else if !probe.signed_in && cfg.clear_account_metadata(id) {
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = self.save_config_if_enabled(&cfg);
+            // Persist any newly discovered emails or cleared sign-out state via `mutate_config`
+            // so concurrent on-disk edits are preserved.
+            if !auth_probes.is_empty() {
+                let needs_update = {
+                    let cfg = self.config.read().await;
+                    auth_probes.iter().any(|(id, probe)| {
+                        cfg.find_account(id).is_some_and(|a| {
+                            if probe.signed_in && probe.email.is_some() {
+                                a.email != probe.email
+                            } else if !probe.signed_in {
+                                a.email.is_some() || a.tier_name.is_some()
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                };
+                if needs_update {
+                    let _ = self
+                        .mutate_config(|cfg| {
+                            for (id, probe) in &auth_probes {
+                                if probe.signed_in && probe.email.is_some() {
+                                    cfg.update_account_metadata(id, probe.email.clone(), None);
+                                } else if !probe.signed_in {
+                                    cfg.clear_account_metadata(id);
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
                 }
             }
         }
@@ -901,6 +1002,9 @@ impl Runtime {
                         })
                         .await;
                     self.account_health.lock().await.clear(&profile.id);
+                    // Shut down ACP BEFORE removing the isolated directory so no running process
+                    // holds open handles inside `dir`.
+                    self.reset_acp_backend().await;
                     if self.persist_config && profile.isolated_home {
                         let dir = account_root_dir(&profile.id);
                         if dir.exists() {
@@ -908,7 +1012,6 @@ impl Runtime {
                         }
                     }
                     if prev_active != profile.id {
-                        self.reset_acp_backend().await;
                         self.emit_account_switched(
                             &profile.id,
                             &prev_active,
@@ -970,40 +1073,44 @@ impl Runtime {
 
     pub async fn remove_account(&self, raw_id: &str) -> Result<Value> {
         let _op_guard = self.account_op_lock.lock().await;
-        let (target, was_active, cfg_snap) = {
-            let cfg = self.config.read().await;
-            let norm = validate_account_id(raw_id)?;
-            if norm == crate::accounts::DEFAULT_ACCOUNT_ID {
-                anyhow::bail!(
-                    "Cannot remove the built-in '{}' account. You can disable it instead.",
-                    crate::accounts::DEFAULT_ACCOUNT_ID
-                );
-            }
-            let target = cfg
-                .find_account(&norm)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?;
-            if cfg.accounts.len() <= 1 {
-                anyhow::bail!("Cannot remove the last remaining account");
-            }
-            let was_active = cfg.active_account == target.id;
-            (target, was_active, cfg.clone())
-        };
+        let norm = validate_account_id(raw_id)?;
+        if norm == crate::accounts::DEFAULT_ACCOUNT_ID {
+            anyhow::bail!(
+                "Cannot remove the built-in '{}' account. You can disable it instead.",
+                crate::accounts::DEFAULT_ACCOUNT_ID
+            );
+        }
+
+        // Update config FIRST (removing the account and switching `active_account` away to a
+        // fallback if it was active) so no concurrent turn can respawn `agy acp` inside the
+        // directory we are about to log out and delete.
+        let (removed, prev_active, new_active, cfg_snap) = self
+            .mutate_config(|cfg| {
+                let prev = cfg.active_account.clone();
+                let removed = cfg.remove_account(&norm)?;
+                let next = cfg.active_account.clone();
+                Ok((removed, prev, next, cfg.clone()))
+            })
+            .await?;
+
+        let was_active = prev_active == removed.id;
+        self.account_health.lock().await.clear(&removed.id);
 
         // Shut down the active ACP process BEFORE deleting the isolated directory so open file
         // handles (especially on Windows) do not cause credential cleanup to fail.
         if was_active {
             self.reset_acp_backend().await;
+            self.emit_account_switched(&prev_active, &new_active, "account removed", false, None);
         }
 
         // Only delete the isolated directory when `isolated_home == true` (NEVER touch real $HOME).
         let mut logout_warning: Option<String> = None;
-        if self.persist_config && target.isolated_home {
-            if let Err(err) = run_cli_logout(&cfg_snap, &target).await {
+        if self.persist_config && removed.isolated_home {
+            if let Err(err) = run_cli_logout(&cfg_snap, &removed).await {
                 logout_warning = Some(format!("{err:#}"));
             }
-            purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
-            let dir = account_root_dir(&target.id);
+            purge_isolated_account_tokens(&removed.id, cfg_snap.app_data_dir.as_deref())?;
+            let dir = account_root_dir(&removed.id);
             if dir.exists() {
                 std::fs::remove_dir_all(&dir).with_context(|| {
                     format!(
@@ -1012,20 +1119,6 @@ impl Runtime {
                     )
                 })?;
             }
-        }
-
-        let (removed, prev_active, new_active) = self
-            .mutate_config(|cfg| {
-                let prev = cfg.active_account.clone();
-                let removed = cfg.remove_account(&target.id)?;
-                let next = cfg.active_account.clone();
-                Ok((removed, prev, next))
-            })
-            .await?;
-
-        self.account_health.lock().await.clear(&removed.id);
-        if prev_active == removed.id {
-            self.emit_account_switched(&prev_active, &new_active, "account removed", false, None);
         }
 
         let mut resp = json!({
@@ -1117,7 +1210,7 @@ impl Runtime {
             let _op_guard = self.account_op_lock.lock().await;
             self.account_health.lock().await.clear(&target.id);
 
-            let prev_active = self
+            let (prev_active, is_now_active) = self
                 .mutate_config(|cfg| {
                     let prev = cfg.active_account.clone();
                     let Some(live_target) = cfg.find_account(&target.id).cloned() else {
@@ -1135,11 +1228,14 @@ impl Runtime {
                     if raw_id.is_some() && cfg.active_account != target.id {
                         cfg.set_active_account(&target.id)?;
                     }
-                    Ok(prev)
+                    let is_now_active = cfg.active_account == target.id;
+                    Ok((prev, is_now_active))
                 })
                 .await?;
 
-            self.reset_acp_backend().await;
+            if is_now_active {
+                self.reset_acp_backend().await;
+            }
             if raw_id.is_some() && prev_active != target.id {
                 self.emit_account_switched(&prev_active, &target.id, "signed in", false, None);
             }
@@ -1157,27 +1253,68 @@ impl Runtime {
         self.login_account_locked(raw_id, method).await
     }
 
+    async fn revert_login_switch(&self, prev_active: &str) {
+        let current = self.config.read().await.active_account.clone();
+        let _ = self
+            .mutate_config(|cfg| {
+                let _ = cfg.set_active_account(prev_active);
+                Ok(())
+            })
+            .await;
+        self.reset_acp_backend().await;
+        if current != prev_active {
+            self.emit_account_switched(
+                &current,
+                prev_active,
+                "login failed; reverted",
+                false,
+                None,
+            );
+        }
+    }
+
     async fn login_account_locked(&self, raw_id: Option<&str>, method: &str) -> Result<Value> {
+        let prev_active = self.config.read().await.active_account.clone();
+        let mut switched_for_login = false;
         let expected_id = if let Some(id) = raw_id {
             let norm = validate_account_id(id)?;
-            let is_active = self.config.read().await.active_account == norm;
-            if !is_active {
+            if prev_active != norm {
                 self.switch_account_locked(&norm).await?;
+                switched_for_login = true;
             }
             Some(norm)
         } else {
             None
         };
 
-        let (account_id, backend) = self.ensure_acp_with_account().await?;
-        if let Some(ref want) = expected_id
+        let (account_id, backend) = match self.ensure_acp_with_account().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if switched_for_login {
+                    self.revert_login_switch(&prev_active).await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(want) = &expected_id
             && &account_id != want
         {
+            if switched_for_login {
+                self.revert_login_switch(&prev_active).await;
+            }
             anyhow::bail!(
                 "Active account changed to '{account_id}' before authenticating '{want}'; aborting login"
             );
         }
-        let res = backend.authenticate(method).await?;
+        let res = match backend.authenticate(method).await {
+            Ok(r) => r,
+            Err(err) => {
+                if switched_for_login {
+                    self.revert_login_switch(&prev_active).await;
+                }
+                return Err(err);
+            }
+        };
         self.account_health.lock().await.clear(&account_id);
 
         // Probe signed-in email for `account_id` specifically (never ambient active_account) and persist it.
@@ -1189,29 +1326,48 @@ impl Runtime {
             )
         };
         let mut email = acct_profile.as_ref().and_then(|a| a.email.clone());
-        let mut signed_in = true;
-        if let (Some(bin), Some(profile)) = (agy_bin_opt, acct_profile)
-            && let Ok(probe) = probe_account_status(&bin, &profile).await
-        {
-            signed_in = probe.signed_in;
-            if probe.email.is_some() {
-                email = probe.email.clone();
-                let _ = self
-                    .mutate_config(|cfg| {
-                        cfg.update_account_metadata(&account_id, probe.email, None);
-                        Ok(())
-                    })
-                    .await;
+        let mut signed_in: Option<bool> = None;
+        let mut probe_warning: Option<String> = None;
+        if let (Some(bin), Some(profile)) = (agy_bin_opt, acct_profile) {
+            match probe_account_status(&bin, &profile).await {
+                Ok(probe) => {
+                    if !probe.signed_in {
+                        if switched_for_login {
+                            self.revert_login_switch(&prev_active).await;
+                        }
+                        anyhow::bail!(
+                            "Authentication completed, but account '{account_id}' is still not signed in"
+                        );
+                    }
+                    signed_in = Some(true);
+                    if probe.email.is_some() {
+                        email = probe.email.clone();
+                        let _ = self
+                            .mutate_config(|cfg| {
+                                cfg.update_account_metadata(&account_id, probe.email, None);
+                                Ok(())
+                            })
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    probe_warning = Some(format!("{err:#}"));
+                }
             }
         }
 
-        Ok(json!({
+        let mut out = json!({
             "account": account_id,
             "method": method,
             "email": email,
             "signedIn": signed_in,
+            "verified": signed_in == Some(true),
             "result": res,
-        }))
+        });
+        if let Some(warn_msg) = probe_warning {
+            out["probeWarning"] = json!(warn_msg);
+        }
+        Ok(out)
     }
 
     pub async fn logout_account(&self, raw_id: Option<&str>) -> Result<Value> {
@@ -1231,30 +1387,44 @@ impl Runtime {
             (target, is_active, cfg.clone())
         };
 
-        let result = if is_active {
-            let (connected_id, backend) = self.ensure_acp_with_account().await?;
-            if connected_id != target.id {
-                anyhow::bail!(
-                    "Active ACP backend belongs to '{connected_id}', not '{}'; aborting logout",
-                    target.id
-                );
-            }
-            let res = backend.logout().await?;
-            self.reset_acp_backend().await;
-            // For isolated accounts, also run CLI logout (best-effort) and purge all local token
-            // copies across home + all `agy-gemini-*` dirs (critical on Windows where profiles copy files).
-            if self.persist_config && target.isolated_home {
-                let _ = run_cli_logout(&cfg_snap, &target).await;
-                purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
-            }
-            res
-        } else {
-            run_cli_logout(&cfg_snap, &target).await?;
-            if self.persist_config && target.isolated_home {
-                purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
-            }
-            json!({})
+        let mut warnings: Vec<String> = Vec::new();
+        let mut result = json!({});
+
+        // Only call ACP `logout` if a backend for `target.id` is ALREADY running — never spawn a
+        // brand-new `agy acp` process solely to log out.
+        let running_backend = {
+            let guard = self.acp.lock().await;
+            guard
+                .as_ref()
+                .filter(|a| a.account_id == target.id)
+                .map(|a| Arc::clone(&a.backend))
         };
+
+        if let Some(backend) = running_backend {
+            if backend.is_alive().await {
+                match backend.logout().await {
+                    Ok(res) => result = res,
+                    Err(err) => {
+                        warn!(account = %target.id, "ACP logout RPC failed: {err:#}");
+                        warnings.push(format!("ACP logout failed: {err:#}"));
+                    }
+                }
+            }
+            self.reset_acp_backend().await;
+        } else if is_active {
+            self.reset_acp_backend().await;
+        }
+
+        // Run CLI logout & purge isolated tokens (critical on Windows where profiles copy files).
+        if self.persist_config {
+            if let Err(err) = run_cli_logout(&cfg_snap, &target).await {
+                warn!(account = %target.id, "CLI logout failed: {err:#}");
+                warnings.push(format!("CLI logout failed: {err:#}"));
+            }
+            if target.isolated_home {
+                purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
+            }
+        }
 
         self.account_health.lock().await.clear(&target.id);
         let _ = self
@@ -1264,10 +1434,14 @@ impl Runtime {
             })
             .await;
 
-        Ok(json!({
+        let mut out = json!({
             "account": target.id,
             "result": result,
-        }))
+        });
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        Ok(out)
     }
 
     pub async fn probe_usage(&self, raw_id: Option<&str>) -> Result<Value> {
@@ -1399,9 +1573,19 @@ impl Runtime {
             health.pick_next_candidate(&accounts, failed_account_id, tried, now)
         }?;
 
+        if let Err(err) = self
+            .mutate_config(|cfg| {
+                cfg.set_active_account(&next_id)?;
+                Ok(())
+            })
+            .await
         {
-            let mut cfg = self.config.write().await;
-            cfg.active_account = next_id.clone();
+            warn!(
+                from = %failed_account_id,
+                to = %next_id,
+                "auto-failover failed to persist active_account: {err:#}"
+            );
+            return None;
         }
 
         warn!(
@@ -1433,6 +1617,10 @@ impl Runtime {
             .await
             .insert(turn_id.to_string(), tx);
         rx
+    }
+
+    pub async fn unregister_turn(&self, turn_id: &str) {
+        self.active_turns.lock().await.remove(turn_id);
     }
 
     pub async fn cancel_turn(&self, turn_id: &str) {
@@ -1491,7 +1679,7 @@ impl Runtime {
 
         let res = self.run_turn_inner(req, &mut cancel_rx).await;
 
-        self.active_turns.lock().await.remove(&turn_id);
+        self.unregister_turn(&turn_id).await;
 
         match res {
             Ok(TurnOutcome::Completed) => {
@@ -1797,7 +1985,7 @@ impl Runtime {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|a| a.account_id == account_id);
+                .is_some_and(|a| a.account_id == account_id && Arc::ptr_eq(&a.backend, &backend));
             if *cancel_rx.borrow() || !backend_still_matches {
                 if let Some(bridge) = &bridge_opt {
                     self.mcp_server.unregister(&bridge.bridge_id).await;
@@ -1882,7 +2070,6 @@ impl Runtime {
 
             if matched_any && !has_user_steering {
                 resumed_in_flight = true;
-                sess.sync.commit(&req.messages);
             } else {
                 // User interrupted, steered mid-batch, or sent a non-toolResult message:
                 // cancel old in-flight prompt cleanly and fail any unresolved calls.
@@ -1947,7 +2134,6 @@ impl Runtime {
             let prompt_blocks = sess
                 .sync
                 .build_prompt_blocks(&req.messages, req.tool_choice.as_ref());
-            sess.sync.commit(&req.messages);
 
             let stream = backend.start_prompt(sess.acp_session_id.clone(), prompt_blocks);
             sess.in_flight = Some(InFlightPrompt {
@@ -1958,9 +2144,20 @@ impl Runtime {
 
         // 3. Drive the in-flight prompt until bridged tool batch, completion, failure, or cancellation.
         let coalesce = Duration::from_millis(cfg.batch_coalesce_ms.clamp(5, 500));
-        Ok(self
+        let outcome = self
             .drive_in_flight(backend.as_ref(), &mut sess, &req.turn_id, coalesce, cancel_rx)
-            .await)
+            .await;
+
+        // Only commit `req.messages` once the turn succeeds or pauses for tools, so failed or
+        // aborted turns never leave unsent messages marked as synced.
+        if matches!(
+            outcome,
+            AttemptOutcome::Turn(TurnOutcome::Completed | TurnOutcome::PausedForTools)
+        ) {
+            sess.sync.commit(&req.messages);
+        }
+
+        Ok(outcome)
     }
 
     async fn drive_in_flight(
@@ -1974,8 +2171,12 @@ impl Runtime {
         let bridge_opt = sess.bridge.clone();
 
         let Some(mut inflight) = sess.in_flight.take() else {
+            let msg = "No active ACP prompt in flight";
+            if let Some(bridge) = &bridge_opt {
+                bridge.fail_all_pending(msg);
+            }
             return AttemptOutcome::Failed {
-                message: "No active ACP prompt in flight".to_string(),
+                message: msg.to_string(),
                 emitted_any_content: false,
             };
         };
@@ -2048,14 +2249,21 @@ impl Runtime {
                             return AttemptOutcome::Turn(TurnOutcome::Completed);
                         }
                         Ok(Err(err_msg)) => {
+                            if let Some(bridge) = &bridge_opt {
+                                bridge.fail_all_pending(&err_msg);
+                            }
                             return AttemptOutcome::Failed {
                                 message: err_msg,
                                 emitted_any_content,
                             };
                         }
                         Err(_) => {
+                            let msg = "ACP prompt worker terminated unexpectedly".to_string();
+                            if let Some(bridge) = &bridge_opt {
+                                bridge.fail_all_pending(&msg);
+                            }
                             return AttemptOutcome::Failed {
-                                message: "ACP prompt worker terminated unexpectedly".to_string(),
+                                message: msg,
                                 emitted_any_content,
                             };
                         }
@@ -2721,6 +2929,12 @@ mod tests {
         PromptError(String),
         MidStreamError { partial: String, error: String },
         AuthError(String),
+        LogoutError(String),
+        FailOnceThenOk {
+            failed: AtomicBool,
+            error: String,
+            reply: String,
+        },
     }
 
     struct ScriptedAccountBackend {
@@ -2834,12 +3048,41 @@ mod tests {
                     });
                     PromptStream::from_channels(updates_rx, done_rx, Some(worker))
                 }
-                ScriptedBehavior::SessionNewError(err) | ScriptedBehavior::AuthError(err) => {
+                ScriptedBehavior::SessionNewError(err)
+                | ScriptedBehavior::AuthError(err)
+                | ScriptedBehavior::LogoutError(err) => {
                     let err = err.clone();
                     let worker = tokio::spawn(async move {
                         let _ = done_tx.send(Err(err));
                     });
                     PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+                }
+                ScriptedBehavior::FailOnceThenOk {
+                    failed,
+                    error,
+                    reply,
+                } => {
+                    if !failed.swap(true, Ordering::SeqCst) {
+                        let err = error.clone();
+                        let worker = tokio::spawn(async move {
+                            let _ = done_tx.send(Err(err));
+                        });
+                        PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+                    } else {
+                        let reply = reply.clone();
+                        let worker = tokio::spawn(async move {
+                            let _ = updates_tx.send(SessionUpdateEvent::AgentMessageChunk {
+                                session_id,
+                                text: reply,
+                            });
+                            let _ = done_tx.send(Ok(PromptResult {
+                                stop_reason: "end_turn".into(),
+                                usage: None,
+                                meta: None,
+                            }));
+                        });
+                        PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+                    }
                 }
             }
         }
@@ -2862,7 +3105,16 @@ mod tests {
             })
         }
         fn logout(&self) -> BoxFuture<'_, Result<Value>> {
-            Box::pin(async move { Ok(json!({})) })
+            let err = match &self.behavior {
+                ScriptedBehavior::LogoutError(e) => Some(e.clone()),
+                _ => None,
+            };
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    anyhow::bail!("{msg}");
+                }
+                Ok(json!({}))
+            })
         }
     }
 
@@ -3249,5 +3501,171 @@ mod tests {
         // Failed login must roll back BOTH active_account AND remove the empty profile slot.
         assert!(snap.find_account("work").is_none());
         assert_eq!(snap.active_account, "default");
+    }
+
+    #[tokio::test]
+    async fn failover_active_account_survives_subsequent_mutate_config() {
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+        let connector: BackendConnector = Arc::new(move |c, _| {
+            let acct = c.active_account.clone();
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if acct == "default" {
+                    ScriptedAccountBackend::new(ScriptedBehavior::PromptError(
+                        "HTTP 429 RESOURCE_EXHAUSTED".into(),
+                    ))
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply("from:work".into()))
+                };
+                Ok(backend)
+            })
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("fp1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("fp1", "s_fp", "hello"), c1)
+            .await;
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
+
+        // Subsequent config mutation must keep active_account on "work" (never snap back).
+        rt.set_failover_config(Some(true), Some(120)).await.unwrap();
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
+        assert_eq!(rt.config_snapshot().await.failover_cooldown_secs, 120);
+    }
+
+    #[tokio::test]
+    async fn unregister_turn_removes_active_turn_entry() {
+        let cfg = PluginConfig::default();
+        let connector: BackendConnector = Arc::new(|_, _| {
+            Box::pin(async move {
+                Ok(ScriptedAccountBackend::new(ScriptedBehavior::OkReply("ok".into()))
+                    as Arc<dyn AcpBackend>)
+            })
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let _rx = rt.register_turn("img-turn-1").await;
+        assert!(rt.active_turns.lock().await.contains_key("img-turn-1"));
+
+        rt.unregister_turn("img-turn-1").await;
+        assert!(!rt.active_turns.lock().await.contains_key("img-turn-1"));
+    }
+
+    #[tokio::test]
+    async fn logout_account_does_not_spawn_backend_and_continues_on_rpc_failure() {
+        let mut cfg = PluginConfig::default();
+        cfg.update_account_metadata(
+            "default",
+            Some("user@example.com".into()),
+            Some("Pro".into()),
+        );
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_clone = Arc::clone(&spawns);
+
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let spawns_clone = Arc::clone(&spawns_clone);
+            Box::pin(async move {
+                spawns_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(ScriptedAccountBackend::new(ScriptedBehavior::LogoutError(
+                    "RPC logout failed".into(),
+                )) as Arc<dyn AcpBackend>)
+            })
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        // 1. When no ACP backend is running, logout_account must NOT spawn one.
+        let res1 = rt.logout_account(None).await.unwrap();
+        assert_eq!(res1["account"], "default");
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        let acct1 = rt.config_snapshot().await.active_account_profile();
+        assert_eq!(acct1.email, None);
+        assert_eq!(acct1.tier_name, None);
+
+        // 2. When a backend IS running and logout() fails, logout_account must still reset ACP
+        //    and clear metadata instead of aborting with an error.
+        rt.mutate_config(|c| {
+            c.update_account_metadata(
+                "default",
+                Some("user@example.com".into()),
+                Some("Pro".into()),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let _ = rt.ensure_acp_with_account().await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        let res2 = rt.logout_account(None).await.unwrap();
+        assert_eq!(res2["account"], "default");
+        assert!(res2.get("warnings").and_then(|v| v.as_array()).is_some_and(|w| !w.is_empty()));
+        assert!(rt.acp.lock().await.is_none());
+        let acct2 = rt.config_snapshot().await.active_account_profile();
+        assert_eq!(acct2.email, None);
+        assert_eq!(acct2.tier_name, None);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_does_not_commit_sync_so_retry_resends_user_message() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = ScriptedAccountBackend::new(ScriptedBehavior::FailOnceThenOk {
+            failed: AtomicBool::new(false),
+            error: "transient server error".into(),
+            reply: "recovered".into(),
+        });
+        let backend_ref = Arc::clone(&backend);
+
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        // Turn 1 fails.
+        let c1 = rt.register_turn("sync1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("sync1", "s_sync", "important question"), c1)
+            .await;
+        while rx.try_recv().is_ok() {}
+
+        // Turn 2 retries with the same messages on the same session.
+        let c2 = rt.register_turn("sync2").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("sync2", "s_sync", "important question"), c2)
+            .await;
+
+        let mut reply = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::TextDelta { delta, .. },
+            } = ev
+            {
+                reply.push_str(&delta);
+            }
+        }
+        assert_eq!(reply, "recovered");
+
+        let prompts = backend.prompts_received.lock().await;
+        assert_eq!(prompts.len(), 2);
+        let second_prompt_json = serde_json::to_string(&prompts[1]).unwrap();
+        assert!(
+            second_prompt_json.contains("important question"),
+            "retry must re-send original user message instead of 'Continue.': {second_prompt_json}"
+        );
+        assert!(
+            !second_prompt_json.contains("Continue."),
+            "retry must not fall back to 'Continue.': {second_prompt_json}"
+        );
     }
 }

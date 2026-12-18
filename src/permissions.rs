@@ -29,7 +29,8 @@ pub enum PermissionPolicy {
         mode: PermissionMode,
         allow_nano_banana: bool,
     },
-    /// Nano Banana image runner: allow ONLY `invoke_subagent(image-generator)` + approved ref reads.
+    /// Nano Banana image runner: allow ONLY `invoke_subagent(image-generator)`,
+    /// its internal `generate_image`/`send_message` tools, and approved ref reads.
     ImageRunner { allowed_refs: HashSet<PathBuf> },
 }
 
@@ -79,14 +80,17 @@ impl PermissionPolicy {
                 }
             }
             Self::ImageRunner { allowed_refs } => {
-                if is_nano_banana_subagent_call(&params.tool_call) {
+                if is_nano_banana_subagent_call(&params.tool_call)
+                    || is_image_runner_builtin_tool(&params.tool_call.name)
+                {
                     return PermissionDecision::Allow(allow_id);
                 }
                 if params.tool_call.name == "read_file"
                     && let Some(target) = extract_read_file_path(&params.tool_call)
-                        && path_is_allowed(&target, allowed_refs) {
-                            return PermissionDecision::Allow(allow_id);
-                        }
+                    && path_is_allowed(&target, allowed_refs)
+                {
+                    return PermissionDecision::Allow(allow_id);
+                }
                 PermissionDecision::Deny(deny_id)
             }
         }
@@ -178,6 +182,10 @@ fn is_nano_banana_name_and_args(name: &str, args: &Value, raw_input: &Value) -> 
         .or_else(|| raw_input.get("typeName"))
         .and_then(|v| v.as_str());
     type_name == Some("image-generator")
+}
+
+fn is_image_runner_builtin_tool(name: &str) -> bool {
+    matches!(name, "generate_image" | "send_message")
 }
 
 fn extract_read_file_path(tc: &AcpToolCallInfo) -> Option<PathBuf> {
@@ -326,7 +334,9 @@ pub fn evaluate_hook_guard(mode: HookGuardMode, raw_stdin: &str) -> HookGuardOut
             }
         }
         HookGuardMode::Image => {
-            if is_nano_banana_name_and_args(name, args, &Value::Null) {
+            if is_nano_banana_name_and_args(name, args, &Value::Null)
+                || is_image_runner_builtin_tool(name)
+            {
                 HookGuardOutput {
                     decision: "allow".to_string(),
                     reason: None,
@@ -507,6 +517,140 @@ mod tests {
             policy.evaluate(&read_other),
             PermissionDecision::Deny("deny".into())
         );
+
+        let gen_img = PermissionRequestParams {
+            session_id: "s1".into(),
+            tool_call: AcpToolCallInfo {
+                tool_call_id: "tc6".into(),
+                name: "generate_image".into(),
+                args: json!({"Prompt": "cat"}),
+                raw_input: Value::Null,
+                status: None,
+                kind: Some("execute".into()),
+                title: None,
+                raw_output: None,
+                content: None,
+            },
+            options: sample_options(),
+        };
+        assert_eq!(
+            policy.evaluate(&gen_img),
+            PermissionDecision::Allow("allow".into())
+        );
+
+        let send_msg = PermissionRequestParams {
+            session_id: "s1".into(),
+            tool_call: AcpToolCallInfo {
+                tool_call_id: "tc7".into(),
+                name: "send_message".into(),
+                args: json!({"Recipient": "parent", "Message": "/tmp/out.png"}),
+                raw_input: Value::Null,
+                status: None,
+                kind: Some("execute".into()),
+                title: None,
+                raw_output: None,
+                content: None,
+            },
+            options: sample_options(),
+        };
+        assert_eq!(
+            policy.evaluate(&send_msg),
+            PermissionDecision::Allow("allow".into())
+        );
+
+        let run_cmd = PermissionRequestParams {
+            session_id: "s1".into(),
+            tool_call: AcpToolCallInfo {
+                tool_call_id: "tc8".into(),
+                name: "run_command".into(),
+                args: json!({"CommandLine": "ls"}),
+                raw_input: Value::Null,
+                status: None,
+                kind: Some("execute".into()),
+                title: None,
+                raw_output: None,
+                content: None,
+            },
+            options: sample_options(),
+        };
+        assert_eq!(
+            policy.evaluate(&run_cmd),
+            PermissionDecision::Deny("deny".into())
+        );
+
+        let write_f = PermissionRequestParams {
+            session_id: "s1".into(),
+            tool_call: AcpToolCallInfo {
+                tool_call_id: "tc9".into(),
+                name: "write_file".into(),
+                args: json!({"Path": "/tmp/x", "Content": "hi"}),
+                raw_input: Value::Null,
+                status: None,
+                kind: Some("write".into()),
+                title: None,
+                raw_output: None,
+                content: None,
+            },
+            options: sample_options(),
+        };
+        assert_eq!(
+            policy.evaluate(&write_f),
+            PermissionDecision::Deny("deny".into())
+        );
+
+        let other_subagent = PermissionRequestParams {
+            session_id: "s1".into(),
+            tool_call: AcpToolCallInfo {
+                tool_call_id: "tc10".into(),
+                name: "invoke_subagent".into(),
+                args: json!({"TypeName": "research", "Role": "Researcher", "Prompt": "x"}),
+                raw_input: Value::Null,
+                status: None,
+                kind: Some("execute".into()),
+                title: None,
+                raw_output: None,
+                content: None,
+            },
+            options: sample_options(),
+        };
+        assert_eq!(
+            policy.evaluate(&other_subagent),
+            PermissionDecision::Deny("deny".into())
+        );
+    }
+
+    #[test]
+    fn hook_guard_image_mode_allows_image_runner_tools_and_denies_others() {
+        let subagent = r#"{"toolCall":{"id":"i1","name":"invoke_subagent","args":{"TypeName":"image-generator"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, subagent);
+        assert_eq!(out.decision, "allow");
+        assert!(out.reason.is_none());
+
+        let gen_img = r#"{"toolCall":{"id":"i2","name":"generate_image","args":{"Prompt":"cat"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, gen_img);
+        assert_eq!(out.decision, "allow");
+        assert!(out.reason.is_none());
+
+        let send_msg = r#"{"toolCall":{"id":"i3","name":"send_message","args":{"Recipient":"parent","Message":"/tmp/out.png"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, send_msg);
+        assert_eq!(out.decision, "allow");
+        assert!(out.reason.is_none());
+
+        let img_read = r#"{"toolCall":{"id":"i4","name":"read_file","args":{"Path":"/tmp/a.png"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, img_read);
+        assert_eq!(out.decision, "force_ask");
+
+        let run_cmd = r#"{"toolCall":{"id":"i5","name":"run_command","args":{"CommandLine":"id"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, run_cmd);
+        assert_eq!(out.decision, "deny");
+
+        let write_f = r#"{"toolCall":{"id":"i6","name":"write_file","args":{"Path":"/tmp/x","Content":"hi"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, write_f);
+        assert_eq!(out.decision, "deny");
+
+        let other_subagent = r#"{"toolCall":{"id":"i7","name":"invoke_subagent","args":{"TypeName":"self"}}}"#;
+        let out = evaluate_hook_guard(HookGuardMode::Image, other_subagent);
+        assert_eq!(out.decision, "deny");
     }
 
     #[test]

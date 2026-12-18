@@ -430,12 +430,22 @@ pub fn ensure_isolated_gemini_dir_for_account(
         }
         GuardProfile::Bridged | GuardProfile::ImageRunner => {
             let exe = std::env::current_exe().context("failed to resolve agyrs-omp executable path")?;
+            let exe_str = {
+                let raw = exe.to_string_lossy();
+                if let Some(stripped) = raw.strip_suffix(" (deleted)")
+                    && Path::new(stripped).exists()
+                {
+                    stripped.to_string()
+                } else {
+                    raw.into_owned()
+                }
+            };
             let mode_arg = match profile {
                 GuardProfile::Bridged => "bridged",
                 GuardProfile::ImageRunner => "image",
                 GuardProfile::NativeAcp => unreachable!(),
             };
-            let quoted_exe = quote_hook_command_path(&exe.display().to_string());
+            let quoted_exe = quote_hook_command_path(&exe_str);
             let cmd = format!("{quoted_exe} hook-guard --mode {mode_arg}");
             let hooks_doc = json!({
                 "agyrs-omp-tool-guard": {
@@ -557,13 +567,13 @@ fn link_isolated_app_data_dir(
                 let _ = std::fs::remove_file(&profile_app_data);
             } else if meta.is_dir() {
                 // Preserve any existing token files if an older version created a real dir here.
-                for rel_file in [
-                    "antigravity-oauth-token-unified",
-                    "antigravity-oauth-token-unified-session",
-                ] {
+                for rel_file in ISOLATED_TOKEN_FILES {
                     let src = profile_app_data.join(rel_file);
                     let dst = home_app_data.join(rel_file);
                     if src.is_file() && !dst.exists() {
+                        if let Some(parent) = dst.parent() {
+                            let _ = create_private_dir_all(parent);
+                        }
                         let _ = copy_private_file(&src, &dst);
                     }
                 }
@@ -794,9 +804,13 @@ impl PluginConfig {
             return false;
         };
         let mut changed = false;
+        let email_changed_from_prev = acct.email.is_some() && email.is_some() && acct.email != email;
         if email.is_some() && acct.email != email {
             acct.email = email;
             changed = true;
+            if email_changed_from_prev && tier_name.is_none() && acct.tier_name.is_some() {
+                acct.tier_name = None;
+            }
         }
         if tier_name.is_some() && acct.tier_name != tier_name {
             acct.tier_name = tier_name;
@@ -817,15 +831,6 @@ impl PluginConfig {
 
     pub fn enabled_account_count(&self) -> usize {
         self.accounts.iter().filter(|a| !a.disabled).count()
-    }
-
-    pub fn save(&self) -> Result<()> {
-        let _lock = ConfigFileLock::acquire()?;
-        let path = config_path();
-        let body = serde_json::to_string_pretty(self)?;
-        write_private_file_atomic(&path, body.as_bytes())
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
     }
 
     /// Reload `config.json` from disk under an advisory file lock, apply `mutate`, persist
@@ -1030,17 +1035,35 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
         }
     }
 
-    // If `thought_level` configOption reports a current value for the active model, capture it too.
+    // If `thought_level` configOption reports a current value or options, capture them too.
     let active_model_base = session
         .config_options
         .iter()
         .find(|c| c.id == "model")
         .and_then(|c| c.current_value.clone());
-    let active_thought = session
+    let thought_cfg_opt = session
         .config_options
         .iter()
-        .find(|c| c.id == "thought_level")
-        .and_then(|c| c.current_value.clone());
+        .find(|c| c.id == "thought_level");
+    let active_thought = thought_cfg_opt.and_then(|c| c.current_value.clone());
+    let fallback_thought_efforts: Vec<String> = thought_cfg_opt
+        .map(|c| {
+            let mut vals: Vec<String> = c
+                .options
+                .iter()
+                .map(|o| o.value.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
+            vals.sort_by_key(|e| {
+                effort_order
+                    .iter()
+                    .position(|k| k == e)
+                    .unwrap_or(usize::MAX)
+            });
+            vals.dedup();
+            vals
+        })
+        .unwrap_or_default();
     if let (Some(base), Some(thought)) = (active_model_base, active_thought) {
         current_default_by_base.entry(base).or_insert(thought);
     }
@@ -1059,7 +1082,10 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
     if let Some(model_cfg) = session.config_options.iter().find(|c| c.id == "model") {
         for opt in &model_cfg.options {
             let (ctx_win, max_tok) = infer_context_and_max_tokens(&opt.value);
-            let efforts = efforts_by_base.remove(&opt.value).unwrap_or_default();
+            let mut efforts = efforts_by_base.remove(&opt.value).unwrap_or_default();
+            if efforts.is_empty() && !fallback_thought_efforts.is_empty() {
+                efforts = fallback_thought_efforts.clone();
+            }
             let default_effort = current_default_by_base
                 .remove(&opt.value)
                 .filter(|eff| efforts.iter().any(|e| e == eff))
@@ -1083,14 +1109,22 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
                 supports_images: true,
             });
         }
-    } else if let Some(ref models_info) = session.models {
+    } else if let Some(models_info) = &session.models {
         for m in &models_info.available_models {
             let (ctx_win, max_tok) = infer_context_and_max_tokens(&m.model_id);
+            let efforts = fallback_thought_efforts.clone();
+            let default_effort = if efforts.iter().any(|e| e == "high") {
+                Some("high".to_string())
+            } else if efforts.iter().any(|e| e == "medium") {
+                Some("medium".to_string())
+            } else {
+                efforts.last().cloned()
+            };
             discovered.push(DiscoveredModel {
                 id: m.model_id.clone(),
                 name: m.name.clone(),
-                efforts: vec![],
-                default_effort: None,
+                efforts,
+                default_effort,
                 context_window: ctx_win,
                 max_tokens: max_tok,
                 reasoning: true,
@@ -1123,44 +1157,57 @@ pub fn resolve_effort(
     requested: Option<&str>,
     disable_reasoning: bool,
 ) -> Option<String> {
+    const STANDARD_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+
     let model = models.iter().find(|m| m.id == model_id);
-    let supported = model.map(|m| m.efforts.as_slice()).unwrap_or(&[]);
-    if supported.is_empty() {
-        return None;
-    }
+    let model_efforts: Vec<&str> = model
+        .map(|m| m.efforts.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let supported: &[&str] = if model_efforts.is_empty() {
+        STANDARD_EFFORTS
+    } else {
+        &model_efforts
+    };
+
     if disable_reasoning {
-        return Some(supported[0].clone());
+        return Some(supported[0].to_string());
     }
     let req = match requested {
         Some(r) if !r.trim().is_empty() => r.trim().to_ascii_lowercase(),
         _ => {
             return model
                 .and_then(|m| m.default_effort.clone())
-                .or_else(|| supported.last().cloned());
+                .or_else(|| {
+                    if model_efforts.is_empty() {
+                        None
+                    } else {
+                        supported.last().map(|s| (*s).to_string())
+                    }
+                });
         }
     };
 
-    if let Some(exact) = supported.iter().find(|e| *e == &req) {
-        return Some(exact.clone());
+    if let Some(exact) = supported.iter().find(|e| **e == req) {
+        return Some((*exact).to_string());
     }
 
     match req.as_str() {
-        "off" | "none" | "minimal" => Some(supported[0].clone()),
+        "off" | "none" | "minimal" => Some(supported[0].to_string()),
         "auto" | "persistent" => model
             .and_then(|m| m.default_effort.clone())
-            .or_else(|| supported.iter().find(|e| *e == "high").cloned())
-            .or_else(|| supported.last().cloned()),
+            .or_else(|| supported.iter().find(|e| **e == "high").map(|s| (*s).to_string()))
+            .or_else(|| supported.last().map(|s| (*s).to_string())),
         "xhigh" | "max" => supported
             .iter()
-            .find(|e| *e == "xhigh")
-            .or_else(|| supported.iter().find(|e| *e == "high"))
+            .find(|e| **e == "xhigh")
+            .or_else(|| supported.iter().find(|e| **e == "high"))
             .or_else(|| supported.last())
-            .cloned(),
+            .map(|s| (*s).to_string()),
         _ => supported
             .iter()
-            .find(|e| *e == "high")
+            .find(|e| **e == "high")
             .or_else(|| supported.last())
-            .cloned(),
+            .map(|s| (*s).to_string()),
     }
 }
 
@@ -1291,6 +1338,118 @@ mod tests {
         );
         assert_eq!(
             resolve_effort(&models, "gemini-4-neon", Some("high"), true).as_deref(),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn update_account_metadata_clears_stale_tier_when_email_changes() {
+        let mut cfg = PluginConfig::default();
+        assert!(cfg.update_account_metadata(
+            "default",
+            Some("alice@example.com".into()),
+            Some("Google AI Ultra".into()),
+        ));
+        let acct = cfg.active_account_profile();
+        assert_eq!(acct.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(acct.tier_name.as_deref(), Some("Google AI Ultra"));
+
+        // Same email with tier=None keeps existing tier_name.
+        assert!(!cfg.update_account_metadata(
+            "default",
+            Some("alice@example.com".into()),
+            None,
+        ));
+        assert_eq!(
+            cfg.active_account_profile().tier_name.as_deref(),
+            Some("Google AI Ultra")
+        );
+
+        // Switching to a different email with tier=None clears stale tier_name.
+        assert!(cfg.update_account_metadata(
+            "default",
+            Some("bob@example.com".into()),
+            None,
+        ));
+        let acct = cfg.active_account_profile();
+        assert_eq!(acct.email.as_deref(), Some("bob@example.com"));
+        assert_eq!(acct.tier_name, None);
+    }
+
+    #[test]
+    fn build_models_cache_uses_thought_level_options_as_fallback_efforts() {
+        let session = SessionNewResult {
+            session_id: "s2".into(),
+            models: None,
+            modes: None,
+            config_options: vec![
+                ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    category: Some("model".into()),
+                    kind: Some("select".into()),
+                    current_value: Some("gemini-5-next".into()),
+                    options: vec![ConfigSelectOption {
+                        value: "gemini-5-next".into(),
+                        name: "Gemini 5 Next".into(),
+                        description: None,
+                    }],
+                },
+                ConfigOption {
+                    id: "thought_level".into(),
+                    name: "Thought Level".into(),
+                    category: Some("thought_level".into()),
+                    kind: Some("select".into()),
+                    current_value: Some("medium".into()),
+                    options: vec![
+                        ConfigSelectOption {
+                            value: "high".into(),
+                            name: "High".into(),
+                            description: None,
+                        },
+                        ConfigSelectOption {
+                            value: "low".into(),
+                            name: "Low".into(),
+                            description: None,
+                        },
+                        ConfigSelectOption {
+                            value: "medium".into(),
+                            name: "Medium".into(),
+                            description: None,
+                        },
+                    ],
+                },
+            ],
+            meta: None,
+        };
+
+        let cache = build_models_cache(&session, Some("1.6.0".into()));
+        let model = cache.models.iter().find(|m| m.id == "gemini-5-next").unwrap();
+        assert_eq!(model.efforts, vec!["low", "medium", "high"]);
+        assert_eq!(model.default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn resolve_effort_validates_standard_levels_for_uncached_model() {
+        let models = default_fallback_models();
+        assert_eq!(
+            resolve_effort(&models, "brand-new-model", Some("medium"), false).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort(&models, "brand-new-model", Some("max"), false).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            resolve_effort(&models, "brand-new-model", Some("off"), false).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            resolve_effort(&models, "brand-new-model", None, false),
+            None
+        );
+        assert_eq!(
+            resolve_effort(&models, "brand-new-model", None, true).as_deref(),
             Some("low")
         );
     }

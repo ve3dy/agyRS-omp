@@ -1,7 +1,7 @@
 use crate::mcp::bridge::SessionBridge;
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -48,6 +48,7 @@ impl LoopbackMcpServer {
                     .get(handle_mcp_get)
                     .delete(handle_mcp_delete),
             )
+            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(state);
 
         let task = tokio::spawn(async move {
@@ -201,7 +202,7 @@ async fn handle_mcp_post(
                 "result": {
                     "protocolVersion": requested_version,
                     "capabilities": {
-                        "tools": { "listChanged": true }
+                        "tools": { "listChanged": false }
                     },
                     "serverInfo": {
                         "name": "agyrs-omp-bridge",
@@ -327,6 +328,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Initialize reports listChanged: false (matching 405 on GET)
+        let init_res: Value = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", bridge.bearer_token))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_res["result"]["capabilities"]["tools"]["listChanged"], false);
 
         // Authorized tools/list -> returns direct name `echo`
         let list_res: Value = client

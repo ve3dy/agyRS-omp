@@ -7,7 +7,7 @@ use crate::acp::rpc::{IncomingRequestHandler, RpcConnection};
 use crate::accounts::{AccountProfile, env_overrides_for_account};
 use crate::config::{
     GuardProfile, ModelsCache, PluginConfig, build_models_cache,
-    ensure_isolated_gemini_dir_for_account, validate_app_data_dir_name,
+    ensure_isolated_gemini_dir_for_account, resolve_safe_app_data_dir, validate_app_data_dir_name,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -106,6 +106,20 @@ pub async fn discover_models(backend: &dyn AcpBackend, cwd: &Path) -> Result<Mod
     Ok(cache)
 }
 
+fn resolve_acp_app_data_dir(config: &PluginConfig) -> Result<Option<String>> {
+    if config.isolate_gemini_dir {
+        Ok(Some(resolve_safe_app_data_dir(
+            config.app_data_dir.as_deref(),
+        )?))
+    } else if let Some(app_dir) = &config.app_data_dir
+        && !app_dir.trim().is_empty()
+    {
+        Ok(Some(validate_app_data_dir_name(app_dir)?))
+    } else {
+        Ok(None)
+    }
+}
+
 pub struct StdioAcpBackend {
     rpc: Arc<RpcConnection>,
     init: InitializeResult,
@@ -130,17 +144,15 @@ impl StdioAcpBackend {
         let bin = config.resolve_agy_bin()?;
         let mut args = vec!["acp".to_string(), "--stdio".to_string()];
 
-        if let Some(ref app_dir) = config.app_data_dir
-            && !app_dir.trim().is_empty()
-        {
-            let safe_app_dir = validate_app_data_dir_name(app_dir)?;
+        let resolved_app_dir = resolve_acp_app_data_dir(config)?;
+        if let Some(safe_app_dir) = &resolved_app_dir {
             args.push(format!("--app_data_dir={safe_app_dir}"));
         }
         if config.isolate_gemini_dir {
             let gemini_dir = ensure_isolated_gemini_dir_for_account(
                 profile,
                 account,
-                config.app_data_dir.as_deref(),
+                resolved_app_dir.as_deref(),
             )?;
             args.push(format!("--gemini-dir={}", gemini_dir.display()));
         }
@@ -404,5 +416,40 @@ impl AcpBackend for StdioAcpBackend {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_APP_DATA_DIR;
+
+    #[test]
+    fn resolve_acp_app_data_dir_stays_consistent_when_isolated() {
+        let mut cfg = PluginConfig {
+            isolate_gemini_dir: true,
+            app_data_dir: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_app_data_dir(&cfg).unwrap().as_deref(),
+            Some(DEFAULT_APP_DATA_DIR)
+        );
+
+        cfg.app_data_dir = Some("   ".to_string());
+        assert_eq!(
+            resolve_acp_app_data_dir(&cfg).unwrap().as_deref(),
+            Some(DEFAULT_APP_DATA_DIR)
+        );
+
+        cfg.app_data_dir = Some("custom-dir".to_string());
+        assert_eq!(
+            resolve_acp_app_data_dir(&cfg).unwrap().as_deref(),
+            Some("custom-dir")
+        );
+
+        cfg.isolate_gemini_dir = false;
+        cfg.app_data_dir = None;
+        assert_eq!(resolve_acp_app_data_dir(&cfg).unwrap(), None);
     }
 }

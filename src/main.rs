@@ -266,6 +266,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
         AccountCommand::List { usage } => {
             let agy_bin = cfg.resolve_agy_bin().ok();
             let mut rows = Vec::with_capacity(cfg.accounts.len());
+            let mut probes_to_apply: Vec<(String, crate::accounts::AccountAuthProbe)> = Vec::new();
             let mut changed = false;
             for acct in cfg.accounts.clone() {
                 let probe = match &agy_bin {
@@ -273,13 +274,17 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                     None => None,
                 };
                 if let Some(p) = &probe {
-                    if p.signed_in && p.email.is_some() {
-                        if cfg.update_account_metadata(&acct.id, p.email.clone(), None) {
-                            changed = true;
-                        }
-                    } else if !p.signed_in && cfg.clear_account_metadata(&acct.id) {
+                    let row_changed = if p.signed_in && p.email.is_some() {
+                        acct.email != p.email
+                    } else if !p.signed_in {
+                        acct.email.is_some() || acct.tier_name.is_some()
+                    } else {
+                        false
+                    };
+                    if row_changed {
                         changed = true;
                     }
+                    probes_to_apply.push((acct.id.clone(), p.clone()));
                 }
                 let mut row = json!({
                     "id": acct.id,
@@ -303,7 +308,16 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 rows.push(row);
             }
             if changed {
-                let _ = cfg.save();
+                let _ = cfg.update_on_disk(|c| {
+                    for (id, p) in &probes_to_apply {
+                        if p.signed_in && p.email.is_some() {
+                            c.update_account_metadata(id, p.email.clone(), None);
+                        } else if !p.signed_in {
+                            c.clear_account_metadata(id);
+                        }
+                    }
+                    Ok(())
+                });
             }
             println!(
                 "{}",
@@ -390,9 +404,13 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 None => cfg.active_account_profile(),
             };
             let probe = run_cli_login(&cfg, &target, no_browser).await?;
-            if probe.signed_in && cfg.update_account_metadata(&target.id, probe.email.clone(), None)
-            {
-                cfg.save()?;
+            if probe.signed_in && probe.email.is_some() {
+                let target_id = target.id.clone();
+                let email = probe.email.clone();
+                cfg.update_on_disk(|c| {
+                    c.update_account_metadata(&target_id, email, None);
+                    Ok(())
+                })?;
             }
             println!(
                 "{}",

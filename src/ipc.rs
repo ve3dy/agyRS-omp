@@ -215,6 +215,38 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                     }));
                 }
             }
+            // Register turn synchronously BEFORE spawning so an immediate `cancel_turn` can never race,
+            // and always unregister on completion so `active_turns` never leaks.
+            IpcCommand::GenerateImage { params, turn_id } => {
+                let clean_turn_id = turn_id.filter(|tid| !tid.is_empty());
+                let cancel_rx = match clean_turn_id.as_deref() {
+                    Some(tid) => Some(runtime.register_turn(tid).await),
+                    None => None,
+                };
+                let rt = Arc::clone(&runtime);
+                let tx = wire_tx.clone();
+                tokio::spawn(async move {
+                    let cfg = rt.config_snapshot().await;
+                    let outcome = match run_nano_banana(&cfg, &params, cancel_rx).await {
+                        Ok(res) => serde_json::to_value(res).map_err(anyhow::Error::from),
+                        Err(err) => Err(err),
+                    };
+                    if let Some(tid) = clean_turn_id.as_deref() {
+                        rt.unregister_turn(tid).await;
+                    }
+                    if let Some(id) = req_id {
+                        let reply = match outcome {
+                            Ok(result) => json!({ "reqId": id, "ok": true, "result": result }),
+                            Err(err) => {
+                                json!({ "reqId": id, "ok": false, "error": format!("{err:#}") })
+                            }
+                        };
+                        let _ = tx.send(reply);
+                    } else if let Err(err) = outcome {
+                        debug!("fire-and-forget generate_image IPC cmd error: {err:#}");
+                    }
+                });
+            }
             other => {
                 let rt = Arc::clone(&runtime);
                 let tx = wire_tx.clone();
@@ -303,15 +335,6 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
             runtime.reply_permission(&permission_id, allowed).await;
             Ok(json!({ "ok": true }))
         }
-        IpcCommand::GenerateImage { params, turn_id } => {
-            let cfg = runtime.config_snapshot().await;
-            let cancel_rx = match turn_id {
-                Some(ref tid) if !tid.is_empty() => Some(runtime.register_turn(tid).await),
-                _ => None,
-            };
-            let res = run_nano_banana(&cfg, &params, cancel_rx).await?;
-            Ok(serde_json::to_value(res)?)
-        }
         IpcCommand::SetConfig { patch } => {
             let updated = runtime.update_config(patch).await?;
             Ok(serde_json::to_value(updated)?)
@@ -369,7 +392,10 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
             enabled,
             cooldown_secs,
         } => runtime.set_failover_config(enabled, cooldown_secs).await,
-        IpcCommand::StartTurn { .. } | IpcCommand::CancelTurn { .. } | IpcCommand::Shutdown => {
+        IpcCommand::StartTurn { .. }
+        | IpcCommand::CancelTurn { .. }
+        | IpcCommand::GenerateImage { .. }
+        | IpcCommand::Shutdown => {
             unreachable!("handled inline on IPC reader loop")
         }
     }

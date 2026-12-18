@@ -71,20 +71,55 @@ pub fn platform_asset_name() -> Option<&'static str> {
 }
 
 pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse = |raw: &str| -> (u64, u64, u64, bool) {
+    use std::cmp::Ordering;
+
+    fn parse(raw: &str) -> ((u64, u64, u64), Option<&str>) {
         let stripped = raw.trim().trim_start_matches(['v', 'V']);
-        let (core, has_pre) = match stripped.split_once('-') {
-            Some((c, _)) => (c, true),
-            None => (stripped, false),
+        let without_build = stripped.split_once('+').map(|(s, _)| s).unwrap_or(stripped);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some((c, _)) => (c, None),
+            None => (without_build, None),
         };
         let mut parts = core.split('.');
         let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        // Non-prerelease (true) > prerelease (false) for identical major.minor.patch
-        (major, minor, patch, !has_pre)
-    };
-    parse(a).cmp(&parse(b))
+        ((major, minor, patch), pre)
+    }
+
+    let (core_a, pre_a) = parse(a);
+    let (core_b, pre_b) = parse(b);
+    match core_a.cmp(&core_b) {
+        Ordering::Equal => match (pre_a, pre_b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(pa), Some(pb)) => {
+                let mut ita = pa.split('.');
+                let mut itb = pb.split('.');
+                loop {
+                    match (ita.next(), itb.next()) {
+                        (None, None) => return Ordering::Equal,
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (Some(ia), Some(ib)) => {
+                            let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                                (Ok(_), Err(_)) => Ordering::Less,
+                                (Err(_), Ok(_)) => Ordering::Greater,
+                                (Err(_), Err(_)) => ia.cmp(ib),
+                            };
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        other => other,
+    }
 }
 
 fn load_cached_check() -> Option<UpdateCheckResult> {
@@ -154,8 +189,18 @@ fn github_api_client(timeout: Duration) -> Result<reqwest::Client> {
 /// Unauthenticated HTTP client for public release asset downloads so ambient `GITHUB_TOKEN` /
 /// `GH_TOKEN` credentials are never transmitted to asset hosts or redirect targets.
 fn download_client(timeout: Duration) -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        match validate_github_download_url(attempt.url().as_str()) {
+            Ok(_) => attempt.follow(),
+            Err(err) => attempt.error(err.to_string()),
+        }
+    });
     reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(policy)
         .user_agent(format!("agyrs-omp/{}", current_version()))
         .build()
         .context("failed to build download HTTP client")
@@ -270,7 +315,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
         let client = download_client(DOWNLOAD_TIMEOUT)?;
 
         // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
-        let checksums = if let Some(sum_asset) = check
+        let checksums: Option<HashMap<String, String>> = if let Some(sum_asset) = check
             .assets
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
@@ -284,10 +329,13 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
                 .error_for_status()?
                 .text()
                 .await?;
-            parse_sha256sums(&text)
+            Some(parse_sha256sums(&text))
         } else {
-            HashMap::new()
+            None
         };
+
+        let current_exe =
+            std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
 
         let bin_url = validate_github_download_url(&bin_asset.download_url)?;
         let bin_bytes = client
@@ -299,16 +347,19 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             .bytes()
             .await?;
 
-        if let Some(expected_hex) = checksums.get(&bin_asset.name) {
+        if let Some(sums) = &checksums {
+            let expected_hex = sums.get(&bin_asset.name).with_context(|| {
+                format!(
+                    "SHA256SUMS.txt is missing a checksum entry for {}",
+                    bin_asset.name
+                )
+            })?;
             verify_sha256(&bin_bytes, expected_hex, &bin_asset.name)?;
         }
 
-        let current_exe =
-            std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
-        replace_executable_atomic(&current_exe, &bin_bytes)?;
-
-        // Also update `plugin/index.js` if shipped in the release and located alongside the install.
-        if let Some(js_asset) = check
+        // Download and verify `plugin/index.js` BEFORE replacing the binary so a failed JS
+        // download or checksum mismatch never leaves binary and JS out of sync.
+        let pending_js = if let Some(js_asset) = check
             .assets
             .iter()
             .find(|a| a.name == "plugin-index.js" || a.name == "index.js")
@@ -323,9 +374,22 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
                 .error_for_status()?
                 .bytes()
                 .await?;
-            if let Some(expected_hex) = checksums.get(&js_asset.name) {
+            if let Some(sums) = &checksums {
+                let expected_hex = sums.get(&js_asset.name).with_context(|| {
+                    format!(
+                        "SHA256SUMS.txt is missing a checksum entry for {}",
+                        js_asset.name
+                    )
+                })?;
                 verify_sha256(&js_bytes, expected_hex, &js_asset.name)?;
             }
+            Some((plugin_js_path, js_bytes))
+        } else {
+            None
+        };
+
+        replace_executable_atomic(&current_exe, &bin_bytes)?;
+        if let Some((plugin_js_path, js_bytes)) = pending_js {
             write_file_atomic(&plugin_js_path, &js_bytes)?;
         }
 
@@ -493,6 +557,7 @@ pub fn parse_sha256sums(raw: &str) -> HashMap<String, String> {
         let mut parts = trimmed.split_whitespace();
         if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
             let clean_name = name.trim_start_matches('*');
+            let clean_name = clean_name.strip_prefix("./").unwrap_or(clean_name);
             map.insert(clean_name.to_string(), hash.to_ascii_lowercase());
         }
     }
@@ -523,6 +588,10 @@ mod tests {
         assert_eq!(compare_semver("0.2.0", "0.1.0"), Ordering::Greater);
         assert_eq!(compare_semver("v0.1.0", "0.1.0"), Ordering::Equal);
         assert_eq!(compare_semver("0.1.0-beta.1", "0.1.0"), Ordering::Less);
+        assert_eq!(compare_semver("0.2.0-beta.2", "0.2.0-beta.1"), Ordering::Greater);
+        assert_eq!(compare_semver("0.2.0-beta.10", "0.2.0-beta.2"), Ordering::Greater);
+        assert_eq!(compare_semver("0.2.0-rc.1", "0.2.0-beta.9"), Ordering::Greater);
+        assert_eq!(compare_semver("0.2.0", "0.2.0-rc.1"), Ordering::Greater);
         assert_eq!(compare_semver("1.0.0", "0.9.9"), Ordering::Greater);
     }
 
@@ -533,8 +602,12 @@ mod tests {
         h.update(data);
         let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
 
-        let sums = parse_sha256sums(&format!("{hex}  *agyrs-omp-darwin-arm64\n"));
+        let sums = parse_sha256sums(&format!(
+            "{hex}  *agyrs-omp-darwin-arm64\n{hex}  ./plugin-index.js\n{hex}  *./agyrs-omp-linux-x64\n"
+        ));
         assert_eq!(sums.get("agyrs-omp-darwin-arm64").unwrap(), &hex);
+        assert_eq!(sums.get("plugin-index.js").unwrap(), &hex);
+        assert_eq!(sums.get("agyrs-omp-linux-x64").unwrap(), &hex);
         verify_sha256(data, &hex, "test-bin").unwrap();
         assert!(verify_sha256(data, "0000", "test-bin").is_err());
     }

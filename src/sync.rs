@@ -169,15 +169,39 @@ pub fn hash_str(s: &str) -> u64 {
 pub fn hash_message(m: &Value) -> u64 {
     let mut h = DefaultHasher::new();
     if let Some(role) = m.get("role").and_then(|v| v.as_str()) {
+        "role".hash(&mut h);
         role.hash(&mut h);
     }
     if let Some(tc_id) = m.get("toolCallId").and_then(|v| v.as_str()) {
+        "toolCallId".hash(&mut h);
         tc_id.hash(&mut h);
     }
+    if let Some(tool_name) = m.get("toolName").and_then(|v| v.as_str()) {
+        "toolName".hash(&mut h);
+        tool_name.hash(&mut h);
+    }
+    if let Some(is_error) = m.get("isError").and_then(|v| v.as_bool()) {
+        "isError".hash(&mut h);
+        is_error.hash(&mut h);
+    }
+    if let Some(command) = m.get("command").and_then(|v| v.as_str()) {
+        "command".hash(&mut h);
+        command.hash(&mut h);
+    }
+    if let Some(output) = m.get("output").and_then(|v| v.as_str()) {
+        "output".hash(&mut h);
+        output.hash(&mut h);
+    }
+    if let Some(summary) = m.get("summary").and_then(|v| v.as_str()) {
+        "summary".hash(&mut h);
+        summary.hash(&mut h);
+    }
     if let Some(ts) = m.get("timestamp").and_then(|v| v.as_u64()) {
+        "timestamp".hash(&mut h);
         ts.hash(&mut h);
     }
     if let Some(content) = m.get("content") {
+        "content".hash(&mut h);
         hash_json_value(content, &mut h);
     }
     h.finish()
@@ -332,21 +356,57 @@ fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
         return;
     }
 
+    let role_header = match role {
+        "toolResult" => {
+            let tool_name = msg
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let err_suffix = if msg
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                " (error)"
+            } else {
+                ""
+            };
+            Some(format!("[toolResult `{tool_name}`{err_suffix}]"))
+        }
+        "assistant" => Some("[assistant]".to_string()),
+        _ => None,
+    };
+
     match content {
         Some(Value::String(s)) => {
             if !s.is_empty() {
-                blocks.push(json!({ "type": "text", "text": s }));
+                let text = match &role_header {
+                    Some(hdr) => format!("{hdr}\n{s}"),
+                    None => s.clone(),
+                };
+                blocks.push(json!({ "type": "text", "text": text }));
             }
         }
         Some(Value::Array(arr)) => {
+            let mut item_blocks = Vec::new();
+            let mut header_attached = false;
             for item in arr {
                 let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "text" => {
                         if let Some(t) = item.get("text").and_then(|v| v.as_str())
-                            && !t.is_empty() {
-                                blocks.push(json!({ "type": "text", "text": t }));
-                            }
+                            && !t.is_empty()
+                        {
+                            let text = if !header_attached
+                                && let Some(hdr) = &role_header
+                            {
+                                header_attached = true;
+                                format!("{hdr}\n{t}")
+                            } else {
+                                t.to_string()
+                            };
+                            item_blocks.push(json!({ "type": "text", "text": text }));
+                        }
                     }
                     "image" => {
                         let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
@@ -356,7 +416,7 @@ fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
                             .and_then(|v| v.as_str())
                             .unwrap_or("image/png");
                         if !data.is_empty() {
-                            blocks.push(json!({
+                            item_blocks.push(json!({
                                 "type": "image",
                                 "data": data,
                                 "mimeType": mime
@@ -366,6 +426,13 @@ fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
                     _ => {}
                 }
             }
+            if !item_blocks.is_empty()
+                && !header_attached
+                && let Some(hdr) = role_header
+            {
+                blocks.push(json!({ "type": "text", "text": hdr }));
+            }
+            blocks.extend(item_blocks);
         }
         _ => {
             if role == "toolResult" {
@@ -452,16 +519,19 @@ fn truncate_middle_utf8(s: &str, max_bytes: usize) -> String {
     if max_bytes < 64 {
         return s[..floor_char_boundary(s, max_bytes)].to_string();
     }
-    let omitted_est = s.len().saturating_sub(max_bytes);
-    let marker = format!("\n[... truncated ~{omitted_est} bytes ...]\n");
-    if max_bytes <= marker.len() + 16 {
+    // Use s.len() as upper bound for omitted byte count so exact_marker.len() <= max_marker_len.
+    let max_marker_len = format!("\n[... truncated {} bytes ...]\n", s.len()).len();
+    if max_bytes <= max_marker_len + 16 {
         return s[..floor_char_boundary(s, max_bytes)].to_string();
     }
-    let keep = max_bytes - marker.len();
+    let keep = max_bytes - max_marker_len;
     let head_budget = (keep * 2) / 3;
     let tail_budget = keep - head_budget;
     let head_end = floor_char_boundary(s, head_budget);
     let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_budget));
+    if head_end >= tail_start {
+        return s[..floor_char_boundary(s, max_bytes)].to_string();
+    }
     let actual_omitted = tail_start.saturating_sub(head_end);
     let exact_marker = format!("\n[... truncated {actual_omitted} bytes ...]\n");
     let mut out = String::with_capacity(head_end + exact_marker.len() + (s.len() - tail_start));
@@ -709,5 +779,104 @@ mod tests {
         assert_eq!(d2.cached_read_tokens, 9_500);
         assert_eq!(d2.total_tokens, 11_580);
         assert_eq!(d1.total_tokens + d2.total_tokens, u2.total_tokens);
+    }
+
+    #[test]
+    fn append_message_preserves_tool_result_and_assistant_array_framing() {
+        let mut blocks = Vec::new();
+        let tool_res = json!({
+            "role": "toolResult",
+            "toolName": "read",
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "file not found"},
+                {"type": "image", "data": "BBBB", "mimeType": "image/png"}
+            ]
+        });
+        append_message_as_acp_blocks(&mut blocks, &tool_res);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "[toolResult `read` (error)]\nfile not found");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["data"], "BBBB");
+
+        // Image-only toolResult still preserves framing header before the image block.
+        let mut img_only = Vec::new();
+        let tool_img = json!({
+            "role": "toolResult",
+            "toolName": "screenshot",
+            "isError": false,
+            "content": [
+                {"type": "image", "data": "CCCC", "mimeType": "image/jpeg"}
+            ]
+        });
+        append_message_as_acp_blocks(&mut img_only, &tool_img);
+        assert_eq!(img_only.len(), 2);
+        assert_eq!(img_only[0]["text"], "[toolResult `screenshot`]");
+        assert_eq!(img_only[1]["type"], "image");
+
+        // Assistant array content preserves [assistant] framing.
+        let mut asst_blocks = Vec::new();
+        let asst = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Sure, done."}]
+        });
+        append_message_as_acp_blocks(&mut asst_blocks, &asst);
+        assert_eq!(asst_blocks.len(), 1);
+        assert_eq!(asst_blocks[0]["text"], "[assistant]\nSure, done.");
+    }
+
+    #[test]
+    fn hash_message_detects_tool_and_bash_field_mutations() {
+        let base_tool = json!({
+            "role": "toolResult",
+            "toolCallId": "tc1",
+            "toolName": "read",
+            "isError": false,
+            "content": [{"type": "text", "text": "ok"}]
+        });
+        let diff_name = json!({
+            "role": "toolResult",
+            "toolCallId": "tc1",
+            "toolName": "write",
+            "isError": false,
+            "content": [{"type": "text", "text": "ok"}]
+        });
+        let diff_err = json!({
+            "role": "toolResult",
+            "toolCallId": "tc1",
+            "toolName": "read",
+            "isError": true,
+            "content": [{"type": "text", "text": "ok"}]
+        });
+        assert_ne!(hash_message(&base_tool), hash_message(&diff_name));
+        assert_ne!(hash_message(&base_tool), hash_message(&diff_err));
+
+        let bash1 = json!({"role": "bashExecution", "command": "ls", "output": "a"});
+        let bash2 = json!({"role": "bashExecution", "command": "pwd", "output": "a"});
+        let bash3 = json!({"role": "bashExecution", "command": "ls", "output": "b"});
+        assert_ne!(hash_message(&bash1), hash_message(&bash2));
+        assert_ne!(hash_message(&bash1), hash_message(&bash3));
+
+        let sum1 = json!({"role": "compactionSummary", "summary": "part 1"});
+        let sum2 = json!({"role": "compactionSummary", "summary": "part 2"});
+        assert_ne!(hash_message(&sum1), hash_message(&sum2));
+    }
+
+    #[test]
+    fn truncate_middle_utf8_never_exceeds_max_bytes() {
+        // Test across tight boundaries with ASCII and multi-byte UTF-8 characters.
+        let ascii = "a".repeat(200);
+        let multibyte = "🦀".repeat(50); // 200 bytes
+        for input in [&ascii, &multibyte] {
+            for max_bytes in [0, 1, 3, 16, 63, 64, 65, 80, 99, 100, 105, 199, 200] {
+                let out = truncate_middle_utf8(input, max_bytes);
+                assert!(
+                    out.len() <= max_bytes,
+                    "len {} exceeded max_bytes {max_bytes} for input len {}",
+                    out.len(),
+                    input.len()
+                );
+            }
+        }
     }
 }

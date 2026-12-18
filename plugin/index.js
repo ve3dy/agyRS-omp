@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,15 +59,16 @@ export function normalizeCachedModel(m) {
   return obj;
 }
 
-function loadCachedModelsSync() {
+export function loadCachedModelsSync(stateDirOverride) {
   const stateDir =
+    stateDirOverride ||
     process.env.AGYRS_OMP_STATE_DIR ||
     path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
   const cachePath = path.join(stateDir, "models-cache.json");
   try {
     const raw = fs.readFileSync(cachePath, "utf8");
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.models) && parsed.models.length > 0) {
+    if (parsed?.schemaVersion === 1 && Array.isArray(parsed?.models) && parsed.models.length > 0) {
       return parsed.models.map(normalizeCachedModel);
     }
   } catch {}
@@ -112,7 +114,11 @@ const AGYRS_SUBCOMMANDS = [
 
 const AGYRS_ACCOUNT_ACTIONS = [
   { name: "list", description: "List configured accounts and status" },
+  { name: "add", description: "Create a new isolated Antigravity account" },
   { name: "use", description: "Switch active Antigravity account" },
+  { name: "login", description: "Sign in or re-authenticate an account" },
+  { name: "logout", description: "Sign out of an account" },
+  { name: "remove", description: "Remove an isolated account" },
   { name: "usage", description: "Check Antigravity quota usage" },
   { name: "enable", description: "Re-enable a disabled account" },
   { name: "disable", description: "Disable an account (excluded from failover)" },
@@ -254,7 +260,7 @@ export function getAgyrsArgumentCompletions(prefix, options = {}) {
 
     if (action === "login") {
       if (priorTokens.length === 2) {
-        return buildCompletionItems(accountCandidates(() => true), current, basePrefix);
+        return buildCompletionItems(accountCandidates((a) => !a.disabled), current, basePrefix);
       }
       if (priorTokens.length === 3) {
         return buildCompletionItems(AGYRS_LOGIN_METHODS, current, basePrefix);
@@ -325,13 +331,15 @@ export function getAgyrsArgumentCompletions(prefix, options = {}) {
     if (priorTokens.length === 1) {
       const candidates = [
         { name: "add", description: "Add a new isolated account and sign in" },
-        ...accounts.map((a) => {
-          const desc = formatAccountCompletionDescription(a);
-          return {
-            name: a.id,
-            description: desc ? `${desc} — re-authenticate` : "re-authenticate",
-          };
-        }),
+        ...accounts
+          .filter((a) => !a.disabled)
+          .map((a) => {
+            const desc = formatAccountCompletionDescription(a);
+            return {
+              name: a.id,
+              description: desc ? `${desc} — re-authenticate` : "re-authenticate",
+            };
+          }),
         ...AGYRS_LOGIN_METHODS,
       ];
       return buildCompletionItems(candidates, current, basePrefix);
@@ -374,10 +382,15 @@ export function getAgyrsArgumentCompletions(prefix, options = {}) {
 
   if (sub === "logout") {
     const accounts = getAccounts();
-    if (priorTokens.length === 1) {
+    const afterSub = priorTokens.slice(1);
+    const hasKeep = afterSub.some((t) => t.toLowerCase() === "--keep");
+    const targetToken = afterSub.find((t) => !t.startsWith("-"));
+
+    if (!targetToken) {
       const candidates = accounts.map((a) => {
         const desc = formatAccountCompletionDescription(a);
-        const actionHint = a.id === "default" || !a.isolatedHome ? "sign out" : "sign out & remove";
+        const actionHint =
+          hasKeep || a.id === "default" || !a.isolatedHome ? "sign out" : "sign out & remove";
         return {
           name: a.id,
           description: desc ? `${desc} (${actionHint})` : actionHint,
@@ -385,8 +398,9 @@ export function getAgyrsArgumentCompletions(prefix, options = {}) {
       });
       return buildCompletionItems(candidates, current, basePrefix);
     }
-    if (priorTokens.length === 2) {
-      const targetId = priorTokens[1].toLowerCase();
+
+    if (!hasKeep) {
+      const targetId = targetToken.toLowerCase();
       const acct = accounts.find((a) => a.id.toLowerCase() === targetId);
       const isIsolated = acct ? acct.id !== "default" && acct.isolatedHome !== false : targetId !== "default";
       if (isIsolated) {
@@ -480,20 +494,25 @@ export async function handleAgyrsLoginCommand(parts, { bridge, ctx, notify, onAu
       login: !noLogin,
       method,
     });
-    onAuthChanged?.();
     if (noLogin) {
+      onAuthChanged?.();
       notify(
         `Added isolated account '${res.account}'. Run '/agyrs login ${res.account}' to sign in.`
       );
       return;
     }
     let tierNote = "";
+    let modelsRefreshed = false;
     if (refreshModels) {
       try {
         const mres = await refreshModels();
+        if (Array.isArray(mres?.models) && mres.models.length > 0) {
+          modelsRefreshed = true;
+        }
         if (mres?.tierName) tierNote = ` (tier: ${mres.tierName})`;
       } catch {}
     }
+    onAuthChanged?.({ modelsRefreshed });
     const who = res.email ? ` as ${res.email}` : "";
     notify(`Added and authenticated Antigravity account '${res.account}'${who}${tierNote} (now active).`);
   };
@@ -506,35 +525,44 @@ export async function handleAgyrsLoginCommand(parts, { bridge, ctx, notify, onAu
       ...(account ? { account } : {}),
       method,
     });
-    onAuthChanged?.();
     let tierNote = "";
+    let modelsRefreshed = false;
     if (refreshModels) {
       try {
         const mres = await refreshModels();
+        if (Array.isArray(mres?.models) && mres.models.length > 0) {
+          modelsRefreshed = true;
+        }
         if (mres?.tierName) tierNote = ` (tier: ${mres.tierName})`;
       } catch {}
     }
+    onAuthChanged?.({ modelsRefreshed });
     const who = res.email ? ` as ${res.email}` : "";
     notify(
       `Authenticated Antigravity account '${res.account || account || "default"}'${who}${tierNote} (${res.method || method}).`
     );
   };
 
-  // No arguments: interactive picker (add new account or re-authenticate existing)
-  if (parts.length <= 1) {
+  const rawArgs = parts.slice(1);
+  const noLogin = rawArgs.includes("--no-login");
+  const positional = rawArgs.filter((p) => !p.startsWith("-"));
+
+  // No arguments: interactive picker (add new account or re-authenticate existing enabled accounts)
+  if (rawArgs.length === 0) {
     if (!canPrompt) {
       await runLoginExisting(undefined, "oauth-personal");
       return;
     }
+    const enabledAccounts = accounts.filter((a) => !a.disabled);
     const ADD_NEW_LABEL = "+ Add new account (isolated login)";
     const labelToAccount = new Map();
-    const existingLabels = accounts.map((acct) => {
+    const existingLabels = enabledAccounts.map((acct) => {
       const hint = acct.email ? "re-authenticate" : "sign in";
       const label = formatAccountPickerLabel(acct, hint);
       labelToAccount.set(label, acct);
       return label;
     });
-    const hasSignedInAccount = accounts.some((a) => Boolean(a.email));
+    const hasSignedInAccount = enabledAccounts.some((a) => Boolean(a.email));
     const options = hasSignedInAccount
       ? [ADD_NEW_LABEL, ...existingLabels]
       : [...existingLabels, ADD_NEW_LABEL];
@@ -552,7 +580,20 @@ export async function handleAgyrsLoginCommand(parts, { bridge, ctx, notify, onAu
     return;
   }
 
-  const arg1 = parts[1];
+  // Flag-only `/agyrs login --no-login` -> create a new isolated account without launching OAuth
+  if (positional.length === 0) {
+    if (noLogin) {
+      await runAddAccount(suggestNextAccountName(accounts), {
+        noLogin: true,
+        method: "oauth-personal",
+      });
+      return;
+    }
+    notify("Usage: /agyrs login [add] [name] [--no-login] [method]");
+    return;
+  }
+
+  const arg1 = positional[0];
   const arg1Lower = arg1.toLowerCase();
 
   // `/agyrs login <method>` -> sign into active account with that method
@@ -563,20 +604,26 @@ export async function handleAgyrsLoginCommand(parts, { bridge, ctx, notify, onAu
 
   // `/agyrs login add [name] [--no-login] [method]`
   if (arg1Lower === "add" || arg1Lower === "new") {
-    const explicitName = parts[2] && !parts[2].startsWith("-") && !KNOWN_LOGIN_METHODS.has(parts[2].toLowerCase())
-      ? parts[2]
-      : null;
-    const noLogin = parts.includes("--no-login");
+    const rest = positional.slice(1);
+    let explicitName = null;
+    let method = "oauth-personal";
+    if (rest.length === 1) {
+      if (KNOWN_LOGIN_METHODS.has(rest[0].toLowerCase())) {
+        method = rest[0].toLowerCase();
+      } else {
+        explicitName = rest[0];
+      }
+    } else if (rest.length >= 2) {
+      explicitName = rest[0];
+      method = rest[1].toLowerCase();
+    }
     const name = explicitName || (noLogin ? suggestNextAccountName(accounts) : null);
-    const methodStart = explicitName ? 3 : 2;
-    const method = parts.slice(methodStart).find((p) => !p.startsWith("-")) || "oauth-personal";
     await runAddAccount(name, { noLogin, method });
     return;
   }
 
   // `/agyrs login <account_name> [--no-login] [method]`
-  const noLogin = parts.includes("--no-login");
-  const method = parts.slice(2).find((p) => !p.startsWith("-")) || "oauth-personal";
+  const method = positional[1]?.toLowerCase() || "oauth-personal";
   const existing = accounts.find((a) => a.id.toLowerCase() === arg1Lower);
   if (existing) {
     await runLoginExisting(existing.id, method);
@@ -596,19 +643,12 @@ export async function handleAgyrsLogoutCommand(parts, { bridge, ctx, notify, onA
       : Boolean(id && id.toLowerCase() !== "default");
 
     if (isIsolated && !keep) {
-      let logoutWarning = null;
-      try {
-        await bridge.request("logout", { account: id });
-      } catch (err) {
-        // Account may already be signed out or offline; still remove its isolated profile,
-        // but surface the warning instead of falsely claiming remote sign-out succeeded.
-        logoutWarning = err?.message || String(err);
-      }
+      // Rust `remove_account` already signs out remotely, purges credentials, and removes the profile.
       const res = await bridge.request("account_remove", { name: id });
       onAuthChanged?.();
-      if (logoutWarning) {
+      if (res?.logoutWarning) {
         notify(
-          `Removed Antigravity account '${res.removed}', but remote sign-out failed (${logoutWarning}). Active account: ${res.activeAccount}`
+          `Removed Antigravity account '${res.removed}', but remote sign-out failed (${res.logoutWarning}). Active account: ${res.activeAccount}`
         );
       } else {
         notify(
@@ -686,10 +726,12 @@ export async function handleAgyrsAccountCommand(
       const failoverBadge = `${state.autoFailover ? "on" : "off"}, ${state.failoverCooldownSecs}s`;
       const actionMap = new Map([
         [`Switch active account (current: ${state.activeAccount})`, "use"],
+        ["Add a new isolated account", "add"],
         ["List accounts & sign-in status", "list"],
         ["Check quota usage", "usage"],
         ["Disable an account", "disable"],
         ["Enable an account", "enable"],
+        ["Remove an isolated account", "remove"],
         [`Configure auto-failover (${failoverBadge})`, "failover"],
       ]);
       const picked = await ctx.ui.select("Antigravity Accounts", [...actionMap.keys()]);
@@ -706,9 +748,21 @@ export async function handleAgyrsAccountCommand(
   }
 
   if (action === "add") {
-    const name = parts[2] && !parts[2].startsWith("-") ? parts[2] : null;
-    const noLogin = parts.includes("--no-login");
-    const method = parts.slice(name ? 3 : 2).find((p) => !p.startsWith("-")) || "oauth-personal";
+    const rawArgs = parts.slice(2);
+    const noLogin = rawArgs.includes("--no-login");
+    const positional = rawArgs.filter((p) => !p.startsWith("-"));
+    let name = null;
+    let method = "oauth-personal";
+    if (positional.length === 1) {
+      if (KNOWN_LOGIN_METHODS.has(positional[0].toLowerCase())) {
+        method = positional[0].toLowerCase();
+      } else {
+        name = positional[0];
+      }
+    } else if (positional.length >= 2) {
+      name = positional[0];
+      method = positional[1].toLowerCase();
+    }
     if (!name && noLogin) {
       notify("Usage: /agyrs account add <name> --no-login");
       return;
@@ -725,12 +779,24 @@ export async function handleAgyrsAccountCommand(
       login: !noLogin,
       method,
     });
-    onAuthChanged?.();
     if (noLogin) {
+      onAuthChanged?.();
       notify(`Added isolated account '${res.account}'. Run '/agyrs login ${res.account}' to sign in.`);
     } else {
+      let tierNote = "";
+      let modelsRefreshed = false;
+      if (refreshModels) {
+        try {
+          const mres = await refreshModels();
+          if (Array.isArray(mres?.models) && mres.models.length > 0) {
+            modelsRefreshed = true;
+          }
+          if (mres?.tierName) tierNote = ` (tier: ${mres.tierName})`;
+        } catch {}
+      }
+      onAuthChanged?.({ modelsRefreshed });
       const who = res.email ? ` as ${res.email}` : "";
-      notify(`Added and authenticated Antigravity account '${res.account}'${who} (now active).`);
+      notify(`Added and authenticated Antigravity account '${res.account}'${who}${tierNote} (now active).`);
     }
     return;
   }
@@ -751,14 +817,18 @@ export async function handleAgyrsAccountCommand(
       name = picked.id;
     }
     const res = await bridge.request("account_use", { name });
-    onAuthChanged?.();
     let tierNote = "";
+    let modelsRefreshed = false;
     if (refreshModels) {
       try {
         const mres = await refreshModels();
+        if (Array.isArray(mres?.models) && mres.models.length > 0) {
+          modelsRefreshed = true;
+        }
         if (mres?.tierName) tierNote = ` (tier: ${mres.tierName})`;
       } catch {}
     }
+    onAuthChanged?.({ modelsRefreshed });
     const emailNote = res.email ? ` (${res.email})` : "";
     notify(`Active Antigravity account: ${res.activeAccount}${emailNote}${tierNote}`);
     return;
@@ -804,7 +874,13 @@ export async function handleAgyrsAccountCommand(
     }
     const res = await bridge.request("account_remove", { name });
     onAuthChanged?.();
-    notify(`Removed account '${res.removed}'. Active account: ${res.activeAccount}`);
+    if (res?.logoutWarning) {
+      notify(
+        `Removed account '${res.removed}', but remote sign-out failed (${res.logoutWarning}). Active account: ${res.activeAccount}`
+      );
+    } else {
+      notify(`Removed account '${res.removed}'. Active account: ${res.activeAccount}`);
+    }
     return;
   }
 
@@ -921,13 +997,31 @@ export async function handleAgyrsAccountCommand(
     } else if (toggleRaw === "off" || toggleRaw === "false" || toggleRaw === "0") {
       enabled = false;
       cooldownRaw = parts[3];
+    } else if (/^-?\d+$/.test(toggleRaw)) {
+      cooldownRaw = toggleRaw;
     } else {
       notify("Usage: /agyrs account failover [on|off] [cooldown_secs]");
       return;
     }
-    const parsedCooldown = cooldownRaw ? Number.parseInt(cooldownRaw, 10) : undefined;
-    const cooldownSecs = Number.isFinite(parsedCooldown) ? parsedCooldown : undefined;
-    const res = await bridge.request("account_failover", { enabled, cooldownSecs });
+
+    let cooldownSecs;
+    if (cooldownRaw !== undefined) {
+      if (!/^\d+$/.test(cooldownRaw)) {
+        notify("Cooldown must be a number between 15 and 3600 seconds. Usage: /agyrs account failover [on|off] [cooldown_secs]");
+        return;
+      }
+      const parsedCooldown = Number.parseInt(cooldownRaw, 10);
+      if (!Number.isFinite(parsedCooldown) || parsedCooldown < 15 || parsedCooldown > 3600) {
+        notify("Cooldown must be a number between 15 and 3600 seconds.");
+        return;
+      }
+      cooldownSecs = parsedCooldown;
+    }
+
+    const patch = {};
+    if (enabled !== undefined) patch.enabled = enabled;
+    if (cooldownSecs !== undefined) patch.cooldownSecs = cooldownSecs;
+    const res = await bridge.request("account_failover", patch);
     onAuthChanged?.();
     notify(
       `Auto-failover: ${res.autoFailover ? "on" : "off"} (cooldown: ${res.failoverCooldownSecs}s)`
@@ -936,7 +1030,7 @@ export async function handleAgyrsAccountCommand(
   }
 
   notify(
-    "Account commands: /agyrs account <list|use|usage|enable|disable|failover>"
+    "Account commands: /agyrs account <list|add|use|login|logout|remove|usage|enable|disable|failover>"
   );
 }
 
@@ -1003,28 +1097,37 @@ export async function handleAgyrsModeCommand(parts, { bridge, ctx, notify, onCon
   );
 }
 
-function resolveSidecarBinary() {
+export function resolveSidecarBinary() {
   const exeName = process.platform === "win32" ? "agyrs-omp.exe" : "agyrs-omp";
+  const envBin = process.env.AGYRS_OMP_BIN?.trim();
+  if (envBin) {
+    try {
+      fs.accessSync(envBin, fs.constants.X_OK);
+      return envBin;
+    } catch {
+      throw new Error(
+        `AGYRS_OMP_BIN is set to '${envBin}', but the file does not exist or is not executable.`
+      );
+    }
+  }
+
   const stateDir =
     process.env.AGYRS_OMP_STATE_DIR ||
     path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
   const candidates = [
-    process.env.AGYRS_OMP_BIN,
     path.join(REPO_ROOT, "bin", exeName),
     path.join(REPO_ROOT, "target", "release", exeName),
     path.join(REPO_ROOT, "target", "debug", exeName),
     path.join(stateDir, "bin", exeName),
-    exeName,
-  ].filter(Boolean);
+  ];
 
   for (const candidate of candidates) {
-    if (candidate === exeName) return candidate;
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
     } catch {}
   }
-  return path.join(REPO_ROOT, "target", "release", exeName);
+  return exeName;
 }
 
 export class AssistantEventStream {
@@ -1170,7 +1273,8 @@ class RustBridgeClient {
       }
     });
 
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
+      if (this._proc !== child) return;
       const err = new Error(`agyrs-omp sidecar exited (code=${code}, signal=${signal})`);
       this._failAll(err, child);
     });
@@ -1186,9 +1290,14 @@ class RustBridgeClient {
   }
 
   request(cmd, payload = {}) {
-    this._ensureRunning();
-    const reqId = this._nextReqId++;
     return new Promise((resolve, reject) => {
+      try {
+        this._ensureRunning();
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      const reqId = this._nextReqId++;
       if (!this._proc || !this._proc.stdin || this._proc.stdin.destroyed) {
         reject(new Error("agyrs-omp sidecar stdin is unavailable"));
         return;
@@ -1301,12 +1410,15 @@ export function buildToolsSignature(tools) {
 
 export function buildSystemPromptSignature(sp) {
   if (!sp) return "";
-  if (typeof sp === "string") return `s:${sp.length}:${sp.slice(0, 64)}:${sp.slice(-64)}`;
+  if (typeof sp === "string") {
+    return `s:${sp.length}:${crypto.createHash("sha256").update(sp).digest("hex")}`;
+  }
   try {
     const raw = JSON.stringify(sp);
-    return `j:${raw.length}:${raw.slice(0, 64)}:${raw.slice(-64)}`;
+    return `j:${raw.length}:${crypto.createHash("sha256").update(raw).digest("hex")}`;
   } catch {
-    return String(sp);
+    const fallback = String(sp);
+    return `f:${fallback.length}:${crypto.createHash("sha256").update(fallback).digest("hex")}`;
   }
 }
 
@@ -1727,24 +1839,42 @@ function resolveDeadlineMs(deadline) {
 
 export default async function agyrsOmpExtension(pi) {
   let latestCtx = null;
-  let activeSessionId = null;
+  const trackedSessionIds = new Set();
   let turnCounter = 0;
   // Per-session IPC delta cache: avoids re-serializing unchanged 1 MB tool schemas every turn.
   const sessionIpcCache = new Map();
+  let permissionQueue = Promise.resolve();
 
   const bridge = new RustBridgeClient(
-    async (msg) => {
+    (msg) => {
       if (msg.event === "permission_request") {
-        let allowed = false;
-        try {
-          if (latestCtx && latestCtx.hasUI !== false && typeof latestCtx.ui?.confirm === "function") {
-            const summary = (msg.summary || "").slice(0, 400);
-            allowed = Boolean(await latestCtx.ui.confirm(msg.title || msg.toolName, summary));
-          }
-        } catch {
-          allowed = false;
-        }
-        bridge.notify("permission_reply", { permissionId: msg.permissionId, allowed });
+        permissionQueue = permissionQueue
+          .then(async () => {
+            let allowed = false;
+            const hasConfirmUi = Boolean(
+              latestCtx && latestCtx.hasUI !== false && typeof latestCtx.ui?.confirm === "function"
+            );
+            if (hasConfirmUi) {
+              try {
+                const summary = (msg.summary || "").slice(0, 400);
+                allowed = Boolean(await latestCtx.ui.confirm(msg.title || msg.toolName, summary));
+              } catch {
+                allowed = false;
+              }
+            } else {
+              const label = msg.title || msg.toolName || "tool";
+              const notice = `[agyrs-omp] Denied permission request '${label}': no interactive UI available.`;
+              if (latestCtx?.ui?.notify) {
+                latestCtx.ui.notify(notice);
+              } else if (pi.logger?.warn) {
+                pi.logger.warn(notice);
+              } else {
+                console.error(notice);
+              }
+            }
+            bridge.notify("permission_reply", { permissionId: msg.permissionId, allowed });
+          })
+          .catch(() => {});
       } else if (msg.event === "account_switched") {
         sessionIpcCache.clear();
         invalidateOmpUsageCache();
@@ -1760,6 +1890,7 @@ export default async function agyrsOmpExtension(pi) {
     },
     () => {
       sessionIpcCache.clear();
+      trackedSessionIds.clear();
     }
   );
 
@@ -1848,10 +1979,11 @@ export default async function agyrsOmpExtension(pi) {
       }
     };
 
-    if (abortSignals.some((s) => s.aborted)) {
+    const deadlineRemMs = resolveDeadlineMs(options.deadline);
+    if (abortSignals.some((s) => s.aborted) || deadlineRemMs === 0) {
       queueMicrotask(() => {
         partial.stopReason = "aborted";
-        partial.errorMessage = "Aborted";
+        partial.errorMessage = deadlineRemMs === 0 ? "Deadline exceeded" : "Aborted";
         const snap = snapshotPartial(partial);
         stream.push({ type: "error", reason: "aborted", error: snap });
         stream.end(snap);
@@ -1859,17 +1991,20 @@ export default async function agyrsOmpExtension(pi) {
       return stream;
     }
 
+    const hasExplicitSession = Boolean(options.sessionId);
+    const sessionId = hasExplicitSession
+      ? options.sessionId
+      : `ephemeral_${Date.now()}_${turnCounter}`;
+    if (hasExplicitSession) {
+      trackedSessionIds.add(sessionId);
+    }
+
     for (const sig of abortSignals) {
       sig.addEventListener("abort", onAbort, { once: true });
     }
 
-    const deadlineRemMs = resolveDeadlineMs(options.deadline);
-    if (deadlineRemMs !== null) {
-      if (deadlineRemMs === 0) {
-        onAbort();
-      } else {
-        deadlineTimer = setTimeout(onAbort, deadlineRemMs);
-      }
+    if (deadlineRemMs !== null && deadlineRemMs > 0) {
+      deadlineTimer = setTimeout(onAbort, deadlineRemMs);
     }
 
     bridge.onTurn(turnId, (ev) => {
@@ -1971,6 +2106,9 @@ export default async function agyrsOmpExtension(pi) {
           stream.push({ type: "done", reason: finalMsg.stopReason, message: finalMsg });
           stream.end(finalMsg);
           cleanup();
+          if (!hasExplicitSession && finalMsg.stopReason !== "toolUse") {
+            bridge.notify("close_session", { sessionId });
+          }
           break;
         }
         case "error": {
@@ -1985,6 +2123,9 @@ export default async function agyrsOmpExtension(pi) {
           stream.push({ type: "error", reason, error: errMsg });
           stream.end(errMsg);
           cleanup();
+          if (!hasExplicitSession) {
+            bridge.notify("close_session", { sessionId });
+          }
           break;
         }
       }
@@ -1995,14 +2136,6 @@ export default async function agyrsOmpExtension(pi) {
       (typeof options.getCwd === "function" ? options.getCwd() : null) ||
       pi.cwd ||
       process.cwd();
-
-    const hasExplicitSession = Boolean(options.sessionId);
-    const sessionId = hasExplicitSession
-      ? options.sessionId
-      : `ephemeral_${Date.now()}_${turnCounter}`;
-    if (hasExplicitSession) {
-      activeSessionId = sessionId;
-    }
 
     const rawTools = Array.isArray(context?.tools) ? context.tools : [];
     const rawSystemPrompt = context?.systemPrompt || null;
@@ -2032,7 +2165,6 @@ export default async function agyrsOmpExtension(pi) {
       } else {
         systemPromptPayload = rawSystemPrompt;
       }
-      sessionIpcCache.set(sessionId, { toolsSig, toolsRef: rawTools, sysSig });
     } else {
       toolsPayload = rawTools.map((t) => ({
         name: t.name,
@@ -2064,16 +2196,26 @@ export default async function agyrsOmpExtension(pi) {
       } catch {}
     }
 
-    bridge.request("start_turn", { params: turnParams }).catch((err) => {
-      if (finished) return;
-      finished = true;
-      partial.stopReason = "error";
-      partial.errorMessage = String(err?.message || err);
-      const errMsg = snapshotPartial(partial);
-      stream.push({ type: "error", reason: "error", error: errMsg });
-      stream.end(errMsg);
-      cleanup();
-    });
+    bridge
+      .request("start_turn", { params: turnParams })
+      .then(() => {
+        if (hasExplicitSession) {
+          sessionIpcCache.set(sessionId, { toolsSig, toolsRef: rawTools, sysSig });
+        }
+      })
+      .catch((err) => {
+        if (finished) return;
+        finished = true;
+        partial.stopReason = "error";
+        partial.errorMessage = String(err?.message || err);
+        const errMsg = snapshotPartial(partial);
+        stream.push({ type: "error", reason: "error", error: errMsg });
+        stream.end(errMsg);
+        cleanup();
+        if (!hasExplicitSession) {
+          bridge.notify("close_session", { sessionId });
+        }
+      });
 
     return stream;
   }
@@ -2119,24 +2261,26 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  function invalidateOmpUsageCache(ctx) {
-    try {
-      // Re-registering with a fresh `usage` object triggers OMP's
-      // `authStorage.usage.setProvider` -> `cache.invalidateForProvider(PROVIDER_ID)`
-      // so `/usage` reflects account/failover changes immediately without waiting for TTL.
-      if (registeredModels.length > 0 && typeof pi.registerProvider === "function") {
-        registerWithModels(registeredModels);
-      }
-    } catch {}
+  function invalidateOmpUsageCache(ctx, { skipReregister = false } = {}) {
+    if (!skipReregister) {
+      try {
+        // Re-registering with a fresh `usage` object triggers OMP's
+        // `authStorage.usage.setProvider` -> `cache.invalidateForProvider(PROVIDER_ID)`
+        // so `/usage` reflects account/failover changes immediately without waiting for TTL.
+        if (registeredModels.length > 0 && typeof pi.registerProvider === "function") {
+          registerWithModels(registeredModels);
+        }
+      } catch {}
+    }
     try {
       const targetCtx = ctx || latestCtx;
       targetCtx?.modelRegistry?.authStorage?.usage?.invalidate?.(PROVIDER_ID)?.catch?.(() => {});
     } catch {}
   }
 
-  function handleAuthOrPoolChanged(ctx) {
+  function handleAuthOrPoolChanged(ctx, { modelsRefreshed = false } = {}) {
     sessionIpcCache.clear();
-    invalidateOmpUsageCache(ctx);
+    invalidateOmpUsageCache(ctx, { skipReregister: modelsRefreshed });
   }
 
   // Register cached models synchronously at t=0ms; if cache is absent, probe `init` and ALWAYS
@@ -2239,13 +2383,21 @@ export default async function agyrsOmpExtension(pi) {
           if (ctx?.ui?.notify) ctx.ui.notify(msg);
           else console.error(msg);
         };
+        const commandCwd = ctx?.cwd || pi.cwd || process.cwd();
+        const runRefreshModels = async () => {
+          const mres = await bridge.request("refresh_models", { cwd: commandCwd });
+          if (Array.isArray(mres?.models) && mres.models.length > 0) {
+            registerWithModels(mres.models);
+          }
+          return mres;
+        };
         const raw = String(args || "").trim();
         const parts = raw ? raw.split(/\s+/) : ["doctor"];
         const sub = parts[0].toLowerCase();
 
         try {
           if (sub === "doctor" || sub === "status") {
-            const report = await bridge.request("doctor", { cwd: pi.cwd || process.cwd() });
+            const report = await bridge.request("doctor", { cwd: commandCwd });
             const acctEmail = report.activeAccountEmail ? ` (${report.activeAccountEmail})` : "";
             const lines = [
               `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
@@ -2265,14 +2417,8 @@ export default async function agyrsOmpExtension(pi) {
               bridge,
               ctx,
               notify,
-              onAuthChanged: () => handleAuthOrPoolChanged(ctx),
-              refreshModels: async () => {
-                const mres = await bridge.request("refresh_models", { cwd: pi.cwd || process.cwd() });
-                if (Array.isArray(mres?.models) && mres.models.length > 0) {
-                  registerWithModels(mres.models);
-                }
-                return mres;
-              },
+              onAuthChanged: (opts) => handleAuthOrPoolChanged(ctx, opts),
+              refreshModels: runRefreshModels,
             });
           } else if (sub === "update") {
             const checkOnly = parts.includes("--check") || parts.includes("check");
@@ -2292,8 +2438,10 @@ export default async function agyrsOmpExtension(pi) {
               notify(res.message || "Update completed.");
             }
           } else if (sub === "models") {
-            const res = await bridge.request("refresh_models", { cwd: pi.cwd || process.cwd() });
-            registerWithModels(res.models || []);
+            const res = await bridge.request("refresh_models", { cwd: commandCwd });
+            if (Array.isArray(res?.models) && res.models.length > 0) {
+              registerWithModels(res.models);
+            }
             notify(`Refreshed ${res.count} Antigravity ACP models (tier: ${res.tierName || "unknown"}).`);
           } else if (sub === "mode") {
             await handleAgyrsModeCommand(parts, {
@@ -2320,7 +2468,7 @@ export default async function agyrsOmpExtension(pi) {
             }
             notify("Generating image with Antigravity Nano Banana...");
             const res = await bridge.request("generate_image", {
-              params: { prompt, cwd: pi.cwd || process.cwd() },
+              params: { prompt, cwd: commandCwd },
             });
             const paths = res.savedPaths || [];
             notify(
@@ -2333,25 +2481,19 @@ export default async function agyrsOmpExtension(pi) {
               bridge,
               ctx,
               notify,
-              onAuthChanged: () => handleAuthOrPoolChanged(ctx),
-              refreshModels: async () => {
-                const mres = await bridge.request("refresh_models", { cwd: pi.cwd || process.cwd() });
-                if (Array.isArray(mres?.models) && mres.models.length > 0) {
-                  registerWithModels(mres.models);
-                }
-                return mres;
-              },
+              onAuthChanged: (opts) => handleAuthOrPoolChanged(ctx, opts),
+              refreshModels: runRefreshModels,
             });
           } else if (sub === "logout") {
             await handleAgyrsLogoutCommand(parts, {
               bridge,
               ctx,
               notify,
-              onAuthChanged: () => handleAuthOrPoolChanged(ctx),
+              onAuthChanged: (opts) => handleAuthOrPoolChanged(ctx, opts),
             });
           } else {
             notify(
-              "Commands: /agyrs doctor | /agyrs login [name|method] | /agyrs logout [name] [--keep] | /agyrs account <list|use|usage|enable|disable|failover> | /agyrs models | /agyrs mode <bridged|native-acp> [yolo|auto-edit|default] | /agyrs image <prompt> | /agyrs update [--check|--force]"
+              "Commands: /agyrs doctor | /agyrs login [name|method] | /agyrs logout [name] [--keep] | /agyrs account <list|add|use|login|logout|remove|usage|enable|disable|failover> | /agyrs models | /agyrs mode <bridged|native-acp> [yolo|auto-edit|default] | /agyrs image <prompt> | /agyrs update [--check|--force]"
             );
           }
         } catch (err) {
@@ -2361,12 +2503,13 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  const closeTrackedSession = () => {
-    if (activeSessionId) {
-      sessionIpcCache.delete(activeSessionId);
-      bridge.notify("close_session", { sessionId: activeSessionId });
-      activeSessionId = null;
+  const closeTrackedSessions = () => {
+    for (const sid of trackedSessionIds) {
+      sessionIpcCache.delete(sid);
+      bridge.notify("close_session", { sessionId: sid });
     }
+    trackedSessionIds.clear();
+    sessionIpcCache.clear();
   };
 
   let notifiedUpdate = false;
@@ -2401,13 +2544,13 @@ export default async function agyrsOmpExtension(pi) {
       latestCtx = ctx || latestCtx;
     });
     pi.on("session_switch", () => {
-      closeTrackedSession();
+      closeTrackedSessions();
     });
     pi.on("session_compact", () => {
-      closeTrackedSession();
+      closeTrackedSessions();
     });
     pi.on("session_shutdown", async () => {
-      closeTrackedSession();
+      closeTrackedSessions();
       await bridge.shutdown();
     });
   }

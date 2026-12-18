@@ -339,12 +339,42 @@ impl FailoverReason {
     }
 }
 
-/// Classify whether an ACP/API error warrants automatic failover to another account.
-///
-/// Explicitly returns `None` for user cancellations and client/input errors (e.g. context length
-/// or invalid argument) where switching accounts cannot fix the request.
-pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
-    let lower = message.to_ascii_lowercase();
+const RECENT_STDERR_MARKER: &str = "\nRecent agy stderr:\n";
+
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tlen = token.len();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + tlen;
+        let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn is_generic_transport_failure(lower: &str) -> bool {
+    [
+        "process exited",
+        "exited unexpectedly",
+        "channel dropped",
+        "stdin closed",
+        "broken pipe",
+        "unexpected eof",
+        "closed unexpectedly",
+        "terminated unexpectedly",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+        || contains_ascii_token(lower, "eof")
+}
+
+fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
     if lower.is_empty() {
         return None;
     }
@@ -371,29 +401,30 @@ pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
     }
 
     // Quota / rate-limit errors.
-    for quota_pat in [
-        "resource_exhausted",
-        "resource exhausted",
-        "429",
-        "too many requests",
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "quota exceeded",
-        "quota_exceeded",
-        "quota exhausted",
-        "weekly limit",
-        "five hour limit",
-        "5-hour limit",
-        "5 hour limit",
-        "usage limit",
-        "out of quota",
-        "limit reached",
-        "credit balance",
-    ] {
-        if lower.contains(quota_pat) {
-            return Some(FailoverReason::QuotaOrRateLimit);
-        }
+    if contains_ascii_token(lower, "429")
+        || [
+            "resource_exhausted",
+            "resource exhausted",
+            "too many requests",
+            "rate limit",
+            "rate_limit",
+            "ratelimit",
+            "quota exceeded",
+            "quota_exceeded",
+            "quota exhausted",
+            "weekly limit",
+            "five hour limit",
+            "5-hour limit",
+            "5 hour limit",
+            "usage limit",
+            "out of quota",
+            "limit reached",
+            "credit balance",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat))
+    {
+        return Some(FailoverReason::QuotaOrRateLimit);
     }
 
     // Auth / account-state failures.
@@ -442,6 +473,31 @@ pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
     None
 }
 
+/// Classify whether an ACP/API error warrants automatic failover to another account.
+///
+/// Explicitly returns `None` for user cancellations and client/input errors (e.g. context length
+/// or invalid argument) where switching accounts cannot fix the request.
+///
+/// Splits off any trailing `\nRecent agy stderr:\n` tail first so stale stderr lines never falsely
+/// trigger failover or mask a real 429/401/503 in the primary error; stderr is only inspected when
+/// the primary error is a generic process/transport failure.
+pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
+    let (primary, stderr_tail) = match message.split_once(RECENT_STDERR_MARKER) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (message, None),
+    };
+    let primary_lower = primary.to_ascii_lowercase();
+    if let Some(reason) = classify_failover_text(&primary_lower) {
+        return Some(reason);
+    }
+    if let Some(tail) = stderr_tail
+        && is_generic_transport_failure(&primary_lower)
+    {
+        return classify_failover_text(&tail.to_ascii_lowercase());
+    }
+    None
+}
+
 /// Extract a cooldown hint in seconds from error text (e.g. "retry after 45s", "in 2m", "retry-after: 120").
 pub fn parse_retry_after_secs(message: &str) -> Option<u64> {
     let lower = message.to_ascii_lowercase();
@@ -475,15 +531,16 @@ fn parse_leading_duration_secs(s: &str) -> Option<u64> {
     }
     let val: u64 = s[..i].parse().ok()?;
     let unit = s[i..].trim_start();
-    let secs = if unit.starts_with("ms") || unit.starts_with("millisecond") {
-        val.div_ceil(1000)
-    } else if unit.starts_with("min") || unit.starts_with('m') {
-        val.saturating_mul(60)
-    } else if unit.starts_with("hr") || unit.starts_with("hour") || unit.starts_with('h') {
-        val.saturating_mul(3600)
-    } else {
-        // Default seconds ("s", "sec", "seconds", or bare integer from Retry-After header)
-        val
+    let unit_word = unit
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    let secs = match unit_word {
+        "ms" | "millisecond" | "milliseconds" => val.div_ceil(1000),
+        "m" | "min" | "mins" | "minute" | "minutes" => val.saturating_mul(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" => val.saturating_mul(3600),
+        // Default seconds ("s", "sec", "seconds", bare integer, or unrelated trailing words)
+        _ => val,
     };
     Some(secs)
 }
@@ -618,9 +675,14 @@ impl AccountHealthTracker {
             return Some(healthy.id.clone());
         }
 
-        // 2. Otherwise pick the untried account whose cooldown expires soonest.
+        // 2. Otherwise pick the untried account whose cooldown expires soonest,
+        //    excluding accounts cooled down specifically for AuthFailure.
         ordered
             .into_iter()
+            .filter(|a| {
+                self.entries.get(&a.id).and_then(|e| e.last_reason)
+                    != Some(FailoverReason::AuthFailure)
+            })
             .min_by_key(|a| self.cooldown_remaining_secs(&a.id, now))
             .map(|a| a.id.clone())
     }
@@ -678,22 +740,44 @@ pub fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> Acco
 
     let mut email = None;
     let mut method = None;
-    if let Some(rest) = combined
-        .strip_prefix("Signed in as ")
-        .or_else(|| combined.strip_prefix("signed in as "))
-    {
-        let rest = rest.trim().trim_end_matches('.');
-        if let Some((left, right)) = rest.split_once('(') {
-            let e = left.trim();
-            if !e.is_empty() {
-                email = Some(e.to_string());
+    let mut found_signed_in_line = false;
+
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("signed in as ") {
+            let rest = trimmed["signed in as ".len()..]
+                .trim()
+                .trim_end_matches('.');
+            found_signed_in_line = true;
+            if let Some((left, right)) = rest.split_once('(') {
+                let e = left.trim();
+                if !e.is_empty() {
+                    email = Some(e.to_string());
+                }
+                let m = right.trim().trim_end_matches(')').trim();
+                if !m.is_empty() {
+                    method = Some(m.to_string());
+                }
+            } else if !rest.is_empty() {
+                email = Some(rest.to_string());
             }
-            let m = right.trim().trim_end_matches(')').trim();
-            if !m.is_empty() {
-                method = Some(m.to_string());
-            }
-        } else if !rest.is_empty() {
-            email = Some(rest.to_string());
+            break;
+        }
+    }
+
+    if !found_signed_in_line {
+        let lower_combined = combined.to_ascii_lowercase();
+        if lower_combined.contains("not signed in")
+            || lower_combined.contains("not logged in")
+            || lower_combined.contains("logged out")
+        {
+            return AccountAuthProbe {
+                signed_in: false,
+                email: None,
+                method: None,
+                raw_output: combined,
+            };
         }
     }
 
@@ -892,7 +976,11 @@ pub async fn run_cli_logout(cfg: &PluginConfig, account: &AccountProfile) -> Res
     let bin = cfg.resolve_agy_bin()?;
     let env = env_overrides_for_account(account)?;
     let mut cmd = Command::new(&bin);
-    cmd.arg("logout");
+    cmd.arg("logout")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -1096,5 +1184,123 @@ mod tests {
 
         // Clean up test directory if created under state_dir.
         let _ = std::fs::remove_dir_all(account_root_dir("work-env-test"));
+    }
+
+    #[test]
+    fn login_status_parser_scans_all_lines_and_detects_signed_out_on_exit_zero() {
+        let with_warnings = parse_agy_login_status(
+            "Warning: experimental flag enabled\nSigned in as alice@example.com (Google OAuth).\n",
+            "",
+            true,
+        );
+        assert!(with_warnings.signed_in);
+        assert_eq!(with_warnings.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(with_warnings.method.as_deref(), Some("Google OAuth"));
+
+        let signed_out_zero = parse_agy_login_status("Not signed in.\n", "", true);
+        assert!(!signed_out_zero.signed_in);
+        assert_eq!(signed_out_zero.email, None);
+
+        let logged_out_zero = parse_agy_login_status("Status: user is logged out", "", true);
+        assert!(!logged_out_zero.signed_in);
+
+        let not_logged_in_zero = parse_agy_login_status("You are not logged in", "", true);
+        assert!(!not_logged_in_zero.signed_in);
+    }
+
+    #[test]
+    fn failover_classifier_handles_stderr_tail_and_429_boundaries() {
+        // Stale "aborted" or "bad request" in stderr must NOT suppress a primary 429/401/503.
+        assert_eq!(
+            classify_failover_error(
+                "HTTP 429 Too Many Requests\nRecent agy stderr:\nprevious request aborted\nHTTP 400 bad request"
+            ),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        // Stale 429 in stderr must NOT trigger failover for a non-transport primary error.
+        assert_eq!(
+            classify_failover_error(
+                "Schema validation failed\nRecent agy stderr:\nHTTP 429 RESOURCE_EXHAUSTED"
+            ),
+            None
+        );
+        // Primary user abort must NOT fail over even if stderr had a 429.
+        assert_eq!(
+            classify_failover_error("Aborted\nRecent agy stderr:\nHTTP 429 RESOURCE_EXHAUSTED"),
+            None
+        );
+        // Generic transport/process failure DOES fall back to stderr.
+        assert_eq!(
+            classify_failover_error(
+                "agy acp process exited (status: 1)\nRecent agy stderr:\nYou are not logged into Antigravity."
+            ),
+            Some(FailoverReason::AuthFailure)
+        );
+        assert_eq!(
+            classify_failover_error(
+                "ACP channel dropped (unexpected EOF)\nRecent agy stderr:\nHTTP 503 Service Unavailable"
+            ),
+            Some(FailoverReason::CapacityOrOverloaded)
+        );
+
+        // 429 word/token boundary checks: must NOT match ports or line numbers.
+        assert_eq!(classify_failover_error("connect tcp 127.0.0.1:4290 failed"), None);
+        assert_eq!(classify_failover_error("parse error at line 4291"), None);
+        assert_eq!(classify_failover_error("error code 1429"), None);
+        assert_eq!(classify_failover_error("status=429"), Some(FailoverReason::QuotaOrRateLimit));
+        assert_eq!(classify_failover_error("(429)"), Some(FailoverReason::QuotaOrRateLimit));
+    }
+
+    #[test]
+    fn retry_after_parser_does_not_misparsed_m_words_as_minutes() {
+        assert_eq!(parse_retry_after_secs("wait 30 max"), Some(30));
+        assert_eq!(parse_retry_after_secs("retry after 45 more"), Some(45));
+        assert_eq!(parse_retry_after_secs("wait 20 messages"), Some(20));
+        assert_eq!(parse_retry_after_secs("retry in 2 mins"), Some(120));
+        assert_eq!(parse_retry_after_secs("retry in 2 minutes"), Some(120));
+        assert_eq!(parse_retry_after_secs("retry in 1 minute"), Some(60));
+    }
+
+    #[test]
+    fn pick_next_candidate_skips_auth_failure_cooldown_fallback() {
+        let accounts = vec![
+            AccountProfile::default_system(),
+            AccountProfile::new_isolated("bad_auth").unwrap(),
+            AccountProfile::new_isolated("rate_limited").unwrap(),
+        ];
+        let mut tracker = AccountHealthTracker::default();
+        let now = Instant::now();
+        tracker.record_failure("default", FailoverReason::QuotaOrRateLimit, "429", 300, now);
+        // bad_auth has shorter cooldown (30s) than rate_limited (300s), but it's an AuthFailure.
+        tracker.record_failure(
+            "bad_auth",
+            FailoverReason::AuthFailure,
+            "401 retry after 30s",
+            300,
+            now,
+        );
+        tracker.record_failure(
+            "rate_limited",
+            FailoverReason::QuotaOrRateLimit,
+            "429",
+            300,
+            now,
+        );
+
+        let mut tried = HashSet::from(["default".to_string()]);
+        // Must pick rate_limited, NOT bad_auth.
+        assert_eq!(
+            tracker
+                .pick_next_candidate(&accounts, "default", &tried, now)
+                .as_deref(),
+            Some("rate_limited")
+        );
+
+        // Once only bad_auth remains in AuthFailure cooldown, must return None.
+        tried.insert("rate_limited".to_string());
+        assert_eq!(
+            tracker.pick_next_candidate(&accounts, "rate_limited", &tried, now),
+            None
+        );
     }
 }

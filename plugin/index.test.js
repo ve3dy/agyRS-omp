@@ -18,9 +18,11 @@ import agyrsOmpExtension, {
   handleAgyrsLoginCommand,
   handleAgyrsLogoutCommand,
   handleAgyrsModeCommand,
+  loadCachedModelsSync,
   loadConfiguredAccountsSync,
   mapUsage,
   normalizeCachedModel,
+  resolveSidecarBinary,
   snapshotPartial,
   suggestNextAccountName,
 } from "./index.js";
@@ -92,6 +94,13 @@ test("signatures and model normalization stay deterministic", () => {
   assert.notEqual(sigA, sigC);
 
   assert.notEqual(buildSystemPromptSignature("abc"), buildSystemPromptSignature("abcd"));
+  // Same length and identical first/last 64 chars, differing only in the middle
+  const pad = "x".repeat(80);
+  const midA = `${pad}MIDDLE_A${pad}`;
+  const midB = `${pad}MIDDLE_B${pad}`;
+  assert.equal(midA.length, midB.length);
+  assert.notEqual(buildSystemPromptSignature(midA), buildSystemPromptSignature(midB));
+  assert.equal(buildSystemPromptSignature(midA), buildSystemPromptSignature(midA));
 
   const m = normalizeCachedModel({
     id: "gemini-4-neon",
@@ -286,8 +295,27 @@ test("getAgyrsArgumentCompletions completes account actions and dynamic account 
   const actions = getAgyrsArgumentCompletions("account ", opts);
   assert.deepEqual(
     actions.map((i) => i.label),
-    ["list", "use", "usage", "enable", "disable", "failover"]
+    ["list", "add", "use", "login", "logout", "remove", "usage", "enable", "disable", "failover"]
   );
+
+  // login and account login exclude disabled accounts
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("login ", opts).map((i) => i.label),
+    ["add", "default", "work", "oauth-personal", "gemini-api-key", "agent-platform"]
+  );
+  assert.deepEqual(
+    getAgyrsArgumentCompletions("account login ", opts).map((i) => i.value),
+    ["account login default", "account login work"]
+  );
+
+  // logout --keep <Tab> suggests account IDs (not --keep again)
+  const logoutAfterKeep = getAgyrsArgumentCompletions("logout --keep ", opts);
+  assert.deepEqual(
+    logoutAfterKeep.map((i) => i.value),
+    ["logout --keep default", "logout --keep work", "logout --keep backup"]
+  );
+  assert.match(logoutAfterKeep[1].description, /sign out\)$/);
+  assert.equal(getAgyrsArgumentCompletions("logout --keep work ", opts), null);
 
   // list [--usage]
   assert.deepEqual(
@@ -465,8 +493,8 @@ test("handleAgyrsLogoutCommand removes isolated accounts and signs out default",
     },
     notify: (m) => notes1.push(m),
   });
-  assert.deepEqual(calls1.map((c) => c.cmd), ["account_list", "logout", "account_remove"]);
-  assert.deepEqual(calls1[2].payload, { name: "work" });
+  assert.deepEqual(calls1.map((c) => c.cmd), ["account_list", "account_remove"]);
+  assert.deepEqual(calls1[1].payload, { name: "work" });
   assert.match(notes1.at(-1), /Signed out and removed Antigravity account 'work'/);
 
   // 2. `/agyrs logout work --keep` signs out only without removing
@@ -501,20 +529,24 @@ test("handleAgyrsLogoutCommand removes isolated accounts and signs out default",
   });
   assert.deepEqual(calls3.map((c) => c.cmd), ["account_list", "logout"]);
 
-  // 4. `/agyrs logout work` surfaces warning when remote logout fails instead of claiming full sign-out
+  // 4. `/agyrs logout work` surfaces logoutWarning returned by account_remove without redundant logout call
+  const calls4 = [];
   const notes4 = [];
   await handleAgyrsLogoutCommand(["logout", "work"], {
     bridge: {
       async request(cmd, payload) {
+        calls4.push({ cmd, payload });
         if (cmd === "account_list") return { accounts: sampleAccounts };
-        if (cmd === "logout") throw new Error("network offline");
-        if (cmd === "account_remove") return { removed: payload.name, activeAccount: "default" };
+        if (cmd === "account_remove") {
+          return { removed: payload.name, activeAccount: "default", logoutWarning: "network offline" };
+        }
         return {};
       },
     },
     ctx: null,
     notify: (m) => notes4.push(m),
   });
+  assert.deepEqual(calls4.map((c) => c.cmd), ["account_list", "account_remove"]);
   assert.match(notes4.at(-1), /remote sign-out failed \(network offline\)/);
 });
 
@@ -533,7 +565,7 @@ test("loadConfiguredAccountsSync reads config.json and registers getArgumentComp
     );
     fs.writeFileSync(
       path.join(tmpDir, "models-cache.json"),
-      JSON.stringify({ models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+      JSON.stringify({ schemaVersion: 1, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
     );
 
     const accounts = loadConfiguredAccountsSync(tmpDir);
@@ -921,4 +953,292 @@ test("handleAgyrsAccountCommand and handleAgyrsModeCommand open interactive pick
     cmd: "set_config",
     payload: { toolMode: "native-acp", permissionMode: "auto-edit" },
   });
+});
+
+test("loadCachedModelsSync validates schemaVersion === 1", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-cache-test-"));
+  try {
+    // Missing schemaVersion -> rejected
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({ models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+    );
+    assert.equal(loadCachedModelsSync(tmpDir), null);
+
+    // Wrong schemaVersion -> rejected
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({ schemaVersion: 2, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+    );
+    assert.equal(loadCachedModelsSync(tmpDir), null);
+
+    // schemaVersion === 1 -> accepted
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({ schemaVersion: 1, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+    );
+    const loaded = loadCachedModelsSync(tmpDir);
+    assert.equal(loaded?.length, 1);
+    assert.equal(loaded[0].id, "gemini-4-neon");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSidecarBinary fails clearly on invalid AGYRS_OMP_BIN and accepts executable path", () => {
+  const prevBin = process.env.AGYRS_OMP_BIN;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-bin-test-"));
+  try {
+    process.env.AGYRS_OMP_BIN = path.join(tmpDir, "does-not-exist");
+    assert.throws(() => resolveSidecarBinary(), /AGYRS_OMP_BIN is set to/);
+
+    const fakeBin = path.join(tmpDir, "agyrs-omp");
+    fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(fakeBin, 0o755);
+    process.env.AGYRS_OMP_BIN = fakeBin;
+    assert.equal(resolveSidecarBinary(), fakeBin);
+  } finally {
+    if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+    else process.env.AGYRS_OMP_BIN = prevBin;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("handleAgyrsLoginCommand separates flags from positional args and excludes disabled accounts", async () => {
+  const accounts = [
+    { id: "default", active: true, isolatedHome: false, disabled: false, email: "main@gmail.com" },
+    { id: "paused", active: false, isolatedHome: true, disabled: true, email: "paused@gmail.com" },
+  ];
+
+  // 1. `/agyrs login --no-login` creates next suggested account without launching OAuth
+  const calls1 = [];
+  await handleAgyrsLoginCommand(["login", "--no-login"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls1.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts };
+        if (cmd === "account_add") return { account: payload.name };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls1[1], {
+    cmd: "account_add",
+    payload: { name: "account-2", login: false, method: "oauth-personal" },
+  });
+
+  // 2. `/agyrs login add --no-login alice` parses flag before name
+  const calls2 = [];
+  await handleAgyrsLoginCommand(["login", "add", "--no-login", "alice"], {
+    bridge: {
+      async request(cmd, payload) {
+        calls2.push({ cmd, payload });
+        if (cmd === "account_list") return { accounts };
+        if (cmd === "account_add") return { account: payload.name };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(calls2[1], {
+    cmd: "account_add",
+    payload: { name: "alice", login: false, method: "oauth-personal" },
+  });
+
+  // 3. Interactive login picker excludes disabled accounts
+  let pickerOptions = [];
+  await handleAgyrsLoginCommand(["login"], {
+    bridge: {
+      async request(cmd) {
+        if (cmd === "account_list") return { accounts };
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(_title, options) {
+          pickerOptions = options;
+          return undefined;
+        },
+      },
+    },
+    notify: () => {},
+  });
+  assert.ok(pickerOptions.some((o) => o.includes("default")));
+  assert.ok(!pickerOptions.some((o) => o.includes("paused")));
+});
+
+test("handleAgyrsAccountCommand handles add --no-login, remove logoutWarning, failover parsing, and picker actions", async () => {
+  // 1. `/agyrs account add --no-login alice` parses --no-login before name
+  const addCalls = [];
+  await handleAgyrsAccountCommand(["account", "add", "--no-login", "alice"], {
+    bridge: {
+      async request(cmd, payload) {
+        addCalls.push({ cmd, payload });
+        return { account: payload.name };
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(addCalls[0], {
+    cmd: "account_add",
+    payload: { name: "alice", login: false, method: "oauth-personal" },
+  });
+
+  // 2. `/agyrs account add alice` calls refreshModels and notifies tier
+  let refreshed = 0;
+  let authChangedOpts = null;
+  const addNotes = [];
+  await handleAgyrsAccountCommand(["account", "add", "alice"], {
+    bridge: {
+      async request(cmd, payload) {
+        if (cmd === "account_add") return { account: payload.name, email: "alice@gmail.com" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: (m) => addNotes.push(m),
+    onAuthChanged: (opts) => {
+      authChangedOpts = opts;
+    },
+    refreshModels: async () => {
+      refreshed += 1;
+      return { models: [{ id: "gemini-4-neon" }], tierName: "Ultra" };
+    },
+  });
+  assert.equal(refreshed, 1);
+  assert.deepEqual(authChangedOpts, { modelsRefreshed: true });
+  assert.match(addNotes.at(-1), /tier: Ultra/);
+
+  // 3. `/agyrs account remove work` surfaces logoutWarning
+  const rmNotes = [];
+  await handleAgyrsAccountCommand(["account", "remove", "work"], {
+    bridge: {
+      async request() {
+        return { removed: "work", activeAccount: "default", logoutWarning: "timeout" };
+      },
+    },
+    ctx: null,
+    notify: (m) => rmNotes.push(m),
+  });
+  assert.match(rmNotes[0], /remote sign-out failed \(timeout\)/);
+
+  // 4. `/agyrs account failover 120` accepts cooldown-only syntax
+  const foCalls = [];
+  await handleAgyrsAccountCommand(["account", "failover", "120"], {
+    bridge: {
+      async request(cmd, payload) {
+        foCalls.push({ cmd, payload });
+        return { autoFailover: true, failoverCooldownSecs: 120 };
+      },
+    },
+    ctx: null,
+    notify: () => {},
+  });
+  assert.deepEqual(foCalls[0], { cmd: "account_failover", payload: { cooldownSecs: 120 } });
+
+  // 5. `/agyrs account failover` rejects out-of-range or non-numeric cooldowns
+  for (const badArgs of [
+    ["account", "failover", "on", "10"],
+    ["account", "failover", "on", "5000"],
+    ["account", "failover", "on", "abc"],
+    ["account", "failover", "10"],
+    ["account", "failover", "9999"],
+  ]) {
+    let called = false;
+    const notes = [];
+    await handleAgyrsAccountCommand(badArgs, {
+      bridge: {
+        async request() {
+          called = true;
+          return {};
+        },
+      },
+      ctx: null,
+      notify: (m) => notes.push(m),
+    });
+    assert.equal(called, false, `expected no bridge call for ${badArgs.join(" ")}`);
+    assert.match(notes[0], /between 15 and 3600/);
+  }
+
+  // 6. Bare `/agyrs account` picker includes add and remove
+  let accountPickerOpts = [];
+  await handleAgyrsAccountCommand(["account"], {
+    bridge: {
+      async request(cmd) {
+        if (cmd === "account_list") {
+          return {
+            accounts: [{ id: "default", active: true, isolatedHome: false, disabled: false }],
+            activeAccount: "default",
+            autoFailover: true,
+            failoverCooldownSecs: 300,
+          };
+        }
+        return {};
+      },
+    },
+    ctx: {
+      hasUI: true,
+      ui: {
+        async select(_title, options) {
+          accountPickerOpts = options;
+          return undefined;
+        },
+      },
+    },
+    notify: () => {},
+  });
+  assert.ok(accountPickerOpts.some((o) => /Add a new isolated account/.test(o)));
+  assert.ok(accountPickerOpts.some((o) => /Remove an isolated account/.test(o)));
+});
+
+test("streamSimple aborts immediately without spawning sidecar when options.deadline is already expired", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-deadline-test-"));
+  const prevStateDir = process.env.AGYRS_OMP_STATE_DIR;
+  const prevBin = process.env.AGYRS_OMP_BIN;
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({ schemaVersion: 1, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+    );
+    process.env.AGYRS_OMP_STATE_DIR = tmpDir;
+    // Point AGYRS_OMP_BIN at a non-existent path: if streamSimple tried to spawn or send start_turn, it would fail differently.
+    process.env.AGYRS_OMP_BIN = path.join(tmpDir, "nonexistent-bin");
+
+    let providerDef = null;
+    await agyrsOmpExtension({
+      registerProvider(_id, def) {
+        providerDef = def;
+      },
+      registerCommand() {},
+      on() {},
+    });
+
+    const stream = providerDef.streamSimple(
+      { id: "gemini-4-neon", api: "antigravity-acp-v1", provider: "antigravity-acp" },
+      { messages: [] },
+      { deadline: Date.now() - 1000 }
+    );
+    const events = [];
+    for await (const ev of stream) {
+      events.push(ev);
+    }
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "error");
+    assert.equal(events[0].reason, "aborted");
+    const result = await stream.result();
+    assert.equal(result.stopReason, "aborted");
+    assert.match(result.errorMessage, /Deadline exceeded/);
+  } finally {
+    if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
+    else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
+    if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+    else process.env.AGYRS_OMP_BIN = prevBin;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

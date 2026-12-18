@@ -92,20 +92,41 @@ pub async fn run_nano_banana(
 
     let mut errors: Vec<String> = Vec::new();
     for (idx, account) in ordered.iter().enumerate() {
-        let backend = match StdioAcpBackend::connect_for_account(
-            &cfg_norm,
-            account,
-            GuardProfile::ImageRunner,
-            Some(Arc::clone(&perm_handler)),
-        )
-        .await
-        {
+        let mut connect_cancel_rx = cancel_rx.clone();
+        let connect_res = tokio::select! {
+            biased;
+
+            _ = wait_for_cancel(&mut connect_cancel_rx) => {
+                return Err(anyhow::anyhow!("Image generation aborted"));
+            }
+
+            res = StdioAcpBackend::connect_for_account(
+                &cfg_norm,
+                account,
+                GuardProfile::ImageRunner,
+                Some(Arc::clone(&perm_handler)),
+            ) => res,
+        };
+
+        let backend = match connect_res {
             Ok(b) => b,
             Err(err) => {
+                let cancelled = cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
                 let msg = format!("{err:#}");
-                if idx + 1 < ordered.len() && classify_failover_error(&msg).is_some() {
+                if !cancelled
+                    && idx + 1 < ordered.len()
+                    && classify_failover_error(&msg).is_some()
+                {
                     errors.push(format!("{}: {msg}", account.id));
                     continue;
+                }
+                if !cancelled && !errors.is_empty() {
+                    errors.push(format!("{}: {msg}", account.id));
+                    anyhow::bail!(
+                        "All {} Antigravity accounts failed image generation: {}",
+                        errors.len(),
+                        errors.join(" | ")
+                    );
                 }
                 return Err(err);
             }
@@ -133,7 +154,7 @@ pub async fn run_nano_banana(
                     errors.push(format!("{}: {msg}", account.id));
                     continue;
                 }
-                if !errors.is_empty() {
+                if !cancelled && !errors.is_empty() {
                     errors.push(format!("{}: {msg}", account.id));
                     anyhow::bail!(
                         "All {} Antigravity accounts failed image generation: {}",
@@ -167,12 +188,26 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
     let session = backend.session_new(cwd, vec![], Some(sys_append)).await?;
     let sid = session.session_id.clone();
 
-    let _ = backend
+    if let Err(err) = backend
         .session_set_config_option(&sid, "model", &config.image_model)
-        .await;
-    let _ = backend
+        .await
+    {
+        tracing::warn!(
+            session_id = %sid,
+            model = %config.image_model,
+            "failed to set image session model option: {err:#}"
+        );
+    }
+    if let Err(err) = backend
         .session_set_config_option(&sid, "thought_level", &config.image_effort)
-        .await;
+        .await
+    {
+        tracing::warn!(
+            session_id = %sid,
+            thought_level = %config.image_effort,
+            "failed to set image session thought_level option: {err:#}"
+        );
+    }
 
     let mut brief = format!(
         "Generate an image using the `image-generator` subagent (Nano Banana).\n\nPrompt:\n{}",
@@ -204,22 +239,7 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
         tokio::select! {
             biased;
 
-            _ = async {
-                match cancel_rx.as_mut() {
-                    Some(rx) => {
-                        if *rx.borrow() {
-                            return;
-                        }
-                        while rx.changed().await.is_ok() {
-                            if *rx.borrow() {
-                                return;
-                            }
-                        }
-                        std::future::pending::<()>().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            _ = wait_for_cancel(&mut cancel_rx) => {
                 let _ = backend.session_cancel(&sid);
                 break Err(anyhow::anyhow!("Image generation aborted"));
             }
@@ -306,6 +326,23 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
         raw_text: message_text.trim().to_string(),
         images: inline_images,
     })
+}
+
+async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    match cancel_rx.as_mut() {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 fn same_existing_file(a: &Path, b: &Path) -> bool {
@@ -454,5 +491,29 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0], p1);
         assert_eq!(found[1], p2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_cancel_resolves_immediately_and_on_signal() {
+        let (tx, rx) = watch::channel(true);
+        let mut opt = Some(rx);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            wait_for_cancel(&mut opt),
+        )
+        .await
+        .expect("already-cancelled receiver should resolve immediately");
+        drop(tx);
+
+        let (tx2, rx2) = watch::channel(false);
+        let mut opt2 = Some(rx2);
+        let waiter = tokio::spawn(async move {
+            wait_for_cancel(&mut opt2).await;
+        });
+        tx2.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
+            .await
+            .expect("signalled receiver should resolve")
+            .unwrap();
     }
 }
