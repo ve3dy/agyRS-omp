@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.4] - 2026-12-18
+
+### What's New
+- **Pulsing image generation indicator:** `/agyrs image` now shows a live pulsing indicator above the OMP composer (`○ ◎ ◉ ● ◉ ◎`) with the prompt preview and elapsed timer while Nano Banana generates, clearing cleanly on completion or error. `antigravity_generate_image` tool calls also display the pulsing status during execution.
+- **Inline picture previews in OMP:** Generated images from both `/agyrs image` and `antigravity_generate_image` now render directly inline inside OMP via `@oh-my-pi/pi-tui` `<image>` nodes and native blobs (Kitty / iTerm2 / Sixel / Tern) alongside the saved file path, with pure-JS PNG/JPEG/GIF/WebP dimension detection and clean text fallback on non-graphics terminals. `/agyrs image` results are excluded from LLM context (`excludeFromContext: true`).
+
 ## [0.1.3] - 2026-12-18
 
 ### Fixes
