@@ -596,16 +596,25 @@ export async function handleAgyrsLogoutCommand(parts, { bridge, ctx, notify, onA
       : Boolean(id && id.toLowerCase() !== "default");
 
     if (isIsolated && !keep) {
+      let logoutWarning = null;
       try {
         await bridge.request("logout", { account: id });
-      } catch {
-        // Account may already be signed out or have no stored token; still remove its isolated profile.
+      } catch (err) {
+        // Account may already be signed out or offline; still remove its isolated profile,
+        // but surface the warning instead of falsely claiming remote sign-out succeeded.
+        logoutWarning = err?.message || String(err);
       }
       const res = await bridge.request("account_remove", { name: id });
       onAuthChanged?.();
-      notify(
-        `Signed out and removed Antigravity account '${res.removed}'. Active account: ${res.activeAccount}`
-      );
+      if (logoutWarning) {
+        notify(
+          `Removed Antigravity account '${res.removed}', but remote sign-out failed (${logoutWarning}). Active account: ${res.activeAccount}`
+        );
+      } else {
+        notify(
+          `Signed out and removed Antigravity account '${res.removed}'. Active account: ${res.activeAccount}`
+        );
+      }
       return;
     }
 

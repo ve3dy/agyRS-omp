@@ -168,12 +168,128 @@ pub fn update_check_path() -> PathBuf {
     state_dir().join("update-check.json")
 }
 
+const ISOLATED_TOKEN_FILES: &[&str] = &[
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token-unified-session",
+    "cache/onboarding.json",
+];
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Validate an `--app_data_dir` directory name as a single safe path component (no separators,
+/// traversal, control chars, or Windows reserved device names).
+pub fn validate_app_data_dir_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("app_data_dir cannot be empty");
+    }
+    if trimmed.len() > 64 {
+        anyhow::bail!("app_data_dir '{trimmed}' is too long (maximum 64 characters)");
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        anyhow::bail!("Invalid app_data_dir '{trimmed}': cannot start/end with '.' or contain '..'");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        anyhow::bail!(
+            "Invalid app_data_dir '{trimmed}': only ASCII letters, digits, '.', '-' and '_' are allowed"
+        );
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+        anyhow::bail!("Invalid app_data_dir '{trimmed}': reserved device name");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve and validate `app_data_dir`, falling back to `DEFAULT_APP_DATA_DIR` when unset/blank.
+pub fn resolve_safe_app_data_dir(app_data_dir: Option<&str>) -> Result<String> {
+    match app_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_app_data_dir_name(raw),
+        None => Ok(DEFAULT_APP_DATA_DIR.to_string()),
+    }
+}
+
+/// Create `path` (and any missing parents) with owner-only permissions (`0o700` on Unix),
+/// propagating permission errors instead of ignoring them.
+pub fn create_private_dir_all(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(path)
+            .with_context(|| format!("failed to create private dir {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to set 0700 permissions on {}", path.display()))?;
+
+        // Tighten any intermediate directories created under `state_dir()` so ancestors are 0700 too.
+        let root = state_dir();
+        if path.starts_with(&root) {
+            let mut cur = path;
+            while cur != root {
+                if let Some(parent) = cur.parent() {
+                    if parent.starts_with(&root) {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+            .with_context(|| format!("failed to create private dir {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Copy a sensitive file while enforcing owner-only (`0o600` on Unix) permissions on the destination.
+fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let bytes = std::fs::read(src)
+        .with_context(|| format!("failed to read sensitive file {}", src.display()))?;
+    write_private_file_atomic(dst, &bytes)
+}
+
 /// Atomically write a file by writing to a sibling temp file and renaming into place,
 /// preventing corruption when multiple OMP sessions run concurrently.
 pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_with_mode(path, bytes, false)
+}
+
+/// Atomically write a sensitive file with owner-only permissions (`0o600` on Unix) at creation time.
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_with_mode(path, bytes, true)
+}
+
+fn write_file_atomic_with_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        if private {
+            create_private_dir_all(parent)?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        }
     }
     let tmp_name = format!(
         ".{}.{}.tmp",
@@ -183,13 +299,87 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        if let Err(err) = f.write_all(bytes) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("failed to write temp file {}", tmp_path.display()));
+        }
+    }
+
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| format!("failed to rename into {}", path.display()));
     }
     Ok(())
+}
+
+/// Acquire a short-lived advisory lockfile around `config.json` read-modify-write cycles so
+/// concurrent CLI and OMP sidecar writes cannot clobber each other's account changes.
+struct ConfigFileLock {
+    path: PathBuf,
+}
+
+impl ConfigFileLock {
+    fn acquire() -> Result<Self> {
+        let dir = state_dir();
+        create_private_dir_all(&dir)?;
+        let lock_path = dir.join(".config.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+
+        loop {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(_) => return Ok(Self { path: lock_path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Recover stale lock files left by a crashed process (>15s old).
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default()
+                            > std::time::Duration::from_secs(15)
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        // Last-resort stale override rather than deadlocking user config saves.
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to acquire config lock {}", lock_path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -222,15 +412,13 @@ pub fn ensure_isolated_gemini_dir_for_account(
         state_dir().join(subdir)
     };
     let config_dir = root.join("config");
-    std::fs::create_dir_all(&config_dir)
+    create_private_dir_all(&root)?;
+    create_private_dir_all(&config_dir)
         .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
 
     if account.isolated_home {
-        let app_dir_name = app_data_dir
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_APP_DATA_DIR);
-        link_isolated_app_data_dir(&root, &account.id, app_dir_name)?;
+        let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
+        link_isolated_app_data_dir(&root, &account.id, &app_dir_name)?;
     }
 
     let hooks_path = config_dir.join("hooks.json");
@@ -270,7 +458,7 @@ pub fn ensure_isolated_gemini_dir_for_account(
                 .map(|existing| existing != body)
                 .unwrap_or(true);
             if needs_write {
-                write_file_atomic(&hooks_path, body.as_bytes()).with_context(|| {
+                write_private_file_atomic(&hooks_path, body.as_bytes()).with_context(|| {
                     format!("failed to write PreToolUse hooks at {}", hooks_path.display())
                 })?;
             }
@@ -280,28 +468,86 @@ pub fn ensure_isolated_gemini_dir_for_account(
     Ok(root)
 }
 
+/// Synchronize OAuth token files from `home_app_data` into `profile_app_data` (used on non-Unix
+/// targets where symlinks may require elevated privileges). Crucially mirrors deletions: when a
+/// token file is absent from `home_app_data` (e.g. after logout), any stale copy in
+/// `profile_app_data` is deleted so logged-out credentials can never survive or resurrect.
+#[cfg(any(not(unix), test))]
+pub fn sync_isolated_token_files(home_app_data: &Path, profile_app_data: &Path) -> Result<()> {
+    create_private_dir_all(profile_app_data)?;
+    for rel_file in ISOLATED_TOKEN_FILES {
+        let src = home_app_data.join(rel_file);
+        let dst = profile_app_data.join(rel_file);
+        if src.is_file() {
+            copy_private_file(&src, &dst)?;
+        } else if dst.exists() || dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+    Ok(())
+}
+
+/// Purge all OAuth token/session files for an isolated account across its `home` directory AND all
+/// profile `--gemini-dir` directories (`bridged`, `native`, `image`), ensuring logout/removal never
+/// leaves stale credential copies behind on any platform (especially Windows).
+pub fn purge_isolated_account_tokens(account_id: &str, app_data_dir: Option<&str>) -> Result<()> {
+    let norm = validate_account_id(account_id)?;
+    let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
+    let mut dirs_to_clean = vec![
+        account_home_dir(&norm).join(".gemini").join(&app_dir_name),
+        account_root_dir(&norm)
+            .join("agy-gemini-bridged")
+            .join(&app_dir_name),
+        account_root_dir(&norm)
+            .join("agy-gemini-native")
+            .join(&app_dir_name),
+        account_root_dir(&norm)
+            .join("agy-gemini-image")
+            .join(&app_dir_name),
+    ];
+    dirs_to_clean.dedup();
+
+    for dir in dirs_to_clean {
+        if !dir.is_dir() {
+            continue;
+        }
+        for rel_file in ISOLATED_TOKEN_FILES {
+            let target = dir.join(rel_file);
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && !meta.is_dir()
+            {
+                std::fs::remove_file(&target).with_context(|| {
+                    format!("failed to remove token file {}", target.display())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn link_isolated_app_data_dir(
     gemini_dir: &Path,
     account_id: &str,
     app_dir_name: &str,
 ) -> Result<()> {
-    let home_app_data = account_home_dir(account_id)
-        .join(".gemini")
-        .join(app_dir_name);
-    std::fs::create_dir_all(&home_app_data).with_context(|| {
+    let app_dir_name = validate_app_data_dir_name(app_dir_name)?;
+    let account_home = account_home_dir(account_id);
+    create_private_dir_all(&account_home)?;
+    let home_app_data = account_home.join(".gemini").join(&app_dir_name);
+    create_private_dir_all(&home_app_data).with_context(|| {
         format!(
             "failed to create isolated home app data dir {}",
             home_app_data.display()
         )
     })?;
-    let profile_app_data = gemini_dir.join(app_dir_name);
+    let profile_app_data = gemini_dir.join(&app_dir_name);
 
     #[cfg(unix)]
     {
         let rel_target = PathBuf::from("..")
             .join("home")
             .join(".gemini")
-            .join(app_dir_name);
+            .join(&app_dir_name);
         if let Ok(meta) = std::fs::symlink_metadata(&profile_app_data) {
             if meta.file_type().is_symlink() {
                 if std::fs::read_link(&profile_app_data).ok().as_deref() == Some(rel_target.as_path())
@@ -318,7 +564,7 @@ fn link_isolated_app_data_dir(
                     let src = profile_app_data.join(rel_file);
                     let dst = home_app_data.join(rel_file);
                     if src.is_file() && !dst.exists() {
-                        let _ = std::fs::copy(&src, &dst);
+                        let _ = copy_private_file(&src, &dst);
                     }
                 }
                 let _ = std::fs::remove_dir_all(&profile_app_data);
@@ -337,21 +583,7 @@ fn link_isolated_app_data_dir(
 
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(&profile_app_data)?;
-        for rel_file in [
-            "antigravity-oauth-token-unified",
-            "antigravity-oauth-token-unified-session",
-            "cache/onboarding.json",
-        ] {
-            let src = home_app_data.join(rel_file);
-            let dst = profile_app_data.join(rel_file);
-            if src.is_file() {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::copy(&src, &dst);
-            }
-        }
+        sync_isolated_token_files(&home_app_data, &profile_app_data)?;
     }
 
     Ok(())
@@ -588,11 +820,34 @@ impl PluginConfig {
     }
 
     pub fn save(&self) -> Result<()> {
+        let _lock = ConfigFileLock::acquire()?;
         let path = config_path();
         let body = serde_json::to_string_pretty(self)?;
-        write_file_atomic(&path, body.as_bytes())
+        write_private_file_atomic(&path, body.as_bytes())
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())
+    }
+
+    /// Reload `config.json` from disk under an advisory file lock, apply `mutate`, persist
+    /// atomically with `0o600` permissions, and update `self` with the latest merged state so
+    /// concurrent CLI / OMP processes never silently overwrite each other's account changes.
+    pub fn update_on_disk<T, F>(&mut self, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut PluginConfig) -> Result<T>,
+    {
+        let _lock = ConfigFileLock::acquire()?;
+        let path = config_path();
+        let mut disk_cfg = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<PluginConfig>(&raw).unwrap_or_else(|_| self.clone()),
+            Err(_) => self.clone(),
+        };
+        disk_cfg.normalize_accounts();
+        let result = mutate(&mut disk_cfg)?;
+        let body = serde_json::to_string_pretty(&disk_cfg)?;
+        write_private_file_atomic(&path, body.as_bytes())
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        *self = disk_cfg;
+        Ok(result)
     }
 
     pub fn resolve_agy_bin(&self) -> Result<PathBuf> {
@@ -637,9 +892,12 @@ impl PluginConfig {
             return false;
         }
         match profile {
-            // In bridged mode, OMP handles all tool approvals while PreToolUse hook-guard blocks
-            // native Antigravity tools, so skipping ACP permission prompts avoids extra RPC hops.
-            GuardProfile::Bridged | GuardProfile::ImageRunner => true,
+            // In bridged mode, only skip ACP permission prompts when `isolate_gemini_dir` is
+            // enabled so our PreToolUse hook-guard is guaranteed to block native tools.
+            GuardProfile::Bridged => self.isolate_gemini_dir,
+            // ImageRunner enforces its reference-image `read_file` allowlist through ACP
+            // `session/request_permission` (`force_ask`), so never bypass permission callbacks.
+            GuardProfile::ImageRunner => false,
             // In native-acp mode, honor explicit non-yolo permission_mode if the user asked for prompts.
             GuardProfile::NativeAcp => self.permission_mode == PermissionMode::Yolo,
         }
@@ -690,7 +948,7 @@ impl ModelsCache {
 
     pub fn save(&self) -> Result<()> {
         let body = serde_json::to_string_pretty(self)?;
-        write_file_atomic(&models_cache_path(), body.as_bytes())?;
+        write_private_file_atomic(&models_cache_path(), body.as_bytes())?;
         Ok(())
     }
 }
@@ -1080,5 +1338,62 @@ mod tests {
         cfg.active_account = "backup".to_string();
         cfg.normalize_accounts();
         assert_eq!(cfg.active_account, "default");
+    }
+
+    #[test]
+    fn app_data_dir_validation_blocks_traversal_and_reserved_names() {
+        assert_eq!(
+            validate_app_data_dir_name("antigravity-cli").unwrap(),
+            "antigravity-cli"
+        );
+        assert!(validate_app_data_dir_name("").is_err());
+        assert!(validate_app_data_dir_name("../escape").is_err());
+        assert!(validate_app_data_dir_name("foo/bar").is_err());
+        assert!(validate_app_data_dir_name("foo\\bar").is_err());
+        assert!(validate_app_data_dir_name(".hidden").is_err());
+        assert!(validate_app_data_dir_name("con").is_err());
+        assert!(validate_app_data_dir_name("nul.cfg").is_err());
+    }
+
+    #[test]
+    fn sync_isolated_token_files_mirrors_deletions_after_logout() {
+        let base = std::env::temp_dir().join(format!("agyrs-sync-test-{}", uuid::Uuid::new_v4()));
+        let home_app = base.join("home_app");
+        let prof_app = base.join("prof_app");
+        create_private_dir_all(&home_app).unwrap();
+        let tok_src = home_app.join("antigravity-oauth-token-unified");
+        let tok_dst = prof_app.join("antigravity-oauth-token-unified");
+        write_private_file_atomic(&tok_src, b"dummy-token").unwrap();
+
+        // Sync copies token into profile directory.
+        sync_isolated_token_files(&home_app, &prof_app).unwrap();
+        assert_eq!(std::fs::read(&tok_dst).unwrap(), b"dummy-token");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&home_app).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&tok_dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // After logout deletes home token, sync must delete the stale profile copy too.
+        std::fs::remove_file(&tok_src).unwrap();
+        sync_isolated_token_files(&home_app, &prof_app).unwrap();
+        assert!(!tok_dst.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_skip_agy_permissions_never_bypasses_image_runner_or_unisolated_bridged() {
+        let mut cfg = PluginConfig::default();
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::Bridged));
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
+
+        cfg.isolate_gemini_dir = false;
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::Bridged));
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
     }
 }

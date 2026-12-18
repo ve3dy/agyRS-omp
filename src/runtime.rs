@@ -2,13 +2,14 @@ use crate::accounts::{
     AccountHealthTracker, FailoverReason, account_root_dir, accounts_root_dir,
     classify_failover_error, derive_account_id_from_email, ensure_account_home_dir,
     probe_account_status, probe_account_usage, run_browser_oauth_login,
-    run_browser_oauth_login_in_home, run_cli_logout, validate_account_id,
+    run_browser_oauth_login_in_home, run_cli_logout, sweep_stale_pending_account_dirs,
+    validate_account_id,
 };
 use crate::acp::client::{AcpBackend, PermissionHandler, PromptStream, StdioAcpBackend, discover_models};
 use crate::acp::protocol::{AcpUsage, McpHttpServer, PermissionOutcome, SessionUpdateEvent};
 use crate::config::{
     DiscoveredModel, ModelsCache, PermissionMode, PluginConfig, ToolMode, default_fallback_models,
-    resolve_effort, to_omp_model_json,
+    purge_isolated_account_tokens, resolve_effort, to_omp_model_json,
 };
 use crate::mcp::bridge::{
     EmittedToolCall, OmpToolDef, SessionBridge, fingerprint_tools, omp_tool_result_to_mcp,
@@ -235,7 +236,7 @@ pub struct Runtime {
     active_turns: Mutex<HashMap<String, watch::Sender<bool>>>,
     models_cache: RwLock<Vec<DiscoveredModel>>,
     account_health: Mutex<AccountHealthTracker>,
-    failover_lock: Mutex<()>,
+    account_op_lock: Mutex<()>,
     persist_config: bool,
     use_cli_oauth_login: bool,
     permission_broker: Arc<HostPermissionBroker>,
@@ -274,6 +275,9 @@ impl Runtime {
         use_cli_oauth_login: bool,
     ) -> Result<Arc<Self>> {
         config.normalize_accounts();
+        if persist_config {
+            sweep_stale_pending_account_dirs();
+        }
         let mcp_server = Arc::new(LoopbackMcpServer::start(config.tool_call_timeout_secs).await?);
         let initial_models = ModelsCache::load()
             .map(|c| c.models)
@@ -292,7 +296,7 @@ impl Runtime {
             active_turns: Mutex::new(HashMap::new()),
             models_cache: RwLock::new(initial_models),
             account_health: Mutex::new(AccountHealthTracker::default()),
-            failover_lock: Mutex::new(()),
+            account_op_lock: Mutex::new(()),
             persist_config,
             use_cli_oauth_login,
             permission_broker,
@@ -305,6 +309,18 @@ impl Runtime {
             cfg.save()?;
         }
         Ok(())
+    }
+
+    async fn mutate_config<T, F>(&self, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut PluginConfig) -> Result<T>,
+    {
+        let mut cfg = self.config.write().await;
+        if self.persist_config {
+            cfg.update_on_disk(mutate)
+        } else {
+            mutate(&mut cfg)
+        }
     }
 
     pub async fn config_snapshot(&self) -> PluginConfig {
@@ -742,41 +758,67 @@ impl Runtime {
             };
 
             let (profile, prev_active) = {
+                let _op_guard = self.account_op_lock.lock().await;
                 let mut cfg = self.config.write().await;
-                let existing_ids: HashSet<String> =
-                    cfg.accounts.iter().map(|a| a.id.clone()).collect();
-                let final_id = match validated_explicit {
-                    Some(id) => id,
-                    None => derive_account_id_from_email(probe.email.as_deref(), &existing_ids),
-                };
+                let apply_add = |target_cfg: &mut PluginConfig| -> Result<(crate::accounts::AccountProfile, String)> {
+                    let existing_ids: HashSet<String> =
+                        target_cfg.accounts.iter().map(|a| a.id.clone()).collect();
+                    let final_id = match validated_explicit.as_ref() {
+                        Some(id) => {
+                            // Re-check duplicates under the write lock BEFORE touching final_root
+                            // on disk so a concurrent add can never overwrite an existing account.
+                            if existing_ids.contains(id) {
+                                anyhow::bail!("Account '{id}' already exists");
+                            }
+                            id.clone()
+                        }
+                        None => derive_account_id_from_email(probe.email.as_deref(), &existing_ids),
+                    };
 
-                if self.persist_config {
-                    let final_root = account_root_dir(&final_id);
-                    if final_root.exists() {
-                        let _ = std::fs::remove_dir_all(&final_root);
+                    let prev = target_cfg.active_account.clone();
+                    let mut profile = target_cfg.add_account(&final_id)?;
+                    if probe.email.is_some() {
+                        target_cfg.update_account_metadata(&profile.id, probe.email.clone(), None);
+                        profile.email = probe.email.clone();
                     }
-                    if let Err(err) = std::fs::rename(&staging_root, &final_root) {
-                        let _ = std::fs::remove_dir_all(&staging_root);
-                        return Err(err).with_context(|| {
+                    target_cfg.set_active_account(&profile.id)?;
+
+                    if self.persist_config {
+                        let final_root = account_root_dir(&final_id);
+                        // Safe to clean stale unowned directory only after confirming `final_id`
+                        // is NOT registered in `accounts`.
+                        if final_root.exists() {
+                            std::fs::remove_dir_all(&final_root).with_context(|| {
+                                format!(
+                                    "failed to clear stale unowned directory {}",
+                                    final_root.display()
+                                )
+                            })?;
+                        }
+                        std::fs::rename(&staging_root, &final_root).with_context(|| {
                             format!(
                                 "failed to move authenticated account dir to {}",
                                 final_root.display()
                             )
-                        });
+                        })?;
+                    } else {
+                        let _ = std::fs::remove_dir_all(&staging_root);
                     }
-                } else {
-                    let _ = std::fs::remove_dir_all(&staging_root);
-                }
+                    Ok((profile, prev))
+                };
 
-                let prev = cfg.active_account.clone();
-                let mut profile = cfg.add_account(&final_id)?;
-                if probe.email.is_some() {
-                    cfg.update_account_metadata(&profile.id, probe.email.clone(), None);
-                    profile.email = probe.email.clone();
+                let res = if self.persist_config {
+                    cfg.update_on_disk(apply_add)
+                } else {
+                    apply_add(&mut cfg)
+                };
+                match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&staging_root);
+                        return Err(err);
+                    }
                 }
-                cfg.set_active_account(&profile.id)?;
-                self.save_config_if_enabled(&cfg)?;
-                (profile, prev)
             };
 
             self.account_health.lock().await.clear(&profile.id);
@@ -801,27 +843,37 @@ impl Runtime {
             }));
         }
 
-        let (profile, prev_active) = {
-            let mut cfg = self.config.write().await;
-            let prev = cfg.active_account.clone();
-            let chosen_id = match explicit_id {
-                Some(id) => id.to_string(),
-                None => {
-                    let existing_ids: HashSet<String> =
-                        cfg.accounts.iter().map(|a| a.id.clone()).collect();
-                    derive_account_id_from_email(None, &existing_ids)
+        let _op_guard = self.account_op_lock.lock().await;
+        let (profile, prev_active) = self
+            .mutate_config(|cfg| {
+                let prev = cfg.active_account.clone();
+                let chosen_id = match explicit_id {
+                    Some(id) => id.to_string(),
+                    None => {
+                        let existing_ids: HashSet<String> =
+                            cfg.accounts.iter().map(|a| a.id.clone()).collect();
+                        derive_account_id_from_email(None, &existing_ids)
+                    }
+                };
+                let profile = cfg.add_account(&chosen_id)?;
+                if self.persist_config {
+                    let root = account_root_dir(&profile.id);
+                    if root.exists() {
+                        std::fs::remove_dir_all(&root).with_context(|| {
+                            format!(
+                                "failed to clear leftover directory {} before creating new account",
+                                root.display()
+                            )
+                        })?;
+                    }
+                    ensure_account_home_dir(&profile.id)?;
                 }
-            };
-            let profile = cfg.add_account(&chosen_id)?;
-            if self.persist_config {
-                ensure_account_home_dir(&profile.id)?;
-            }
-            if login_method.is_some() {
-                cfg.set_active_account(&profile.id)?;
-            }
-            self.save_config_if_enabled(&cfg)?;
-            (profile, prev)
-        };
+                if login_method.is_some() {
+                    cfg.set_active_account(&profile.id)?;
+                }
+                Ok((profile, prev))
+            })
+            .await?;
 
         if let Some(method) = login_method {
             if prev_active != profile.id {
@@ -834,19 +886,20 @@ impl Runtime {
                     None,
                 );
             }
-            let auth_res = match self.login_account(Some(&profile.id), method).await {
+            let auth_res = match self.login_account_locked(Some(&profile.id), method).await {
                 Ok(res) => res,
                 Err(err) => {
                     // Roll back completely: remove the unauthenticated profile, restore active_account,
                     // and delete its isolated directory so failed logins never leave empty slots.
-                    {
-                        let mut cfg = self.config.write().await;
-                        let _ = cfg.remove_account(&profile.id);
-                        if prev_active != profile.id {
-                            let _ = cfg.set_active_account(&prev_active);
-                        }
-                        let _ = self.save_config_if_enabled(&cfg);
-                    }
+                    let _ = self
+                        .mutate_config(|cfg| {
+                            let _ = cfg.remove_account(&profile.id);
+                            if prev_active != profile.id {
+                                let _ = cfg.set_active_account(&prev_active);
+                            }
+                            Ok(())
+                        })
+                        .await;
                     self.account_health.lock().await.clear(&profile.id);
                     if self.persist_config && profile.isolated_home {
                         let dir = account_root_dir(&profile.id);
@@ -886,13 +939,18 @@ impl Runtime {
     }
 
     pub async fn switch_account(&self, raw_id: &str) -> Result<Value> {
-        let (from, target) = {
-            let mut cfg = self.config.write().await;
-            let prev = cfg.active_account.clone();
-            let target = cfg.set_active_account(raw_id)?;
-            self.save_config_if_enabled(&cfg)?;
-            (prev, target)
-        };
+        let _op_guard = self.account_op_lock.lock().await;
+        self.switch_account_locked(raw_id).await
+    }
+
+    async fn switch_account_locked(&self, raw_id: &str) -> Result<Value> {
+        let (from, target) = self
+            .mutate_config(|cfg| {
+                let prev = cfg.active_account.clone();
+                let target = cfg.set_active_account(raw_id)?;
+                Ok((prev, target))
+            })
+            .await?;
 
         self.account_health.lock().await.clear(&target.id);
         let changed = from != target.id;
@@ -911,44 +969,85 @@ impl Runtime {
     }
 
     pub async fn remove_account(&self, raw_id: &str) -> Result<Value> {
-        let (removed, prev_active, new_active) = {
-            let mut cfg = self.config.write().await;
-            let prev = cfg.active_account.clone();
-            let removed = cfg.remove_account(raw_id)?;
-            let next = cfg.active_account.clone();
-            self.save_config_if_enabled(&cfg)?;
-            (removed, prev, next)
+        let _op_guard = self.account_op_lock.lock().await;
+        let (target, was_active, cfg_snap) = {
+            let cfg = self.config.read().await;
+            let norm = validate_account_id(raw_id)?;
+            if norm == crate::accounts::DEFAULT_ACCOUNT_ID {
+                anyhow::bail!(
+                    "Cannot remove the built-in '{}' account. You can disable it instead.",
+                    crate::accounts::DEFAULT_ACCOUNT_ID
+                );
+            }
+            let target = cfg
+                .find_account(&norm)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?;
+            if cfg.accounts.len() <= 1 {
+                anyhow::bail!("Cannot remove the last remaining account");
+            }
+            let was_active = cfg.active_account == target.id;
+            (target, was_active, cfg.clone())
         };
 
-        self.account_health.lock().await.clear(&removed.id);
-        if prev_active == removed.id {
+        // Shut down the active ACP process BEFORE deleting the isolated directory so open file
+        // handles (especially on Windows) do not cause credential cleanup to fail.
+        if was_active {
             self.reset_acp_backend().await;
-            self.emit_account_switched(&prev_active, &new_active, "account removed", false, None);
         }
 
         // Only delete the isolated directory when `isolated_home == true` (NEVER touch real $HOME).
-        if self.persist_config && removed.isolated_home {
-            let dir = account_root_dir(&removed.id);
+        let mut logout_warning: Option<String> = None;
+        if self.persist_config && target.isolated_home {
+            if let Err(err) = run_cli_logout(&cfg_snap, &target).await {
+                logout_warning = Some(format!("{err:#}"));
+            }
+            purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
+            let dir = account_root_dir(&target.id);
             if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::remove_dir_all(&dir).with_context(|| {
+                    format!(
+                        "failed to remove isolated account directory {}",
+                        dir.display()
+                    )
+                })?;
             }
         }
 
-        Ok(json!({
+        let (removed, prev_active, new_active) = self
+            .mutate_config(|cfg| {
+                let prev = cfg.active_account.clone();
+                let removed = cfg.remove_account(&target.id)?;
+                let next = cfg.active_account.clone();
+                Ok((removed, prev, next))
+            })
+            .await?;
+
+        self.account_health.lock().await.clear(&removed.id);
+        if prev_active == removed.id {
+            self.emit_account_switched(&prev_active, &new_active, "account removed", false, None);
+        }
+
+        let mut resp = json!({
             "removed": removed.id,
             "activeAccount": new_active,
-        }))
+        });
+        if let Some(warn_msg) = logout_warning {
+            resp["logoutWarning"] = json!(warn_msg);
+        }
+        Ok(resp)
     }
 
     pub async fn set_account_enabled(&self, raw_id: &str, enabled: bool) -> Result<Value> {
-        let (acct, prev_active, new_active) = {
-            let mut cfg = self.config.write().await;
-            let prev = cfg.active_account.clone();
-            let acct = cfg.set_account_disabled(raw_id, !enabled)?;
-            let next = cfg.active_account.clone();
-            self.save_config_if_enabled(&cfg)?;
-            (acct, prev, next)
-        };
+        let _op_guard = self.account_op_lock.lock().await;
+        let (acct, prev_active, new_active) = self
+            .mutate_config(|cfg| {
+                let prev = cfg.active_account.clone();
+                let acct = cfg.set_account_disabled(raw_id, !enabled)?;
+                let next = cfg.active_account.clone();
+                Ok((acct, prev, next))
+            })
+            .await?;
 
         if enabled {
             self.account_health.lock().await.clear(&acct.id);
@@ -970,17 +1069,18 @@ impl Runtime {
         enabled: Option<bool>,
         cooldown_secs: Option<u64>,
     ) -> Result<Value> {
-        let (auto_failover, failover_cooldown_secs) = {
-            let mut cfg = self.config.write().await;
-            if let Some(en) = enabled {
-                cfg.auto_failover = en;
-            }
-            if let Some(secs) = cooldown_secs {
-                cfg.failover_cooldown_secs = secs.clamp(15, 3600);
-            }
-            self.save_config_if_enabled(&cfg)?;
-            (cfg.auto_failover, cfg.failover_cooldown_secs)
-        };
+        let _op_guard = self.account_op_lock.lock().await;
+        let (auto_failover, failover_cooldown_secs) = self
+            .mutate_config(|cfg| {
+                if let Some(en) = enabled {
+                    cfg.auto_failover = en;
+                }
+                if let Some(secs) = cooldown_secs {
+                    cfg.failover_cooldown_secs = secs.clamp(15, 3600);
+                }
+                Ok((cfg.auto_failover, cfg.failover_cooldown_secs))
+            })
+            .await?;
         Ok(json!({
             "autoFailover": auto_failover,
             "failoverCooldownSecs": failover_cooldown_secs,
@@ -991,7 +1091,7 @@ impl Runtime {
         // Use direct `agy login` for Google OAuth (`oauth-personal`) so sign-in opens Google OAuth
         // directly in the browser instead of ACP's embedded `/onboarding` SPA.
         if self.use_cli_oauth_login && method == "oauth-personal" {
-            let (target, prev_active, agy_bin) = {
+            let (target, agy_bin) = {
                 let cfg = self.config.read().await;
                 let target = match raw_id {
                     Some(id) => {
@@ -1009,28 +1109,35 @@ impl Runtime {
                         target.id
                     );
                 }
-                (target, cfg.active_account.clone(), cfg.resolve_agy_bin()?)
+                (target, cfg.resolve_agy_bin()?)
             };
 
             let probe = run_browser_oauth_login(&agy_bin, &target).await?;
+
+            let _op_guard = self.account_op_lock.lock().await;
             self.account_health.lock().await.clear(&target.id);
 
-            {
-                let mut cfg = self.config.write().await;
-                let mut changed = false;
-                if probe.email.is_some()
-                    && cfg.update_account_metadata(&target.id, probe.email.clone(), None)
-                {
-                    changed = true;
-                }
-                if raw_id.is_some() && cfg.active_account != target.id {
-                    cfg.set_active_account(&target.id)?;
-                    changed = true;
-                }
-                if changed {
-                    let _ = self.save_config_if_enabled(&cfg);
-                }
-            }
+            let prev_active = self
+                .mutate_config(|cfg| {
+                    let prev = cfg.active_account.clone();
+                    let Some(live_target) = cfg.find_account(&target.id).cloned() else {
+                        anyhow::bail!("Account '{}' was removed while signing in", target.id);
+                    };
+                    if live_target.disabled {
+                        anyhow::bail!(
+                            "Account '{}' was disabled while signing in",
+                            live_target.id
+                        );
+                    }
+                    if probe.email.is_some() {
+                        cfg.update_account_metadata(&target.id, probe.email.clone(), None);
+                    }
+                    if raw_id.is_some() && cfg.active_account != target.id {
+                        cfg.set_active_account(&target.id)?;
+                    }
+                    Ok(prev)
+                })
+                .await?;
 
             self.reset_acp_backend().await;
             if raw_id.is_some() && prev_active != target.id {
@@ -1046,34 +1153,55 @@ impl Runtime {
             }));
         }
 
-        if let Some(id) = raw_id {
+        let _op_guard = self.account_op_lock.lock().await;
+        self.login_account_locked(raw_id, method).await
+    }
+
+    async fn login_account_locked(&self, raw_id: Option<&str>, method: &str) -> Result<Value> {
+        let expected_id = if let Some(id) = raw_id {
             let norm = validate_account_id(id)?;
             let is_active = self.config.read().await.active_account == norm;
             if !is_active {
-                self.switch_account(&norm).await?;
+                self.switch_account_locked(&norm).await?;
             }
-        }
+            Some(norm)
+        } else {
+            None
+        };
+
         let (account_id, backend) = self.ensure_acp_with_account().await?;
+        if let Some(ref want) = expected_id
+            && &account_id != want
+        {
+            anyhow::bail!(
+                "Active account changed to '{account_id}' before authenticating '{want}'; aborting login"
+            );
+        }
         let res = backend.authenticate(method).await?;
         self.account_health.lock().await.clear(&account_id);
 
-        // Probe signed-in email via `agy login --status` and persist it.
+        // Probe signed-in email for `account_id` specifically (never ambient active_account) and persist it.
         let (agy_bin_opt, acct_profile) = {
             let cfg = self.config.read().await;
-            (cfg.resolve_agy_bin().ok(), cfg.active_account_profile())
+            (
+                cfg.resolve_agy_bin().ok(),
+                cfg.find_account(&account_id).cloned(),
+            )
         };
-        let mut email = acct_profile.email.clone();
+        let mut email = acct_profile.as_ref().and_then(|a| a.email.clone());
         let mut signed_in = true;
-        if let Some(bin) = agy_bin_opt
-            && let Ok(probe) = probe_account_status(&bin, &acct_profile).await
+        if let (Some(bin), Some(profile)) = (agy_bin_opt, acct_profile)
+            && let Ok(probe) = probe_account_status(&bin, &profile).await
         {
             signed_in = probe.signed_in;
             if probe.email.is_some() {
                 email = probe.email.clone();
-                let mut cfg = self.config.write().await;
-                if cfg.update_account_metadata(&account_id, probe.email, None) {
-                    let _ = self.save_config_if_enabled(&cfg);
-                }
+                let _ = self
+                    .mutate_config(|cfg| {
+                        cfg.update_account_metadata(&account_id, probe.email, None);
+                        Ok(())
+                    })
+                    .await;
             }
         }
 
@@ -1087,6 +1215,7 @@ impl Runtime {
     }
 
     pub async fn logout_account(&self, raw_id: Option<&str>) -> Result<Value> {
+        let _op_guard = self.account_op_lock.lock().await;
         let (target, is_active, cfg_snap) = {
             let cfg = self.config.read().await;
             let target = match raw_id {
@@ -1103,22 +1232,37 @@ impl Runtime {
         };
 
         let result = if is_active {
-            let backend = self.ensure_acp().await?;
+            let (connected_id, backend) = self.ensure_acp_with_account().await?;
+            if connected_id != target.id {
+                anyhow::bail!(
+                    "Active ACP backend belongs to '{connected_id}', not '{}'; aborting logout",
+                    target.id
+                );
+            }
             let res = backend.logout().await?;
             self.reset_acp_backend().await;
+            // For isolated accounts, also run CLI logout (best-effort) and purge all local token
+            // copies across home + all `agy-gemini-*` dirs (critical on Windows where profiles copy files).
+            if self.persist_config && target.isolated_home {
+                let _ = run_cli_logout(&cfg_snap, &target).await;
+                purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
+            }
             res
         } else {
             run_cli_logout(&cfg_snap, &target).await?;
+            if self.persist_config && target.isolated_home {
+                purge_isolated_account_tokens(&target.id, cfg_snap.app_data_dir.as_deref())?;
+            }
             json!({})
         };
 
         self.account_health.lock().await.clear(&target.id);
-        {
-            let mut cfg = self.config.write().await;
-            if cfg.clear_account_metadata(&target.id) {
-                let _ = self.save_config_if_enabled(&cfg);
-            }
-        }
+        let _ = self
+            .mutate_config(|cfg| {
+                cfg.clear_account_metadata(&target.id);
+                Ok(())
+            })
+            .await;
 
         Ok(json!({
             "account": target.id,
@@ -1223,7 +1367,7 @@ impl Runtime {
         err_msg: &str,
         tried: &HashSet<String>,
     ) -> Option<String> {
-        let _guard = self.failover_lock.lock().await;
+        let _guard = self.account_op_lock.lock().await;
         let now = Instant::now();
 
         let (live_active, auto_failover, cooldown_default, accounts) = {
@@ -1645,6 +1789,29 @@ impl Runtime {
                 }
             };
             self.backend_warmed.store(true, Ordering::SeqCst);
+
+            // If cancelled or switched to another account while `session/new` was in flight,
+            // unregister the bridge bearer token immediately instead of leaking a stale session.
+            let backend_still_matches = self
+                .acp
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|a| a.account_id == account_id);
+            if *cancel_rx.borrow() || !backend_still_matches {
+                if let Some(bridge) = &bridge_opt {
+                    self.mcp_server.unregister(&bridge.bridge_id).await;
+                }
+                let _ = backend.session_close(&created.session_id).await;
+                if *cancel_rx.borrow() {
+                    self.emit_aborted(&req.turn_id);
+                    return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
+                }
+                return Ok(AttemptOutcome::Failed {
+                    message: "Active account changed while creating ACP session".to_string(),
+                    emitted_any_content: false,
+                });
+            }
 
             let (initial_model, initial_effort) =
                 extract_current_model_and_effort(&created.config_options);

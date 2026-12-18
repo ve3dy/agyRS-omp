@@ -500,6 +500,22 @@ test("handleAgyrsLogoutCommand removes isolated accounts and signs out default",
     notify: () => {},
   });
   assert.deepEqual(calls3.map((c) => c.cmd), ["account_list", "logout"]);
+
+  // 4. `/agyrs logout work` surfaces warning when remote logout fails instead of claiming full sign-out
+  const notes4 = [];
+  await handleAgyrsLogoutCommand(["logout", "work"], {
+    bridge: {
+      async request(cmd, payload) {
+        if (cmd === "account_list") return { accounts: sampleAccounts };
+        if (cmd === "logout") throw new Error("network offline");
+        if (cmd === "account_remove") return { removed: payload.name, activeAccount: "default" };
+        return {};
+      },
+    },
+    ctx: null,
+    notify: (m) => notes4.push(m),
+  });
+  assert.match(notes4.at(-1), /remote sign-out failed \(network offline\)/);
 });
 
 test("loadConfiguredAccountsSync reads config.json and registers getArgumentCompletions on /agyrs", async () => {

@@ -88,17 +88,18 @@ impl RpcConnection {
             }
         });
 
-        // Stderr capture task
+        // Stderr capture task (redacts Bearer / Google OAuth / API-key tokens before storing or logging)
         let stderr_tail_clone = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                debug!(target: "agy_acp_stderr", "{}", line);
+                let sanitized = redact_secrets(&line);
+                debug!(target: "agy_acp_stderr", "{}", sanitized);
                 let mut q = stderr_tail_clone.lock().await;
                 if q.len() >= 64 {
                     q.pop_front();
                 }
-                q.push_back(line);
+                q.push_back(sanitized);
             }
         });
 
@@ -327,5 +328,91 @@ impl RpcConnection {
         for handle in tasks.drain(..) {
             handle.abort();
         }
+    }
+}
+
+/// Redact Bearer tokens, Google OAuth access/refresh tokens (`ya29.*`, `1//*`), and Google API
+/// keys (`AIza*`) from subprocess stderr before logging or surfacing in error messages.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = redact_bearer_tokens(input);
+    for prefix in ["ya29.", "1//", "AIza"] {
+        out = redact_prefixed_tokens(&out, prefix);
+    }
+    out
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+' | b'=' | b'~')
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(rel) = lower[i..].find("bearer ") {
+        let start = i + rel;
+        let token_start = start + "bearer ".len();
+        let mut token_end = token_start;
+        while token_end < bytes.len() && is_token_byte(bytes[token_end]) {
+            token_end += 1;
+        }
+        if token_end > token_start {
+            out.push_str(&input[i..start]);
+            out.push_str(&input[start..token_start]);
+            out.push_str("<redacted>");
+            i = token_end;
+        } else {
+            out.push_str(&input[i..token_start]);
+            i = token_start;
+        }
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while let Some(rel) = input[i..].find(prefix) {
+        let start = i + rel;
+        let token_start = start + prefix.len();
+        let mut token_end = token_start;
+        while token_end < bytes.len() && is_token_byte(bytes[token_end]) {
+            token_end += 1;
+        }
+        if token_end.saturating_sub(token_start) >= 8 {
+            out.push_str(&input[i..token_start]);
+            out.push_str("<redacted>");
+            i = token_end;
+        } else {
+            out.push_str(&input[i..token_start]);
+            i = token_start;
+        }
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_scrubs_bearer_oauth_and_api_key_tokens() {
+        let line = "Authorization: Bearer abcdef1234567890 token=ya29.a0AfH6SM_secret12345 refresh=1//0gSecretRefreshToken99 key=AIzaSyDummyKey123456789";
+        let scrubbed = redact_secrets(line);
+        assert!(!scrubbed.contains("abcdef1234567890"));
+        assert!(!scrubbed.contains("a0AfH6SM_secret12345"));
+        assert!(!scrubbed.contains("0gSecretRefreshToken99"));
+        assert!(!scrubbed.contains("SyDummyKey123456789"));
+        assert!(scrubbed.contains("Bearer <redacted>"));
+        assert!(scrubbed.contains("ya29.<redacted>"));
+        assert!(scrubbed.contains("1//<redacted>"));
+        assert!(scrubbed.contains("AIza<redacted>"));
+
+        let clean = "INFO agy acp started on stdio";
+        assert_eq!(redact_secrets(clean), clean);
     }
 }

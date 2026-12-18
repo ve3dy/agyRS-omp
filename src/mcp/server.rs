@@ -1,5 +1,6 @@
 use crate::mcp::bridge::SessionBridge;
 use anyhow::Result;
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -98,9 +99,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(*x ^ *y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn verify_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -136,7 +137,7 @@ async fn handle_mcp_post(
     State(state): State<ServerState>,
     AxumPath(bridge_id): AxumPath<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    body_bytes: Bytes,
 ) -> Response {
     let bridge = { state.bridges.read().await.get(&bridge_id).cloned() };
     let Some(bridge) = bridge else {
@@ -160,6 +161,20 @@ async fn handle_mcp_post(
         )
             .into_response();
     }
+
+    let body: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32700, "message": format!("Invalid JSON body: {err}") }
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let method = body
         .get("method")
@@ -304,10 +319,10 @@ mod tests {
         let url = srv.url_for(&bridge.bridge_id);
         let client = reqwest::Client::new();
 
-        // Missing auth -> 401
+        // Missing auth -> 401 (even with malformed JSON body, proving auth runs before JSON parse)
         let unauth = client
             .post(&url)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .body("{not-valid-json")
             .send()
             .await
             .unwrap();

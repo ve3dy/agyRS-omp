@@ -1,4 +1,4 @@
-use crate::config::{now_ms, update_check_path, write_file_atomic};
+use crate::config::{now_ms, update_check_path, write_file_atomic, write_private_file_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -94,7 +94,7 @@ fn load_cached_check() -> Option<UpdateCheckResult> {
 
 fn save_cached_check(res: &UpdateCheckResult) {
     if let Ok(body) = serde_json::to_string_pretty(res) {
-        let _ = write_file_atomic(&update_check_path(), body.as_bytes());
+        let _ = write_private_file_atomic(&update_check_path(), body.as_bytes());
     }
 }
 
@@ -107,18 +107,58 @@ fn github_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+];
+
+/// Ensure a release asset download URL uses HTTPS on an allowlisted GitHub download host with no
+/// embedded credentials so ambient tokens or downloads can never be redirected to untrusted hosts.
+pub fn validate_github_download_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .with_context(|| format!("invalid release download URL '{raw}'"))?;
+    if url.scheme() != "https" {
+        anyhow::bail!("refusing non-HTTPS release download URL: {raw}");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("refusing release download URL with embedded credentials");
+    }
+    let host = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        anyhow::bail!("refusing release download from untrusted host '{host}'");
+    }
+    Ok(url)
+}
+
+/// Authenticated HTTP client scoped strictly to `https://api.github.com` metadata requests.
+fn github_api_client(timeout: Duration) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(format!("agyrs-omp/{}", current_version()));
     if let Some(token) = github_token() {
         let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+        if let Ok(mut val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            val.set_sensitive(true);
             headers.insert(reqwest::header::AUTHORIZATION, val);
             builder = builder.default_headers(headers);
         }
     }
-    builder.build().context("failed to build HTTP client")
+    builder.build().context("failed to build GitHub API HTTP client")
+}
+
+/// Unauthenticated HTTP client for public release asset downloads so ambient `GITHUB_TOKEN` /
+/// `GH_TOKEN` credentials are never transmitted to asset hosts or redirect targets.
+fn download_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("agyrs-omp/{}", current_version()))
+        .build()
+        .context("failed to build download HTTP client")
 }
 
 /// Check GitHub Releases for a newer version of `agyrs-omp`.
@@ -134,7 +174,7 @@ pub async fn check_for_update(force: bool) -> Result<UpdateCheckResult> {
     }
 
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let client = http_client(HTTP_TIMEOUT)?;
+    let client = github_api_client(HTTP_TIMEOUT)?;
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -227,7 +267,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
     });
 
     if let Some(bin_asset) = target_asset {
-        let client = http_client(DOWNLOAD_TIMEOUT)?;
+        let client = download_client(DOWNLOAD_TIMEOUT)?;
 
         // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
         let checksums = if let Some(sum_asset) = check
@@ -235,8 +275,9 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         {
+            let sum_url = validate_github_download_url(&sum_asset.download_url)?;
             let text = client
-                .get(&sum_asset.download_url)
+                .get(sum_url)
                 .send()
                 .await
                 .context("failed to download SHA256SUMS.txt")?
@@ -248,8 +289,9 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             HashMap::new()
         };
 
+        let bin_url = validate_github_download_url(&bin_asset.download_url)?;
         let bin_bytes = client
-            .get(&bin_asset.download_url)
+            .get(bin_url)
             .send()
             .await
             .with_context(|| format!("failed to download {}", bin_asset.name))?
@@ -272,8 +314,9 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             .find(|a| a.name == "plugin-index.js" || a.name == "index.js")
             && let Some(plugin_js_path) = detect_installed_plugin_js(&current_exe)
         {
+            let js_url = validate_github_download_url(&js_asset.download_url)?;
             let js_bytes = client
-                .get(&js_asset.download_url)
+                .get(js_url)
                 .send()
                 .await
                 .context("failed to download updated plugin/index.js")?
@@ -494,5 +537,29 @@ mod tests {
         assert_eq!(sums.get("agyrs-omp-darwin-arm64").unwrap(), &hex);
         verify_sha256(data, &hex, "test-bin").unwrap();
         assert!(verify_sha256(data, "0000", "test-bin").is_err());
+    }
+
+    #[test]
+    fn validate_github_download_url_enforces_https_and_host_allowlist() {
+        assert!(
+            validate_github_download_url(
+                "https://github.com/ve3dy/agyRS-omp/releases/download/v0.1.1/SHA256SUMS.txt"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_github_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset-123/bin"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_github_download_url("http://github.com/ve3dy/agyRS-omp/releases/bin").is_err()
+        );
+        assert!(validate_github_download_url("https://evil.example/bin").is_err());
+        assert!(
+            validate_github_download_url("https://user:pass@github.com/ve3dy/agyRS-omp/bin")
+                .is_err()
+        );
     }
 }

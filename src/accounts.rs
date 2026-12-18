@@ -1,4 +1,4 @@
-use crate::config::{PluginConfig, state_dir};
+use crate::config::{PluginConfig, create_private_dir_all, state_dir};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -61,7 +61,13 @@ impl AccountProfile {
     }
 }
 
-/// Validate and normalize an account profile ID (`[a-z0-9][a-z0-9._-]{0,31}`, no `..` or trailing `.`).
+const WINDOWS_RESERVED_ACCOUNT_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Validate and normalize an account profile ID (`[a-z0-9][a-z0-9._-]{0,31}`, no `..`, trailing `.`,
+/// or Windows reserved device names).
 pub fn validate_account_id(raw: &str) -> Result<String> {
     let id = raw.trim().to_ascii_lowercase();
     if id.is_empty() {
@@ -84,6 +90,10 @@ pub fn validate_account_id(raw: &str) -> Result<String> {
         bail!(
             "Invalid account name '{id}': only lowercase letters, digits, '.', '-' and '_' are allowed"
         );
+    }
+    let stem = id.split('.').next().unwrap_or(&id);
+    if WINDOWS_RESERVED_ACCOUNT_NAMES.contains(&stem) {
+        bail!("Invalid account name '{id}': reserved device name");
     }
     Ok(id)
 }
@@ -194,14 +204,35 @@ pub fn account_home_dir(account_id: &str) -> PathBuf {
 
 /// Create an arbitrary isolated home directory with private permissions (`0700` on Unix).
 pub fn ensure_home_dir(home: &Path) -> Result<()> {
-    std::fs::create_dir_all(home)
-        .with_context(|| format!("failed to create account home dir {}", home.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    create_private_dir_all(home)
+        .with_context(|| format!("failed to create account home dir {}", home.display()))
+}
+
+/// Remove orphaned `.pending-*` staging directories left behind by interrupted OAuth logins
+/// that are older than the maximum OAuth login timeout plus a safety grace window.
+pub fn sweep_stale_pending_account_dirs() {
+    let root = accounts_root_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let stale_after = OAUTH_LOGIN_TIMEOUT + Duration::from_secs(60);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".pending-") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_dir()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().unwrap_or_default() >= stale_after
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
-    Ok(())
 }
 
 /// Create the isolated home directory for an account with private permissions (`0700` on Unix).
@@ -227,16 +258,19 @@ pub fn env_overrides_for_isolated_home(home: &Path) -> Result<Vec<(String, Strin
     {
         let cfg_dir = home.join(".config");
         let data_dir = home.join(".local").join("share");
-        let _ = std::fs::create_dir_all(&cfg_dir);
-        let _ = std::fs::create_dir_all(&data_dir);
+        let cache_dir = home.join(".cache");
+        create_private_dir_all(&cfg_dir)?;
+        create_private_dir_all(&data_dir)?;
+        create_private_dir_all(&cache_dir)?;
         env.push(("XDG_CONFIG_HOME".to_string(), cfg_dir.display().to_string()));
         env.push(("XDG_DATA_HOME".to_string(), data_dir.display().to_string()));
+        env.push(("XDG_CACHE_HOME".to_string(), cache_dir.display().to_string()));
     }
 
     #[cfg(target_os = "linux")]
     {
         let run_dir = home.join(".run");
-        let _ = std::fs::create_dir_all(&run_dir);
+        create_private_dir_all(&run_dir)?;
         env.push(("XDG_RUNTIME_DIR".to_string(), run_dir.display().to_string()));
         // Belt-and-suspenders alongside AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 so Secret Service
         // is never contacted even on older `agy` builds.
@@ -890,6 +924,12 @@ mod tests {
         assert!(validate_account_id("-leading-dash").is_err());
         assert!(validate_account_id("bad space").is_err());
         assert!(validate_account_id(&"a".repeat(33)).is_err());
+        // Windows reserved device names must be rejected
+        assert!(validate_account_id("con").is_err());
+        assert!(validate_account_id("NUL").is_err());
+        assert!(validate_account_id("com1").is_err());
+        assert!(validate_account_id("lpt9").is_err());
+        assert!(validate_account_id("aux.dev").is_err());
     }
 
     #[test]

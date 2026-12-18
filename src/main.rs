@@ -14,7 +14,7 @@ use crate::accounts::{
     run_cli_login, run_cli_logout, validate_account_id,
 };
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
-use crate::config::{PluginConfig, to_omp_model_json};
+use crate::config::{PluginConfig, purge_isolated_account_tokens, to_omp_model_json};
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
 use crate::permissions::{HookGuardMode, evaluate_hook_guard};
 use crate::runtime::build_doctor_report_json;
@@ -321,9 +321,20 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             login,
             no_browser,
         } => {
-            let profile = cfg.add_account(&name)?;
-            ensure_account_home_dir(&profile.id)?;
-            cfg.save()?;
+            let profile = cfg.update_on_disk(|c| {
+                let profile = c.add_account(&name)?;
+                let root = account_root_dir(&profile.id);
+                if root.exists() {
+                    std::fs::remove_dir_all(&root).map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to clear leftover directory {} before creating account: {e}",
+                            root.display()
+                        )
+                    })?;
+                }
+                ensure_account_home_dir(&profile.id)?;
+                Ok(profile)
+            })?;
             let mut email = None;
             let mut signed_in = false;
             if login {
@@ -331,9 +342,11 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 signed_in = probe.signed_in;
                 email = probe.email.clone();
                 if signed_in {
-                    cfg.set_active_account(&profile.id)?;
-                    cfg.update_account_metadata(&profile.id, probe.email, None);
-                    cfg.save()?;
+                    cfg.update_on_disk(|c| {
+                        c.set_active_account(&profile.id)?;
+                        c.update_account_metadata(&profile.id, probe.email, None);
+                        Ok(())
+                    })?;
                 }
             }
             println!(
@@ -350,9 +363,11 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             Ok(())
         }
         AccountCommand::Use { name } => {
-            let from = cfg.active_account.clone();
-            let target = cfg.set_active_account(&name)?;
-            cfg.save()?;
+            let (from, target) = cfg.update_on_disk(|c| {
+                let prev = c.active_account.clone();
+                let target = c.set_active_account(&name)?;
+                Ok((prev, target))
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -401,9 +416,13 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 None => cfg.active_account_profile(),
             };
             run_cli_logout(&cfg, &target).await?;
-            if cfg.clear_account_metadata(&target.id) {
-                cfg.save()?;
+            if target.isolated_home {
+                purge_isolated_account_tokens(&target.id, cfg.app_data_dir.as_deref())?;
             }
+            cfg.update_on_disk(|c| {
+                c.clear_account_metadata(&target.id);
+                Ok(())
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -414,26 +433,49 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             Ok(())
         }
         AccountCommand::Remove { name } => {
-            let removed = cfg.remove_account(&name)?;
-            cfg.save()?;
-            if removed.isolated_home {
-                let dir = account_root_dir(&removed.id);
+            let norm = validate_account_id(&name)?;
+            if norm == crate::accounts::DEFAULT_ACCOUNT_ID {
+                anyhow::bail!(
+                    "Cannot remove the built-in '{}' account. You can disable it instead.",
+                    crate::accounts::DEFAULT_ACCOUNT_ID
+                );
+            }
+            let target = cfg
+                .find_account(&norm)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?;
+            if cfg.accounts.len() <= 1 {
+                anyhow::bail!("Cannot remove the last remaining account");
+            }
+            let mut logout_warning: Option<String> = None;
+            if target.isolated_home {
+                if let Err(err) = run_cli_logout(&cfg, &target).await {
+                    logout_warning = Some(format!("{err:#}"));
+                }
+                purge_isolated_account_tokens(&target.id, cfg.app_data_dir.as_deref())?;
+                let dir = account_root_dir(&target.id);
                 if dir.exists() {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::remove_dir_all(&dir).map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to remove isolated account directory {}: {e}",
+                            dir.display()
+                        )
+                    })?;
                 }
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "removed": removed.id,
-                    "activeAccount": cfg.active_account,
-                }))?
-            );
+            let removed = cfg.update_on_disk(|c| c.remove_account(&target.id))?;
+            let mut out = json!({
+                "removed": removed.id,
+                "activeAccount": cfg.active_account,
+            });
+            if let Some(warn_msg) = logout_warning {
+                out["logoutWarning"] = json!(warn_msg);
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         AccountCommand::Enable { name } => {
-            let acct = cfg.set_account_disabled(&name, false)?;
-            cfg.save()?;
+            let acct = cfg.update_on_disk(|c| c.set_account_disabled(&name, false))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -445,8 +487,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             Ok(())
         }
         AccountCommand::Disable { name } => {
-            let acct = cfg.set_account_disabled(&name, true)?;
-            cfg.save()?;
+            let acct = cfg.update_on_disk(|c| c.set_account_disabled(&name, true))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -498,13 +539,15 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             Ok(())
         }
         AccountCommand::Failover { enabled, cooldown } => {
-            if let Some(en) = enabled {
-                cfg.auto_failover = en;
-            }
-            if let Some(secs) = cooldown {
-                cfg.failover_cooldown_secs = secs.clamp(15, 3600);
-            }
-            cfg.save()?;
+            cfg.update_on_disk(|c| {
+                if let Some(en) = enabled {
+                    c.auto_failover = en;
+                }
+                if let Some(secs) = cooldown {
+                    c.failover_cooldown_secs = secs.clamp(15, 3600);
+                }
+                Ok(())
+            })?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
