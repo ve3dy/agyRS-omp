@@ -1,6 +1,6 @@
 {
   "name": "agyrs-omp",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Google Antigravity ACP provider and Gemini Nano Banana image-generation plugin for Oh-My-Pi (OMP), written in Rust",
   "license": "MIT",
   "type": "module",

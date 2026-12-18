@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.5] - 2026-12-18
+
+### Fixes
+- **Windows multi-account OAuth login (`Access is denied (os error 5)` & blank Chrome profile):** Stopped overriding `APPDATA` and `LOCALAPPDATA` for isolated accounts on Windows (keeping `USERPROFILE`, `HOME`, and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` isolated for `agy`). Browsers spawned by `agy login` (Chrome, Edge, Brave, Firefox) now open directly in the user's existing signed-in browser profile instead of creating a blank profile inside `.pending-*` and holding directory locks—no Administrator privileges required.
+- **Resilient staging directory promotion & Windows file locks:** Added retry-with-backoff and a safe copy fallback (`move_staged_account_dir`) when promoting `.pending-*` account directories if antivirus, indexing, or background processes briefly hold a handle, plus read-only-safe resilient removal (`remove_dir_all_resilient`) and `cleanupWarning` handling when removing accounts.
+
 ## [0.1.4] - 2026-12-18
 
 ### What's New
