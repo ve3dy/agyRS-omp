@@ -2,6 +2,7 @@ use crate::acp::protocol::AcpUsage;
 use crate::config::ToolMode;
 use crate::mcp::bridge::{OmpToolDef, hash_json_value};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -49,28 +50,160 @@ impl UsageTracker {
     }
 }
 
+/// Structural fingerprint of an already-synced OMP message.
+///
+/// Designed to distinguish non-destructive in-place OMP maintenance on historical turns
+/// (provider image limit pruning, Spotlight `toolResult` trimming, assistant `thinking` stripping)
+/// from genuine conversation divergence (rewind, branch, compaction, edited user prompts, or
+/// replaced images/tool calls), so warm ACP KV caches are preserved across long sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncedMessage {
+    role: String,
+    /// Structural identity hash:
+    /// - `toolResult` (with `toolCallId`): `(role, toolCallId, toolName, isError)`
+    /// - `toolResult` (without `toolCallId`): `(role, toolName, isError)`
+    /// - `user` / other: `(role, normalized_non_omission_text)`
+    /// - `assistant`: `(role, visible_text + toolCalls)` (ignores `thinking` / telemetry)
+    /// - `bashExecution`: `(role, command)`
+    /// - `compactionSummary` / `branchSummary`: `(role, summary + content)`
+    identity_hash: u64,
+    /// Secondary body hash used for `bashExecution` output and `toolResult` without `toolCallId`.
+    body_hash: u64,
+    /// Ordered hashes of `{type: "image"}` blocks originally present in this message.
+    /// Empty for text-only messages (zero heap allocation).
+    image_hashes: Vec<u64>,
+    has_tool_call_id: bool,
+}
+
+impl SyncedMessage {
+    fn from_value(m: &Value) -> Self {
+        let role = m
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let image_hashes = extract_image_hashes(m.get("content"));
+        let mut id_h = DefaultHasher::new();
+        "role".hash(&mut id_h);
+        role.hash(&mut id_h);
+
+        let mut body_hash = 0u64;
+        let mut has_tool_call_id = false;
+
+        match role.as_str() {
+            "toolResult" => {
+                if let Some(tc_id) = m
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    has_tool_call_id = true;
+                    "toolCallId".hash(&mut id_h);
+                    tc_id.hash(&mut id_h);
+                }
+                if let Some(tool_name) = m.get("toolName").and_then(|v| v.as_str()) {
+                    "toolName".hash(&mut id_h);
+                    tool_name.hash(&mut id_h);
+                }
+                if let Some(is_error) = m.get("isError").and_then(|v| v.as_bool()) {
+                    "isError".hash(&mut id_h);
+                    is_error.hash(&mut id_h);
+                }
+                if !has_tool_call_id {
+                    body_hash = hash_normalized_text_content(m.get("content"));
+                }
+            }
+            "assistant" => {
+                hash_assistant_visible_content(m.get("content"), &mut id_h);
+            }
+            "bashExecution" => {
+                if let Some(command) = m.get("command").and_then(|v| v.as_str()) {
+                    "command".hash(&mut id_h);
+                    command.hash(&mut id_h);
+                }
+                body_hash = hash_str(m.get("output").and_then(|v| v.as_str()).unwrap_or(""));
+            }
+            "compactionSummary" | "branchSummary" => {
+                if let Some(summary) = m.get("summary").and_then(|v| v.as_str()) {
+                    "summary".hash(&mut id_h);
+                    summary.hash(&mut id_h);
+                }
+                if let Some(content) = m.get("content") {
+                    "content".hash(&mut id_h);
+                    hash_json_value(content, &mut id_h);
+                }
+            }
+            _ => {
+                // "user" and any other roles: hash text after stripping OMP image-omission markers.
+                let text_hash = hash_normalized_text_content(m.get("content"));
+                "text".hash(&mut id_h);
+                text_hash.hash(&mut id_h);
+            }
+        }
+
+        Self {
+            role,
+            identity_hash: id_h.finish(),
+            body_hash,
+            image_hashes,
+            has_tool_call_id,
+        }
+    }
+
+    fn matches(&self, incoming: &Value) -> bool {
+        let cur = Self::from_value(incoming);
+        if self.role != cur.role || self.identity_hash != cur.identity_hash {
+            return false;
+        }
+        // Any remaining images in the historical message must be a subsequence of the originally
+        // synced images (omitting older images for provider limits is allowed; replacing an image
+        // with a different image is treated as divergence).
+        if !is_u64_subsequence(&cur.image_hashes, &self.image_hashes) {
+            return false;
+        }
+        match self.role.as_str() {
+            "toolResult" if !self.has_tool_call_id => {
+                self.body_hash == cur.body_hash
+                    || content_has_omp_pruning_marker(incoming.get("content"))
+            }
+            "bashExecution" => {
+                self.body_hash == cur.body_hash
+                    || incoming
+                        .get("output")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(str_has_omp_pruning_marker)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Pure, incremental conversation synchronization tracker between OMP's full `context.messages`
 /// array and an incremental ACP session trajectory.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationSync {
-    synced_hashes: Vec<u64>,
+    synced: Vec<SyncedMessage>,
 }
 
 impl ConversationSync {
     pub fn new() -> Self {
-        Self {
-            synced_hashes: Vec::new(),
-        }
+        Self { synced: Vec::new() }
+    }
+
+    pub fn synced_len(&self) -> usize {
+        self.synced.len()
     }
 
     /// Verify that `messages[..synced_len]` matches what was previously synced to this ACP session.
-    /// Uses per-message structural hashing without allocating serialized JSON strings.
+    /// Tolerates non-destructive in-place OMP pruning (image-limit omissions, Spotlight `toolResult`
+    /// trimming, assistant `thinking` stripping) while rejecting rewinds, branches, compactions,
+    /// and edited user prompts.
     pub fn prefix_matches(&self, messages: &[Value]) -> bool {
-        if self.synced_hashes.len() > messages.len() {
+        if self.synced.len() > messages.len() {
             return false;
         }
-        for (expected, msg) in self.synced_hashes.iter().zip(messages.iter()) {
-            if hash_message(msg) != *expected {
+        for (expected, msg) in self.synced.iter().zip(messages.iter()) {
+            if !expected.matches(msg) {
                 return false;
             }
         }
@@ -78,19 +211,21 @@ impl ConversationSync {
     }
 
     /// Record all messages up to `messages.len()` as synced.
+    /// Preserves existing fingerprints for already-synced indices so original image hashes remain
+    /// authoritative even after OMP later prunes images from those historical turns.
     pub fn commit(&mut self, messages: &[Value]) {
-        let start = self.synced_hashes.len().min(messages.len());
-        if start < self.synced_hashes.len() {
-            self.synced_hashes.truncate(start);
+        let start = self.synced.len().min(messages.len());
+        if start < self.synced.len() {
+            self.synced.truncate(start);
         }
         for msg in &messages[start..] {
-            self.synced_hashes.push(hash_message(msg));
+            self.synced.push(SyncedMessage::from_value(msg));
         }
     }
 
     /// Slice of messages not yet synced to the ACP session.
     pub fn unsynced<'a>(&self, messages: &'a [Value]) -> &'a [Value] {
-        let n = self.synced_hashes.len();
+        let n = self.synced.len();
         if n <= messages.len() {
             &messages[n..]
         } else {
@@ -112,7 +247,7 @@ impl ConversationSync {
         let unsynced = self.unsynced(messages);
         let mut blocks = Vec::new();
 
-        if self.synced_hashes.is_empty() && unsynced.len() > 1 {
+        if self.synced.is_empty() && unsynced.len() > 1 {
             let transcript = build_history_transcript(
                 &unsynced[..unsynced.len() - 1],
                 MAX_HISTORY_TRANSCRIPT_BYTES,
@@ -121,7 +256,7 @@ impl ConversationSync {
             if let Some(last) = unsynced.last() {
                 append_message_as_acp_blocks(&mut blocks, last);
             }
-        } else if !self.synced_hashes.is_empty() {
+        } else if !self.synced.is_empty() {
             // Skip leading assistant turns that were produced by this very ACP session so we never
             // echo the model's own answer back to it as a user message!
             let mut skipped_leading_assistant = true;
@@ -166,45 +301,215 @@ pub fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-pub fn hash_message(m: &Value) -> u64 {
+fn is_u64_subsequence(needle: &[u64], haystack: &[u64]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut hi = 0usize;
+    for &n in needle {
+        let mut found = false;
+        while hi < haystack.len() {
+            let cur = haystack[hi];
+            hi += 1;
+            if cur == n {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_image_hashes(content: Option<&Value>) -> Vec<u64> {
+    let Some(Value::Array(arr)) = content else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(|v| v.as_str()) == Some("image") {
+            let mut h = DefaultHasher::new();
+            if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
+                data.hash(&mut h);
+            }
+            if let Some(mime) = item
+                .get("mimeType")
+                .or_else(|| item.get("mime_type"))
+                .and_then(|v| v.as_str())
+            {
+                mime.hash(&mut h);
+            }
+            out.push(h.finish());
+        }
+    }
+    out
+}
+
+/// Returns true if `inside` (the text strictly inside `[...]`) is an OMP image-omission marker
+/// such as `1 image omitted: provider image limit`, `4 images omitted: ...`, or `image omitted`.
+fn is_image_omission_bracket_body(inside: &str) -> bool {
+    let rest = inside.trim_start();
+    let rest = rest
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start();
+    let lower = rest.as_bytes();
+    let matches_prefix = |prefix: &[u8]| {
+        lower.len() >= prefix.len()
+            && lower[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && (lower.len() == prefix.len()
+                || matches!(lower[prefix.len()], b':' | b' ' | b'\t' | b'-' | b'('))
+    };
+    matches_prefix(b"image omitted") || matches_prefix(b"images omitted")
+}
+
+/// Strip OMP `[N image(s) omitted: ...]` placeholders without allocating on the common path
+/// where no such marker is present.
+fn strip_image_omission_markers(s: &str) -> Cow<'_, str> {
+    if !s.contains('[') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(rel_end) = s[i + 1..].find(']')
+        {
+            let close = i + 1 + rel_end;
+            let inside = &s[i + 1..close];
+            if !inside.contains('\n') && is_image_omission_bracket_body(inside) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+                let mut copy_end = i;
+                // Trim a single newline immediately preceding a standalone marker.
+                if copy_end > last_copied && bytes[copy_end - 1] == b'\n' {
+                    copy_end -= 1;
+                }
+                buf.push_str(&s[last_copied..copy_end]);
+                last_copied = close + 1;
+                i = last_copied;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[last_copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
+
+fn str_has_omp_pruning_marker(s: &str) -> bool {
+    s.contains("[cut: local://")
+        || s.contains("[display only: compacted/trimmed")
+        || s.contains("lines: read local://")
+}
+
+fn content_has_omp_pruning_marker(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(s)) => str_has_omp_pruning_marker(s),
+        Some(Value::Array(arr)) => arr.iter().any(|item| {
+            item.get("type").and_then(|v| v.as_str()) == Some("text")
+                && item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(str_has_omp_pruning_marker)
+        }),
+        _ => false,
+    }
+}
+
+fn hash_normalized_text_content(content: Option<&Value>) -> u64 {
     let mut h = DefaultHasher::new();
-    if let Some(role) = m.get("role").and_then(|v| v.as_str()) {
-        "role".hash(&mut h);
-        role.hash(&mut h);
-    }
-    if let Some(tc_id) = m.get("toolCallId").and_then(|v| v.as_str()) {
-        "toolCallId".hash(&mut h);
-        tc_id.hash(&mut h);
-    }
-    if let Some(tool_name) = m.get("toolName").and_then(|v| v.as_str()) {
-        "toolName".hash(&mut h);
-        tool_name.hash(&mut h);
-    }
-    if let Some(is_error) = m.get("isError").and_then(|v| v.as_bool()) {
-        "isError".hash(&mut h);
-        is_error.hash(&mut h);
-    }
-    if let Some(command) = m.get("command").and_then(|v| v.as_str()) {
-        "command".hash(&mut h);
-        command.hash(&mut h);
-    }
-    if let Some(output) = m.get("output").and_then(|v| v.as_str()) {
-        "output".hash(&mut h);
-        output.hash(&mut h);
-    }
-    if let Some(summary) = m.get("summary").and_then(|v| v.as_str()) {
-        "summary".hash(&mut h);
-        summary.hash(&mut h);
-    }
-    if let Some(ts) = m.get("timestamp").and_then(|v| v.as_u64()) {
-        "timestamp".hash(&mut h);
-        ts.hash(&mut h);
-    }
-    if let Some(content) = m.get("content") {
-        "content".hash(&mut h);
-        hash_json_value(content, &mut h);
+    match content {
+        Some(Value::String(s)) => {
+            let cleaned = strip_image_omission_markers(s);
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                "t".hash(&mut h);
+                trimmed.hash(&mut h);
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "text" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            let cleaned = strip_image_omission_markers(t);
+                            let trimmed = cleaned.trim();
+                            if !trimmed.is_empty() {
+                                "t".hash(&mut h);
+                                trimmed.hash(&mut h);
+                            }
+                        }
+                    }
+                    "image" => {}
+                    _ => {
+                        "other".hash(&mut h);
+                        hash_json_value(item, &mut h);
+                    }
+                }
+            }
+        }
+        Some(other) if !other.is_null() => {
+            "raw".hash(&mut h);
+            hash_json_value(other, &mut h);
+        }
+        _ => {}
     }
     h.finish()
+}
+
+fn hash_assistant_visible_content(content: Option<&Value>, h: &mut impl Hasher) {
+    match content {
+        Some(Value::String(s)) => {
+            "text".hash(h);
+            s.hash(h);
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            "text".hash(h);
+                            t.hash(h);
+                        }
+                    }
+                    Some("toolCall") => {
+                        "toolCall".hash(h);
+                        item.get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .hash(h);
+                        item.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .hash(h);
+                        if let Some(args) = item.get("arguments") {
+                            hash_json_value(args, h);
+                        }
+                    }
+                    // Ignore thinking / redacted_thinking blocks so stripping old thoughts
+                    // never forces an unnecessary ACP session reset.
+                    Some("thinking" | "redacted_thinking") => {}
+                    _ => {
+                        "other".hash(h);
+                        hash_json_value(item, h);
+                    }
+                }
+            }
+        }
+        Some(other) if !other.is_null() => hash_json_value(other, h),
+        _ => {}
+    }
 }
 
 pub fn extract_system_prompt_text(val: Option<&Value>) -> Option<String> {
@@ -826,7 +1131,8 @@ mod tests {
     }
 
     #[test]
-    fn hash_message_detects_tool_and_bash_field_mutations() {
+    fn prefix_matches_detects_tool_bash_and_summary_field_mutations() {
+        let mut tool_sync = ConversationSync::new();
         let base_tool = json!({
             "role": "toolResult",
             "toolCallId": "tc1",
@@ -834,6 +1140,7 @@ mod tests {
             "isError": false,
             "content": [{"type": "text", "text": "ok"}]
         });
+        tool_sync.commit(std::slice::from_ref(&base_tool));
         let diff_name = json!({
             "role": "toolResult",
             "toolCallId": "tc1",
@@ -848,18 +1155,24 @@ mod tests {
             "isError": true,
             "content": [{"type": "text", "text": "ok"}]
         });
-        assert_ne!(hash_message(&base_tool), hash_message(&diff_name));
-        assert_ne!(hash_message(&base_tool), hash_message(&diff_err));
+        assert!(!tool_sync.prefix_matches(&[diff_name]));
+        assert!(!tool_sync.prefix_matches(&[diff_err]));
 
+        let mut bash_sync = ConversationSync::new();
         let bash1 = json!({"role": "bashExecution", "command": "ls", "output": "a"});
+        bash_sync.commit(std::slice::from_ref(&bash1));
         let bash2 = json!({"role": "bashExecution", "command": "pwd", "output": "a"});
         let bash3 = json!({"role": "bashExecution", "command": "ls", "output": "b"});
-        assert_ne!(hash_message(&bash1), hash_message(&bash2));
-        assert_ne!(hash_message(&bash1), hash_message(&bash3));
+        let bash_trimmed = json!({"role": "bashExecution", "command": "ls", "output": "a\n[cut: local://1.log]"});
+        assert!(!bash_sync.prefix_matches(&[bash2]));
+        assert!(!bash_sync.prefix_matches(&[bash3]));
+        assert!(bash_sync.prefix_matches(&[bash_trimmed]));
 
+        let mut sum_sync = ConversationSync::new();
         let sum1 = json!({"role": "compactionSummary", "summary": "part 1"});
         let sum2 = json!({"role": "compactionSummary", "summary": "part 2"});
-        assert_ne!(hash_message(&sum1), hash_message(&sum2));
+        sum_sync.commit(&[sum1]);
+        assert!(!sum_sync.prefix_matches(&[sum2]));
     }
 
     #[test]
@@ -878,5 +1191,151 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prefix_matches_tolerates_omp_image_omission_and_spotlight_trimming() {
+        let mut sync = ConversationSync::new();
+
+        let turn1 = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect screenshots"},
+                    {"type": "image", "data": "USER_IMG_1", "mimeType": "image/webp"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "deep internal thought"},
+                    {"type": "toolCall", "id": "tc_eval", "name": "eval", "arguments": {"code": "shot()"}}
+                ]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "tc_eval",
+                "toolName": "eval",
+                "isError": false,
+                "content": [
+                    {"type": "text", "text": "Captured 4 views\nlong output here"},
+                    {"type": "image", "data": "IMG_A", "mimeType": "image/png"},
+                    {"type": "image", "data": "IMG_B", "mimeType": "image/png"},
+                    {"type": "image", "data": "IMG_C", "mimeType": "image/png"},
+                    {"type": "image", "data": "IMG_D", "mimeType": "image/png"}
+                ]
+            }),
+        ];
+        sync.commit(&turn1);
+
+        // Turn 2: OMP omits user image, strips assistant thinking, trims toolResult via Spotlight,
+        // and omits 2 of 4 toolResult images due to provider image limit.
+        let turn2_pruned = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect screenshots"},
+                    {"type": "text", "text": "[1 image omitted: provider image limit]"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "id": "tc_eval", "name": "eval", "arguments": {"code": "shot()"}}
+                ]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "tc_eval",
+                "toolName": "eval",
+                "isError": false,
+                "content": [
+                    {"type": "text", "text": "[display only: compacted/trimmed; verbatim: local://109.log]\nCaptured 4 views\n[cut: local://109.log]"},
+                    {"type": "image", "data": "IMG_A", "mimeType": "image/png"},
+                    {"type": "image", "data": "IMG_B", "mimeType": "image/png"},
+                    {"type": "text", "text": "[2 images omitted: provider image limit]"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "next step"}]
+            }),
+        ];
+        assert!(sync.prefix_matches(&turn2_pruned));
+        assert_eq!(sync.unsynced(&turn2_pruned).len(), 1);
+
+        // Turn 3: OMP omits the remaining 2 images as well (inline marker concatenated to text).
+        let mut turn3 = turn2_pruned.clone();
+        turn3[2]["content"] = json!([
+            {"type": "text", "text": "[cut: local://109.log][4 images omitted: provider image limit]"}
+        ]);
+        assert!(sync.prefix_matches(&turn3));
+    }
+
+    #[test]
+    fn prefix_matches_rejects_true_divergence_rewind_compaction_and_edits() {
+        let mut sync = ConversationSync::new();
+        let base = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "original prompt"},
+                    {"type": "image", "data": "IMG_ORIG", "mimeType": "image/png"}
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "original reply"},
+                    {"type": "toolCall", "id": "tc_1", "name": "read", "arguments": {"path": "a.rs"}}
+                ]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "tc_1",
+                "toolName": "read",
+                "isError": false,
+                "content": [{"type": "text", "text": "file contents"}]
+            }),
+        ];
+        sync.commit(&base);
+
+        // 1. Rewind / shorter history
+        assert!(!sync.prefix_matches(&base[..2]));
+
+        // 2. Edited user prompt text
+        let mut edited_user = base.clone();
+        edited_user[0]["content"] = json!([{"type": "text", "text": "different prompt"}]);
+        assert!(!sync.prefix_matches(&edited_user));
+
+        // 3. Replaced user image with a *different* image (not merely omitted)
+        let mut replaced_img = base.clone();
+        replaced_img[0]["content"] = json!([
+            {"type": "text", "text": "original prompt"},
+            {"type": "image", "data": "IMG_DIFFERENT", "mimeType": "image/png"}
+        ]);
+        assert!(!sync.prefix_matches(&replaced_img));
+
+        // 4. Branched assistant reply
+        let mut diff_asst = base.clone();
+        diff_asst[1]["content"] = json!([{"type": "text", "text": "different reply"}]);
+        assert!(!sync.prefix_matches(&diff_asst));
+
+        // 5. Compaction summary inserted at index 0
+        let compacted = vec![
+            json!({"role": "compactionSummary", "summary": "summary"}),
+            base[1].clone(),
+            base[2].clone(),
+        ];
+        assert!(!sync.prefix_matches(&compacted));
+
+        // 6. toolResult identity changed (toolCallId, toolName, or isError)
+        let mut diff_tc = base.clone();
+        diff_tc[2]["toolCallId"] = json!("tc_other");
+        assert!(!sync.prefix_matches(&diff_tc));
+
+        let mut diff_err = base.clone();
+        diff_err[2]["isError"] = json!(true);
+        assert!(!sync.prefix_matches(&diff_err));
     }
 }

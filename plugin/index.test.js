@@ -2181,6 +2181,13 @@ test("buildToolsSignature detects parameter schema changes even when name and de
   ];
   assert.notEqual(buildToolsSignature(toolV1), buildToolsSignature(toolV2));
   assert.equal(buildToolsSignature(toolV1), buildToolsSignature(toolReordered));
+
+  const listAB = [
+    { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+    { name: "bash", description: "Run", parameters: { type: "object", properties: { command: { type: "string" } } } },
+  ];
+  const listBA = [listAB[1], listAB[0]];
+  assert.equal(buildToolsSignature(listAB), buildToolsSignature(listBA));
 });
 
 test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, and flushes cleanly", async () => {
@@ -2198,10 +2205,17 @@ test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, 
   const payload = "Hello world! 🚀✨ This is a paced streaming burst.";
   pacer.push("text", payload);
   // First slice emitted synchronously for zero TTFT delay
-  assert.ok(emitted.length >= 1);
+  assert.equal(emitted.length, 1);
   assert.ok(pacer.pendingLength > 0);
 
+  // Let the interval timer drain remaining text slices
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(emitted.length > 1);
+  assert.equal(pacer.pendingLength, 0);
+
   // Kind switch flushes pending text before emitting thinking
+  const secondBurst = " Trailing burst.";
+  pacer.push("text", secondBurst);
   pacer.push("thinking", "Switching to thinking");
   pacer.flush();
   assert.equal(pacer.pendingLength, 0);
@@ -2214,7 +2228,7 @@ test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, 
     .filter((e) => e.kind === "thinking")
     .map((e) => e.chunk)
     .join("");
-  assert.equal(joinedText, payload);
+  assert.equal(joinedText, payload + secondBurst);
   assert.equal(joinedThinking, "Switching to thinking");
 
   // Verify no emitted chunk ends with an unpaired high surrogate
@@ -2262,8 +2276,6 @@ rl.on("line", (line) => {
           turn_id: turnId,
           phase: "tool_call",
           tool_name: "write",
-          title: "Writing file",
-          status: "in_progress",
         },
       }) + "\\n");
     }, 10);

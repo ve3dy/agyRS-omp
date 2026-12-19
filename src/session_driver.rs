@@ -32,15 +32,32 @@ pub(crate) struct InFlightPrompt {
     usage: UsageTracker,
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedTurnInputs {
+    pub(crate) tools: Arc<Vec<OmpToolDef>>,
+    pub(crate) tool_fingerprint: u64,
+    pub(crate) system_prompt: Option<Arc<str>>,
+    pub(crate) system_prompt_hash: u64,
+}
+
+impl Default for CachedTurnInputs {
+    fn default() -> Self {
+        let empty_tools: Arc<Vec<OmpToolDef>> = Arc::new(Vec::new());
+        Self {
+            tool_fingerprint: fingerprint_tools(&empty_tools),
+            tools: empty_tools,
+            system_prompt: None,
+            system_prompt_hash: hash_str(""),
+        }
+    }
+}
+
 pub(crate) struct ManagedSession {
     pub(crate) account_id: String,
     pub(crate) acp_session_id: String,
     pub(crate) cwd: PathBuf,
     pub(crate) bridge: Option<Arc<SessionBridge>>,
-    pub(crate) cached_tools: Vec<OmpToolDef>,
-    pub(crate) cached_system_prompt: Option<String>,
-    pub(crate) tool_fingerprint: u64,
-    pub(crate) system_prompt_hash: u64,
+    pub(crate) cached_inputs: CachedTurnInputs,
     pub(crate) tool_mode: ToolMode,
     pub(crate) current_model: Option<String>,
     pub(crate) current_effort: Option<String>,
@@ -57,10 +74,7 @@ impl ManagedSession {
         mcp_server: &LoopbackMcpServer,
         backend: Option<(&str, &dyn AcpBackend)>,
     ) {
-        if let Some(bridge) = &self.bridge {
-            mcp_server.unregister(&bridge.bridge_id).await;
-            bridge.fail_all_pending("ACP session closed");
-        }
+        unregister_bridge(mcp_server, self.bridge.as_deref(), "ACP session closed").await;
         self.in_flight.take();
         self.cancelling_prompt.take();
         if let Some((acct_id, b)) = backend
@@ -113,7 +127,7 @@ impl UpdateEmission {
     }
 }
 
-pub(crate) type SessionDeltaCache = HashMap<String, (Vec<OmpToolDef>, Option<String>)>;
+pub(crate) type SessionDeltaCache = HashMap<String, CachedTurnInputs>;
 
 pub(crate) struct SessionDriver {
     sessions: Mutex<HashMap<String, Arc<Mutex<ManagedSession>>>>,
@@ -308,78 +322,91 @@ impl SessionDriver {
 
         self.unregister_turn(&turn_id).await;
 
-        match res {
-            Ok(TurnOutcome::Completed) => {
-                if ephemeral {
-                    self.close_session(&session_id, accounts).await;
-                }
-            }
-            Ok(TurnOutcome::PausedForTools) => {}
-            Ok(TurnOutcome::Aborted) => {
-                if ephemeral {
-                    self.close_session(&session_id, accounts).await;
-                }
-            }
-            Err(err) => {
-                let aborted = *cancel_rx.borrow();
-                self.emit_turn_event(TurnStreamEvent::Error {
-                    turn_id,
-                    message: if aborted {
-                        "Aborted".to_string()
-                    } else {
-                        format!("{err:#}")
-                    },
-                    aborted,
-                });
-                if ephemeral {
-                    self.close_session(&session_id, accounts).await;
-                }
-            }
+        if let Err(err) = &res {
+            let aborted = *cancel_rx.borrow();
+            self.emit_turn_event(TurnStreamEvent::Error {
+                turn_id,
+                message: if aborted {
+                    "Aborted".to_string()
+                } else {
+                    format!("{err:#}")
+                },
+                aborted,
+            });
+        }
+        if ephemeral && !matches!(res, Ok(TurnOutcome::PausedForTools)) {
+            self.close_session(&session_id, accounts).await;
         }
     }
 
-    async fn resolve_effective_inputs(
-        &self,
-        req: &TurnRequest,
-    ) -> (Vec<OmpToolDef>, Option<String>) {
-        let existing_arc = self.sessions.lock().await.get(&req.session_id).cloned();
-        let (cached_tools, cached_sys) = if let Some(arc) = &existing_arc {
+    async fn resolve_effective_inputs(&self, req: &mut TurnRequest) -> CachedTurnInputs {
+        let existing_arc = if req.use_cached_tools || req.use_cached_system_prompt {
+            self.sessions.lock().await.get(&req.session_id).cloned()
+        } else {
+            None
+        };
+        let cached = if let Some(arc) = &existing_arc {
             let s = arc.lock().await;
-            (Some(s.cached_tools.clone()), s.cached_system_prompt.clone())
-        } else if let Some((t, sp)) = self.session_delta_cache.lock().await.get(&req.session_id) {
-            (Some(t.clone()), sp.clone())
+            Some(s.cached_inputs.clone())
+        } else if req.use_cached_tools || req.use_cached_system_prompt {
+            self.session_delta_cache
+                .lock()
+                .await
+                .get(&req.session_id)
+                .cloned()
         } else {
-            (None, None)
+            None
         };
 
-        let tools = if req.use_cached_tools {
-            cached_tools.unwrap_or_default()
+        let (tools, tool_fingerprint) = if req.use_cached_tools {
+            if let Some(c) = &cached {
+                (Arc::clone(&c.tools), c.tool_fingerprint)
+            } else {
+                let empty = Arc::new(Vec::new());
+                let fp = fingerprint_tools(&empty);
+                (empty, fp)
+            }
         } else {
-            req.tools.clone().unwrap_or_default()
+            let raw = req.tools.take().unwrap_or_default();
+            let fp = fingerprint_tools(&raw);
+            (Arc::new(raw), fp)
         };
 
-        let sys_prompt = if req.use_cached_system_prompt {
-            cached_sys
+        let (system_prompt, system_prompt_hash) = if req.use_cached_system_prompt {
+            if let Some(c) = &cached {
+                (c.system_prompt.clone(), c.system_prompt_hash)
+            } else {
+                (None, hash_str(""))
+            }
         } else {
-            extract_system_prompt_text(req.system_prompt.as_ref())
-                .map(|text| sanitize_system_prompt_for_agy(text.trim()))
+            let sp = extract_system_prompt_text(req.system_prompt.as_ref())
+                .map(|text| Arc::<str>::from(sanitize_system_prompt_for_agy(text.trim())));
+            let sh = hash_str(sp.as_deref().unwrap_or(""));
+            (sp, sh)
+        };
+
+        let resolved = CachedTurnInputs {
+            tools,
+            tool_fingerprint,
+            system_prompt,
+            system_prompt_hash,
         };
 
         if !req.ephemeral {
             self.session_delta_cache
                 .lock()
                 .await
-                .insert(req.session_id.clone(), (tools.clone(), sys_prompt.clone()));
+                .insert(req.session_id.clone(), resolved.clone());
         }
 
-        (tools, sys_prompt)
+        resolved
     }
 
     async fn run_turn_inner(
         &self,
         accounts: &AccountPool,
         models_cache: &RwLock<Vec<DiscoveredModel>>,
-        req: TurnRequest,
+        mut req: TurnRequest,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<TurnOutcome> {
         if *cancel_rx.borrow() {
@@ -393,9 +420,7 @@ impl SessionDriver {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        let (effective_tools, effective_sys_prompt) = self.resolve_effective_inputs(&req).await;
-        let tool_fp = fingerprint_tools(&effective_tools);
-        let sys_hash = hash_str(effective_sys_prompt.as_deref().unwrap_or(""));
+        let effective_inputs = self.resolve_effective_inputs(&mut req).await;
 
         let mut tried_accounts: HashSet<String> = HashSet::new();
         let mut attempt_errors: Vec<(String, String)> = Vec::new();
@@ -447,10 +472,7 @@ impl SessionDriver {
                     &account_id,
                     &req,
                     &cwd,
-                    &effective_tools,
-                    &effective_sys_prompt,
-                    tool_fp,
-                    sys_hash,
+                    &effective_inputs,
                     cancel_rx,
                 )
                 .await
@@ -598,10 +620,7 @@ impl SessionDriver {
         account_id: &str,
         req: &TurnRequest,
         cwd: &Path,
-        effective_tools: &[OmpToolDef],
-        effective_sys_prompt: &Option<String>,
-        tool_fp: u64,
-        sys_hash: u64,
+        effective_inputs: &CachedTurnInputs,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<AttemptOutcome> {
         let cfg = accounts.snapshot_config().await;
@@ -612,8 +631,7 @@ impl SessionDriver {
         };
 
         // Determine if existing session can be reused (must also belong to the same account).
-        let mut need_new_session = true;
-        if let Some(arc) = &existing_arc {
+        let reusable_session = if let Some(arc) = existing_arc {
             let existing = tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancel_rx) => {
@@ -622,117 +640,148 @@ impl SessionDriver {
                 }
                 guard = arc.lock() => guard,
             };
-            let same_env = existing.account_id == account_id
-                && existing.cwd == cwd
-                && existing.tool_mode == cfg.tool_mode
-                && existing.tool_fingerprint == tool_fp
-                && existing.system_prompt_hash == sys_hash;
-            if same_env && existing.sync.prefix_matches(&req.messages) {
-                need_new_session = false;
+            let reset_reason = if existing.account_id != account_id {
+                Some("account_changed")
+            } else if existing.cwd != cwd {
+                Some("cwd_changed")
+            } else if existing.tool_mode != cfg.tool_mode {
+                Some("tool_mode_changed")
+            } else if existing.cached_inputs.tool_fingerprint != effective_inputs.tool_fingerprint {
+                Some("tools_changed")
+            } else if existing.cached_inputs.system_prompt_hash
+                != effective_inputs.system_prompt_hash
+            {
+                Some("system_prompt_changed")
+            } else if !existing.sync.prefix_matches(&req.messages) {
+                Some("prefix_diverged")
+            } else {
+                None
+            };
+            if let Some(reason) = reset_reason {
+                debug!(
+                    omp_session_id = %req.session_id,
+                    acp_session_id = %existing.acp_session_id,
+                    reason,
+                    synced_len = existing.sync.synced_len(),
+                    incoming_len = req.messages.len(),
+                    "rebuilding ACP session instead of reusing warm session"
+                );
+                None
+            } else {
+                drop(existing);
+                Some(arc)
             }
-        }
+        } else {
+            None
+        };
 
-        let sess_arc = if need_new_session {
-            if let Some(old_arc) = self.sessions.lock().await.remove(&req.session_id) {
-                let mut old = old_arc.lock().await;
-                old.teardown(&self.mcp_server, Some((account_id, backend.as_ref())))
-                    .await;
-            }
-
-            let (bridge_opt, mcp_servers, renamed) =
-                if cfg.tool_mode == ToolMode::Bridged && !effective_tools.is_empty() {
-                    let bridge = SessionBridge::new(effective_tools);
-                    self.mcp_server.register(Arc::clone(&bridge)).await;
-                    let url = self.mcp_server.url_for(&bridge.bridge_id);
-                    let renamed = bridge.renamed_tools();
-                    let server = McpHttpServer::new(OMP_MCP_SERVER_NAME, url, &bridge.bearer_token);
-                    (Some(bridge), vec![server], renamed)
-                } else {
-                    (None, vec![], vec![])
-                };
-
-            let sys_append = build_system_prompt_append(
-                effective_sys_prompt.as_deref(),
-                cfg.tool_mode,
-                effective_tools,
-                &renamed,
-            );
-
-            let created = tokio::select! {
-                biased;
-                _ = wait_for_cancel(cancel_rx) => {
-                    if let Some(bridge) = &bridge_opt {
-                        self.mcp_server.unregister(&bridge.bridge_id).await;
-                        bridge.fail_all_pending("Cancelled by user");
-                    }
-                    self.emit_aborted(&req.turn_id);
-                    return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
+        let sess_arc = match reusable_session {
+            Some(arc) => arc,
+            None => {
+                if let Some(old_arc) = self.sessions.lock().await.remove(&req.session_id) {
+                    let mut old = old_arc.lock().await;
+                    old.teardown(&self.mcp_server, Some((account_id, backend.as_ref())))
+                        .await;
                 }
-                res = backend.session_new(cwd, mcp_servers, Some(&sys_append)) => {
-                    match res {
-                        Ok(c) => c,
-                        Err(err) => {
-                            if let Some(bridge) = &bridge_opt {
-                                self.mcp_server.unregister(&bridge.bridge_id).await;
-                                bridge.fail_all_pending("ACP session creation failed");
+
+                let effective_tools = effective_inputs.tools.as_slice();
+                let (bridge_opt, mcp_servers, renamed) =
+                    if cfg.tool_mode == ToolMode::Bridged && !effective_tools.is_empty() {
+                        let bridge = SessionBridge::new(effective_tools);
+                        self.mcp_server.register(Arc::clone(&bridge)).await;
+                        let url = self.mcp_server.url_for(&bridge.bridge_id);
+                        let renamed = bridge.renamed_tools();
+                        let server =
+                            McpHttpServer::new(OMP_MCP_SERVER_NAME, url, &bridge.bearer_token);
+                        (Some(bridge), vec![server], renamed)
+                    } else {
+                        (None, vec![], vec![])
+                    };
+
+                let sys_append = build_system_prompt_append(
+                    effective_inputs.system_prompt.as_deref(),
+                    cfg.tool_mode,
+                    effective_tools,
+                    &renamed,
+                );
+
+                let created = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(cancel_rx) => {
+                        unregister_bridge(
+                            &self.mcp_server,
+                            bridge_opt.as_deref(),
+                            "Cancelled by user",
+                        )
+                        .await;
+                        self.emit_aborted(&req.turn_id);
+                        return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
+                    }
+                    res = backend.session_new(cwd, mcp_servers, Some(&sys_append)) => {
+                        match res {
+                            Ok(c) => c,
+                            Err(err) => {
+                                unregister_bridge(
+                                    &self.mcp_server,
+                                    bridge_opt.as_deref(),
+                                    "ACP session creation failed",
+                                )
+                                .await;
+                                return Err(err).context("failed to create ACP session");
                             }
-                            return Err(err).context("failed to create ACP session");
                         }
                     }
-                }
-            };
-            accounts.mark_warmed(true);
+                };
+                accounts.mark_warmed(true);
 
-            // If cancelled or switched to another account while `session/new` was in flight,
-            // unregister the bridge bearer token immediately instead of leaking a stale session.
-            let backend_still_matches = accounts.backend_matches(account_id, &backend).await;
-            if *cancel_rx.borrow() || !backend_still_matches {
-                if let Some(bridge) = &bridge_opt {
-                    self.mcp_server.unregister(&bridge.bridge_id).await;
-                    bridge.fail_all_pending("ACP session discarded");
+                // If cancelled or switched to another account while `session/new` was in flight,
+                // unregister the bridge bearer token immediately instead of leaking a stale session.
+                let backend_still_matches = accounts.backend_matches(account_id, &backend).await;
+                if *cancel_rx.borrow() || !backend_still_matches {
+                    unregister_bridge(
+                        &self.mcp_server,
+                        bridge_opt.as_deref(),
+                        "ACP session discarded",
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        backend.session_close(&created.session_id),
+                    )
+                    .await;
+                    if *cancel_rx.borrow() {
+                        self.emit_aborted(&req.turn_id);
+                        return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
+                    }
+                    return Ok(AttemptOutcome::Failed {
+                        message: "Active account changed while creating ACP session".to_string(),
+                        emitted_any_content: false,
+                    });
                 }
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    backend.session_close(&created.session_id),
-                )
-                .await;
-                if *cancel_rx.borrow() {
-                    self.emit_aborted(&req.turn_id);
-                    return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
-                }
-                return Ok(AttemptOutcome::Failed {
-                    message: "Active account changed while creating ACP session".to_string(),
-                    emitted_any_content: false,
-                });
+
+                let (initial_model, initial_effort) =
+                    extract_current_model_and_effort(&created.config_options);
+
+                let managed = Arc::new(Mutex::new(ManagedSession {
+                    account_id: account_id.to_string(),
+                    acp_session_id: created.session_id,
+                    cwd: cwd.to_path_buf(),
+                    bridge: bridge_opt,
+                    cached_inputs: effective_inputs.clone(),
+                    tool_mode: cfg.tool_mode,
+                    current_model: initial_model,
+                    current_effort: initial_effort,
+                    sync: ConversationSync::new(),
+                    in_flight: None,
+                    cancelling_prompt: None,
+                }));
+
+                self.sessions
+                    .lock()
+                    .await
+                    .insert(req.session_id.clone(), Arc::clone(&managed));
+                managed
             }
-
-            let (initial_model, initial_effort) =
-                extract_current_model_and_effort(&created.config_options);
-
-            let managed = Arc::new(Mutex::new(ManagedSession {
-                account_id: account_id.to_string(),
-                acp_session_id: created.session_id,
-                cwd: cwd.to_path_buf(),
-                bridge: bridge_opt,
-                cached_tools: effective_tools.to_vec(),
-                cached_system_prompt: effective_sys_prompt.clone(),
-                tool_fingerprint: tool_fp,
-                system_prompt_hash: sys_hash,
-                tool_mode: cfg.tool_mode,
-                current_model: initial_model,
-                current_effort: initial_effort,
-                sync: ConversationSync::new(),
-                in_flight: None,
-                cancelling_prompt: None,
-            }));
-
-            self.sessions
-                .lock()
-                .await
-                .insert(req.session_id.clone(), Arc::clone(&managed));
-            managed
-        } else {
-            existing_arc.unwrap()
         };
 
         if *cancel_rx.borrow() {
@@ -1175,34 +1224,27 @@ impl SessionDriver {
         loop {
             let now = tokio::time::Instant::now();
             let rem = tail_deadline.saturating_duration_since(now);
-            if rem.is_zero() {
-                let current_pending = bridge.pending_count();
-                if current_pending > seen_pending && now < hard_deadline {
-                    seen_pending = current_pending;
-                    tail_deadline = (now + idle_tail).min(hard_deadline);
-                    continue;
-                }
-                break;
-            }
-            match tokio::time::timeout(rem, inflight.stream.updates_rx.recv()).await {
-                Ok(Some(ev)) => {
-                    emission.merge(self.handle_session_update(inflight, turn_id, ev));
-                    let next_now = tokio::time::Instant::now();
-                    seen_pending = bridge.pending_count();
-                    tail_deadline = (next_now + idle_tail).min(hard_deadline);
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    let current_pending = bridge.pending_count();
-                    let next_now = tokio::time::Instant::now();
-                    if current_pending > seen_pending && next_now < hard_deadline {
-                        seen_pending = current_pending;
+            if !rem.is_zero() {
+                match tokio::time::timeout(rem, inflight.stream.updates_rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        emission.merge(self.handle_session_update(inflight, turn_id, ev));
+                        let next_now = tokio::time::Instant::now();
+                        seen_pending = bridge.pending_count();
                         tail_deadline = (next_now + idle_tail).min(hard_deadline);
                         continue;
                     }
-                    break;
+                    Ok(None) => break,
+                    Err(_) => {}
                 }
             }
+            let current_pending = bridge.pending_count();
+            let next_now = tokio::time::Instant::now();
+            if current_pending > seen_pending && next_now < hard_deadline {
+                seen_pending = current_pending;
+                tail_deadline = (next_now + idle_tail).min(hard_deadline);
+                continue;
+            }
+            break;
         }
         emission
     }
@@ -1273,20 +1315,10 @@ pub(crate) fn extract_progress_tool_name(info: &AcpToolCallInfo) -> Option<Strin
         return None;
     }
 
-    let stripped = if let Some(rest) = raw.strip_prefix("mcp__") {
-        if let Some((server, tool)) = rest.split_once("__")
-            && is_bridged_omp_server_name(server)
-        {
-            tool
-        } else {
-            raw
-        }
-    } else if let Some((server, tool)) = raw.split_once("__")
-        && is_bridged_omp_server_name(server)
-    {
-        tool
-    } else {
-        raw
+    let candidate = raw.strip_prefix("mcp__").unwrap_or(raw);
+    let stripped = match candidate.split_once("__") {
+        Some((server, tool)) if is_bridged_omp_server_name(server) => tool,
+        _ => raw,
     };
 
     let clean = stripped.trim();
@@ -1316,7 +1348,18 @@ fn format_turn_errors(errors: &[(String, String)]) -> anyhow::Error {
     )
 }
 
-async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+async fn unregister_bridge(
+    mcp_server: &LoopbackMcpServer,
+    bridge: Option<&SessionBridge>,
+    reason: &str,
+) {
+    if let Some(bridge) = bridge {
+        mcp_server.unregister(&bridge.bridge_id).await;
+        bridge.fail_all_pending(reason);
+    }
+}
+
+pub(crate) async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }

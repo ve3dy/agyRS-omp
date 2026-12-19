@@ -118,6 +118,18 @@ verify_sha256() {
   fi
 }
 
+verify_if_listed() {
+  local sums_file="$1"
+  local file="$2"
+  local name="$3"
+  [[ -f "$sums_file" ]] || return 0
+  local expected
+  expected="$(awk -v f="$name" '$2 == f || $2 == "*"f {print $1; exit}' "$sums_file")"
+  if [[ -n "$expected" ]]; then
+    verify_sha256 "$file" "$expected"
+  fi
+}
+
 install_from_source() {
   command -v git >/dev/null 2>&1 || die "git is required for source install."
   command -v cargo >/dev/null 2>&1 || die "Rust/cargo is required for source install (https://rustup.rs)."
@@ -181,27 +193,15 @@ install_from_release() {
   log "Downloading agyRS-omp ${tag:-latest} (${asset})..."
   curl -fsSL "$bin_url" -o "$tmpdir/$asset"
 
-  local has_sums=0
   if [[ -n "$sums_url" ]]; then
     curl -fsSL "$sums_url" -o "$tmpdir/SHA256SUMS.txt"
-    has_sums=1
-    local expected_bin
-    expected_bin="$(awk -v f="$asset" '$2 == f || $2 == "*"f {print $1; exit}' "$tmpdir/SHA256SUMS.txt")"
-    if [[ -n "$expected_bin" ]]; then
-      verify_sha256 "$tmpdir/$asset" "$expected_bin"
-    fi
+    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset" "$asset"
   fi
 
   local manifest_files=""
   if [[ -n "$manifest_url" ]]; then
     curl -fsSL "$manifest_url" -o "$tmpdir/plugin-manifest.json"
-    if [[ "$has_sums" -eq 1 ]]; then
-      local expected_manifest
-      expected_manifest="$(awk '$2 == "plugin-manifest.json" || $2 == "*plugin-manifest.json" {print $1; exit}' "$tmpdir/SHA256SUMS.txt")"
-      if [[ -n "$expected_manifest" ]]; then
-        verify_sha256 "$tmpdir/plugin-manifest.json" "$expected_manifest"
-      fi
-    fi
+    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/plugin-manifest.json" "plugin-manifest.json"
     local files_section
     files_section="$(tr -d '\r\n' < "$tmpdir/plugin-manifest.json" | sed -n 's/.*"files"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p')"
     if [[ -n "$files_section" ]]; then
@@ -212,7 +212,7 @@ install_from_release() {
     manifest_files="index.js"
   fi
 
-  local plugin_file asset_name escaped_asset file_url expected_js
+  local plugin_file asset_name escaped_asset file_url
   while IFS= read -r plugin_file; do
     [[ -z "$plugin_file" ]] && continue
     validate_plugin_filename "$plugin_file" || die "Invalid plugin filename in manifest: $plugin_file"
@@ -221,12 +221,7 @@ install_from_release() {
     file_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/${escaped_asset}\"" | tr -d '"' | head -n1 || true)"
     if [[ -n "$file_url" ]]; then
       curl -fsSL "$file_url" -o "$tmpdir/$asset_name"
-      if [[ "$has_sums" -eq 1 ]]; then
-        expected_js="$(awk -v f="$asset_name" '$2 == f || $2 == "*"f {print $1; exit}' "$tmpdir/SHA256SUMS.txt")"
-        if [[ -n "$expected_js" ]]; then
-          verify_sha256 "$tmpdir/$asset_name" "$expected_js"
-        fi
-      fi
+      verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset_name" "$asset_name"
     else
       curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag:-main}/plugin/${plugin_file}" -o "$tmpdir/$asset_name"
     fi
@@ -236,13 +231,7 @@ EOF
 
   if [[ -n "$pkg_url" ]]; then
     curl -fsSL "$pkg_url" -o "$tmpdir/package.json"
-    if [[ "$has_sums" -eq 1 ]]; then
-      local expected_pkg
-      expected_pkg="$(awk '$2 == "package.json" || $2 == "*package.json" {print $1; exit}' "$tmpdir/SHA256SUMS.txt")"
-      if [[ -n "$expected_pkg" ]]; then
-        verify_sha256 "$tmpdir/package.json" "$expected_pkg"
-      fi
-    fi
+    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/package.json" "package.json"
   else
     curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag:-main}/package.json" -o "$tmpdir/package.json"
   fi

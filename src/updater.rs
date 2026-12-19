@@ -1,6 +1,7 @@
 use crate::config::{now_ms, update_check_path};
 use crate::fs_util::{write_file_atomic, write_private_file_atomic};
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -344,30 +345,14 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
         let current_exe =
             std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
 
-        let bin_url = validate_github_download_url(&bin_asset.download_url)?;
-        let bin_bytes = client
-            .get(bin_url)
-            .send()
-            .await
-            .with_context(|| format!("failed to download {}", bin_asset.name))?
-            .error_for_status()?
-            .bytes()
-            .await?;
-
-        if let Some(sums) = &checksums {
-            let expected_hex = sums.get(&bin_asset.name).with_context(|| {
-                format!(
-                    "SHA256SUMS.txt is missing a checksum entry for {}",
-                    bin_asset.name
-                )
-            })?;
-            verify_sha256(&bin_bytes, expected_hex, &bin_asset.name)?;
-        }
+        let bin_bytes =
+            download_verified_asset(&client, &bin_asset, checksums.as_ref(), &bin_asset.name)
+                .await?;
 
         // Download and verify all plugin JS modules BEFORE replacing the binary so a failed
         // download, invalid manifest, or checksum mismatch never leaves binary and JS out of sync.
-        let mut pending_plugin_files: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
-        let mut pending_package_json: Option<(PathBuf, Vec<u8>)> = None;
+        let mut pending_plugin_files: Vec<(String, PathBuf, Bytes)> = Vec::new();
+        let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
 
         if let Some(plugin_dir) = detect_installed_plugin_dir(&current_exe) {
             let manifest_files = if let Some(manifest_asset) = check
@@ -375,24 +360,13 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
                 .iter()
                 .find(|a| a.name == "plugin-manifest.json")
             {
-                let manifest_url = validate_github_download_url(&manifest_asset.download_url)?;
-                let manifest_bytes = client
-                    .get(manifest_url)
-                    .send()
-                    .await
-                    .context("failed to download plugin-manifest.json")?
-                    .error_for_status()?
-                    .bytes()
-                    .await?;
-                if let Some(sums) = &checksums {
-                    let expected_hex = sums.get(&manifest_asset.name).with_context(|| {
-                        format!(
-                            "SHA256SUMS.txt is missing a checksum entry for {}",
-                            manifest_asset.name
-                        )
-                    })?;
-                    verify_sha256(&manifest_bytes, expected_hex, &manifest_asset.name)?;
-                }
+                let manifest_bytes = download_verified_asset(
+                    &client,
+                    manifest_asset,
+                    checksums.as_ref(),
+                    "plugin-manifest.json",
+                )
+                .await?;
                 let manifest_str = std::str::from_utf8(&manifest_bytes)
                     .context("plugin-manifest.json is not valid UTF-8")?;
                 Some(parse_plugin_manifest(manifest_str)?)
@@ -402,26 +376,15 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
 
             let planned = plan_plugin_assets(&check.assets, manifest_files.as_deref())?;
             for (dest_name, asset) in planned {
-                let asset_url = validate_github_download_url(&asset.download_url)?;
-                let bytes = client
-                    .get(asset_url)
-                    .send()
-                    .await
-                    .with_context(|| format!("failed to download updated plugin/{dest_name}"))?
-                    .error_for_status()?
-                    .bytes()
-                    .await?;
-                if let Some(sums) = &checksums {
-                    let expected_hex = sums.get(&asset.name).with_context(|| {
-                        format!(
-                            "SHA256SUMS.txt is missing a checksum entry for {}",
-                            asset.name
-                        )
-                    })?;
-                    verify_sha256(&bytes, expected_hex, &asset.name)?;
-                }
+                let bytes = download_verified_asset(
+                    &client,
+                    &asset,
+                    checksums.as_ref(),
+                    &format!("updated plugin/{dest_name}"),
+                )
+                .await?;
                 let dest_path = plugin_dir.join(&dest_name);
-                pending_plugin_files.push((dest_name, dest_path, bytes.to_vec()));
+                pending_plugin_files.push((dest_name, dest_path, bytes));
             }
 
             // Keep standalone install's package.json in sync when shipped in the release.
@@ -431,31 +394,21 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             {
                 let pkg_path = install_root.join("package.json");
                 if pkg_path.is_file() {
-                    let pkg_url = validate_github_download_url(&pkg_asset.download_url)?;
-                    let pkg_bytes = client
-                        .get(pkg_url)
-                        .send()
-                        .await
-                        .context("failed to download updated package.json")?
-                        .error_for_status()?
-                        .bytes()
-                        .await?;
-                    if let Some(sums) = &checksums {
-                        let expected_hex = sums.get(&pkg_asset.name).with_context(|| {
-                            format!(
-                                "SHA256SUMS.txt is missing a checksum entry for {}",
-                                pkg_asset.name
-                            )
-                        })?;
-                        verify_sha256(&pkg_bytes, expected_hex, &pkg_asset.name)?;
-                    }
-                    pending_package_json = Some((pkg_path, pkg_bytes.to_vec()));
+                    let pkg_bytes = download_verified_asset(
+                        &client,
+                        pkg_asset,
+                        checksums.as_ref(),
+                        "updated package.json",
+                    )
+                    .await?;
+                    pending_package_json = Some((pkg_path, pkg_bytes));
                 }
             }
         }
 
         // Write helper modules before `index.js` so relative ESM imports resolve even if interrupted.
-        pending_plugin_files.sort_by_key(|(name, _, _)| (name == "index.js", name.clone()));
+        pending_plugin_files
+            .sort_by(|a, b| (a.0 == "index.js", &a.0).cmp(&(b.0 == "index.js", &b.0)));
 
         replace_executable_atomic(&current_exe, &bin_bytes)?;
         for (_, dest_path, bytes) in pending_plugin_files {
@@ -490,6 +443,35 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             .release_url
             .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases"))
     )
+}
+
+async fn download_verified_asset(
+    client: &reqwest::Client,
+    asset: &ReleaseAssetInfo,
+    checksums: Option<&HashMap<String, String>>,
+    label: &str,
+) -> Result<Bytes> {
+    let url = validate_github_download_url(&asset.download_url)?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {label}"))?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    if let Some(sums) = checksums {
+        let expected_hex = sums.get(&asset.name).with_context(|| {
+            format!(
+                "SHA256SUMS.txt is missing a checksum entry for {}",
+                asset.name
+            )
+        })?;
+        verify_sha256(&bytes, expected_hex, &asset.name)?;
+    }
+
+    Ok(bytes)
 }
 
 fn replace_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {

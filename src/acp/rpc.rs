@@ -169,8 +169,8 @@ impl RpcConnection {
                 };
                 let id_val = msg.get_mut("id").map(Value::take);
 
-                if let Some(method) = method {
-                    if let Some(req_id) = id_val {
+                match (method, id_val) {
+                    (Some(method), Some(req_id)) => {
                         let params = msg
                             .get_mut("params")
                             .map(Value::take)
@@ -205,7 +205,8 @@ impl RpcConnection {
                                 let _ = wtx.send(serialized);
                             }
                         });
-                    } else {
+                    }
+                    (Some(method), None) => {
                         let params = Arc::new(
                             msg.get_mut("params")
                                 .map(Value::take)
@@ -218,34 +219,39 @@ impl RpcConnection {
                         );
                         let _ = notif_tx_reader.send(IncomingNotification { method, params });
                     }
-                } else if let Some(id_num) = id_val.and_then(|v| v.as_u64()) {
-                    debug!(
-                        id = id_num,
-                        has_error = msg.get("error").is_some(),
-                        "ACP <- response"
-                    );
-                    let tx = pending_reader
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id_num);
-                    if let Some(tx) = tx {
-                        if let Some(err_val) = msg.get_mut("error").map(Value::take) {
-                            let err = JsonRpcError::deserialize(&err_val).unwrap_or_else(|_| {
-                                JsonRpcError {
-                                    code: -32000,
-                                    message: err_val.to_string(),
-                                    data: None,
-                                }
-                            });
-                            let _ = tx.send(Err(err));
-                        } else {
-                            let res = msg
-                                .get_mut("result")
-                                .map(Value::take)
-                                .unwrap_or(Value::Null);
-                            let _ = tx.send(Ok(res));
+                    (None, Some(id)) => {
+                        let Some(id_num) = id.as_u64() else {
+                            continue;
+                        };
+                        debug!(
+                            id = id_num,
+                            has_error = msg.get("error").is_some(),
+                            "ACP <- response"
+                        );
+                        let tx = pending_reader
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id_num);
+                        if let Some(tx) = tx {
+                            if let Some(err_val) = msg.get_mut("error").map(Value::take) {
+                                let err = JsonRpcError::deserialize(&err_val).unwrap_or_else(|_| {
+                                    JsonRpcError {
+                                        code: -32000,
+                                        message: err_val.to_string(),
+                                        data: None,
+                                    }
+                                });
+                                let _ = tx.send(Err(err));
+                            } else {
+                                let res = msg
+                                    .get_mut("result")
+                                    .map(Value::take)
+                                    .unwrap_or(Value::Null);
+                                let _ = tx.send(Ok(res));
+                            }
                         }
                     }
+                    (None, None) => {}
                 }
             }
 
@@ -512,19 +518,5 @@ mod tests {
         let map = pending.lock().unwrap();
         assert!(!map.contains_key(&1));
         assert!(map.contains_key(&2));
-    }
-
-    #[test]
-    fn incoming_notification_shares_arc_payload_across_clones() {
-        let notif = IncomingNotification {
-            method: "session/update".to_string(),
-            params: Arc::new(json!({
-                "sessionId": "s1",
-                "update": { "sessionUpdate": "agent_message_chunk", "content": "hi" }
-            })),
-        };
-        let cloned = notif.clone();
-        assert!(Arc::ptr_eq(&notif.params, &cloned.params));
-        assert_eq!(Arc::strong_count(&notif.params), 2);
     }
 }

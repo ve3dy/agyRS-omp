@@ -4,7 +4,6 @@ export const TURN_ACTIVITY_WIDGET_KEY = "agyrs-acp-turn-activity";
 export const TURN_ACTIVITY_SHOW_DELAY_MS = 4000;
 export const TURN_ACTIVITY_CONNECTING_DELAY_MS = 4000;
 export const TURN_ACTIVITY_ELAPSED_AFTER_MS = 15000;
-export const TURN_ACTIVITY_WARN_AFTER_MS = 90000;
 export const IMAGE_PULSE_FRAMES = [
   { glyph: "○", tone: "dim" },
   { glyph: "◎", tone: "muted" },
@@ -35,15 +34,38 @@ export function formatElapsedDuration(ms) {
   return mins === 0 ? `${hours}h` : `${hours}h ${mins}m`;
 }
 
+function normalizeToolName(toolName) {
+  if (typeof toolName !== "string") return null;
+  const trimmed = toolName.trim();
+  return trimmed || null;
+}
+
 function resolvePhaseBaseLabel(phase, toolName) {
   if (phase === "retrying") {
     return "Reconnecting";
   }
   if (phase === "post_stream") {
-    const cleanTool = typeof toolName === "string" ? toolName.trim() : "";
+    const cleanTool = normalizeToolName(toolName);
     return cleanTool ? `Preparing ${cleanTool}` : "Preparing tool call";
   }
   return "Thinking";
+}
+
+function resolveActivityCopy({
+  phase = "connecting",
+  toolName = null,
+  silentSinceMs,
+  now = Date.now(),
+  elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
+}) {
+  const silentMs =
+    typeof silentSinceMs === "number" && Number.isFinite(silentSinceMs)
+      ? Math.max(0, now - silentSinceMs)
+      : 0;
+  const elapsedSecs = Math.floor(silentMs / 1000);
+  const showElapsed = silentMs >= elapsedAfterMs && elapsedSecs > 0;
+  const baseLabel = resolvePhaseBaseLabel(phase, toolName);
+  return { baseLabel, silentMs, showElapsed };
 }
 
 export function buildTurnActivitySpans({
@@ -55,13 +77,13 @@ export function buildTurnActivitySpans({
   elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
 }) {
   const frame = IMAGE_PULSE_FRAMES[Math.abs(Math.floor(frameIndex)) % IMAGE_PULSE_FRAMES.length];
-  const silentMs =
-    typeof silentSinceMs === "number" && Number.isFinite(silentSinceMs)
-      ? Math.max(0, now - silentSinceMs)
-      : 0;
-  const elapsedSecs = Math.floor(silentMs / 1000);
-  const showElapsed = silentMs >= elapsedAfterMs && elapsedSecs > 0;
-  const baseLabel = resolvePhaseBaseLabel(phase, toolName);
+  const { baseLabel, silentMs, showElapsed } = resolveActivityCopy({
+    phase,
+    toolName,
+    silentSinceMs,
+    now,
+    elapsedAfterMs,
+  });
 
   if (showElapsed) {
     return [
@@ -77,23 +99,9 @@ export function buildTurnActivitySpans({
   ];
 }
 
-export function formatTurnActivityWorkingMessage({
-  phase = "connecting",
-  toolName = null,
-  silentSinceMs,
-  now = Date.now(),
-  elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
-}) {
-  const silentMs =
-    typeof silentSinceMs === "number" && Number.isFinite(silentSinceMs)
-      ? Math.max(0, now - silentSinceMs)
-      : 0;
-  const elapsedSecs = Math.floor(silentMs / 1000);
-  const baseLabel = resolvePhaseBaseLabel(phase, toolName);
-  const suffix =
-    silentMs >= elapsedAfterMs && elapsedSecs > 0
-      ? ` (${formatElapsedDuration(silentMs)})`
-      : "";
+export function formatTurnActivityWorkingMessage(opts) {
+  const { baseLabel, silentMs, showElapsed } = resolveActivityCopy(opts);
+  const suffix = showElapsed ? ` (${formatElapsedDuration(silentMs)})` : "";
   return `${baseLabel}${suffix}…`;
 }
 
@@ -257,11 +265,7 @@ export function startTurnActivityMonitor(
     noteActivity(nextPhase, meta = null) {
       if (stopped) return;
       if (nextPhase) phase = nextPhase;
-      if (meta && typeof meta.toolName === "string" && meta.toolName.trim()) {
-        toolName = meta.toolName.trim();
-      } else {
-        toolName = null;
-      }
+      toolName = normalizeToolName(meta?.toolName);
       silentSinceMs = Date.now();
       if (meta?.immediate) {
         clearTimeout(delayTimer);

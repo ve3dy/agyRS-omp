@@ -118,8 +118,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
 
     let runtime = Runtime::new(config, event_tx).await?;
 
-    // Dedicated stdout writer (NDJSON): serializes typed OutboundEvents and JSON RPC replies
-    // directly into a reusable byte buffer without an intermediate `serde_json::Value` hop.
+    // Dedicated stdout writer (NDJSON)
     let writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         let mut buf = Vec::<u8>::with_capacity(1024);

@@ -54,18 +54,10 @@ export function mapUsage(u) {
 export function snapshotPartial(partial, openIdx) {
   let content;
   if (openIdx === undefined) {
-    content = partial.content.map((blk) =>
-      blk.type === "toolCall"
-        ? { ...blk, arguments: blk.arguments }
-        : { ...blk }
-    );
+    content = partial.content.map((blk) => ({ ...blk }));
   } else if (openIdx >= 0 && openIdx < partial.content.length) {
     content = partial.content.slice();
-    const blk = content[openIdx];
-    content[openIdx] =
-      blk.type === "toolCall"
-        ? { ...blk, arguments: blk.arguments }
-        : { ...blk };
+    content[openIdx] = { ...content[openIdx] };
   } else {
     content = partial.content.slice();
   }
@@ -124,23 +116,31 @@ function updateCanonicalHash(hash, value) {
 }
 
 /**
- * Deterministic parameter-aware structural signature for `context.tools`
- * so schema changes never hit a stale IPC cache, matching Rust's `fingerprint_tools`.
+ * Deterministic, order-independent, parameter-aware structural signature for `context.tools`
+ * so schema changes never hit a stale IPC cache and tool reordering never forces a 1 MB resend,
+ * matching Rust's `fingerprint_tools`.
  */
 export function buildToolsSignature(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return "0";
-  const hash = crypto.createHash("sha256");
-  hash.update(`${tools.length}:`);
+  const perTool = new Array(tools.length);
   for (let i = 0; i < tools.length; i++) {
     const t = tools[i] || {};
-    hash.update(String(t.name || ""));
-    hash.update("\0");
-    hash.update(typeof t.description === "string" ? t.description : "");
-    hash.update("\0");
-    updateCanonicalHash(hash, t.parameters ?? null);
-    hash.update("\n");
+    const th = crypto.createHash("sha256");
+    th.update(String(t.name || ""));
+    th.update("\0");
+    th.update(typeof t.description === "string" ? t.description : "");
+    th.update("\0");
+    updateCanonicalHash(th, t.parameters ?? null);
+    perTool[i] = th.digest("hex");
   }
-  return `${tools.length}:${hash.digest("hex")}`;
+  perTool.sort();
+  const combined = crypto.createHash("sha256");
+  combined.update(`${tools.length}:`);
+  for (let i = 0; i < perTool.length; i++) {
+    combined.update(perTool[i]);
+    combined.update("\n");
+  }
+  return `${tools.length}:${combined.digest("hex")}`;
 }
 
 export function buildSystemPromptSignature(sp) {
@@ -294,7 +294,7 @@ function resolveDeadlineMs(deadline) {
   return null;
 }
 
-export function createStreamSimple({ bridge, store, pi, hostTui, pacerOptions = {} }) {
+export function createStreamSimple({ bridge, store, pi, hostTui }) {
   return function streamSimple(model, context, options = {}) {
     const stream = new AssistantEventStream();
     const turnId = store.nextTurnId("t");
@@ -344,30 +344,23 @@ export function createStreamSimple({ bridge, store, pi, hostTui, pacerOptions = 
           blk.duration = Math.max(0, Math.round(performance.now() - thinkingStartMs));
           thinkingStartMs = null;
         }
-        const closedIdx = openIdx;
-        openKind = null;
-        openIdx = -1;
         stream.push({
           type: "thinking_end",
-          contentIndex: closedIdx,
+          contentIndex: openIdx,
           content: blk.thinking,
           partial: snapshotPartial(partial, -1),
         });
       } else if (openKind === "text" && openIdx >= 0) {
         const blk = partial.content[openIdx];
-        const closedIdx = openIdx;
-        openKind = null;
-        openIdx = -1;
         stream.push({
           type: "text_end",
-          contentIndex: closedIdx,
+          contentIndex: openIdx,
           content: blk.text,
           partial: snapshotPartial(partial, -1),
         });
-      } else {
-        openKind = null;
-        openIdx = -1;
       }
+      openKind = null;
+      openIdx = -1;
     };
 
     const emitContentDelta = (kind, delta) => {
@@ -417,9 +410,6 @@ export function createStreamSimple({ bridge, store, pi, hostTui, pacerOptions = 
     };
 
     const pacer = new LiveStreamPacer({
-      ...pacerOptions,
-      ...(options.paceIntervalMs !== undefined ? { paceIntervalMs: options.paceIntervalMs } : {}),
-      ...(options.paceEnabled !== undefined ? { enabled: options.paceEnabled } : {}),
       onEmit: emitContentDelta,
     });
 
@@ -505,11 +495,9 @@ export function createStreamSimple({ bridge, store, pi, hostTui, pacerOptions = 
           if (ev.phase === "retrying") {
             turnActivity.noteActivity("retrying", { immediate: true });
           } else if (ev.phase === "tool_call") {
+            const trimmedTool = typeof ev.tool_name === "string" ? ev.tool_name.trim() : "";
             turnActivity.noteActivity("post_stream", {
-              toolName:
-                typeof ev.tool_name === "string" && ev.tool_name.trim()
-                  ? ev.tool_name.trim()
-                  : null,
+              toolName: trimmedTool || null,
               immediate: true,
             });
           } else {

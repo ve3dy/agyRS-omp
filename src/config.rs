@@ -18,10 +18,6 @@ pub const CUSTOM_API_ID: &str = "antigravity-acp-v1";
 pub const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
 pub const DEFAULT_IDLE_STALL_TIMEOUT_SECS: u64 = 180;
 
-fn default_idle_stall_timeout_secs() -> u64 {
-    DEFAULT_IDLE_STALL_TIMEOUT_SECS
-}
-
 /// Clamp idle stall timeout seconds: `0` stays `0` (disabled), non-zero clamps to `15..=3600`.
 pub fn clamp_idle_stall_timeout_secs(secs: u64) -> u64 {
     if secs == 0 {
@@ -103,11 +99,7 @@ pub struct PluginConfig {
     pub permission_mode: PermissionMode,
     pub batch_coalesce_ms: u64,
     pub tool_call_timeout_secs: u64,
-    #[serde(
-        rename = "idleStallTimeoutSecs",
-        alias = "idle_stall_timeout_secs",
-        default = "default_idle_stall_timeout_secs"
-    )]
+    #[serde(rename = "idleStallTimeoutSecs", alias = "idle_stall_timeout_secs")]
     pub idle_stall_timeout_secs: u64,
     pub image_model: String,
     pub image_effort: String,

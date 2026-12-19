@@ -318,8 +318,6 @@ export function getAgyrsArgumentCompletions(prefix, options = {}) {
   return null;
 }
 
-export const getAgyrsCommandCompletions = getAgyrsArgumentCompletions;
-
 export function suggestNextAccountName(accounts) {
   const existing = new Set(
     (Array.isArray(accounts) ? accounts : []).map((a) => String(a?.id || "").toLowerCase())

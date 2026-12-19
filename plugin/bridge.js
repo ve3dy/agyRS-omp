@@ -229,7 +229,6 @@ export class RustBridgeClient {
 
   _failAll(err, child) {
     for (const [, entry] of this._pending) {
-      clearTimeout(entry.timer);
       entry.reject(err);
     }
     this._pending.clear();
@@ -285,7 +284,6 @@ export class RustBridgeClient {
         const entry = this._pending.get(msg.reqId);
         if (entry) {
           this._pending.delete(msg.reqId);
-          clearTimeout(entry.timer);
           if (msg.ok) entry.resolve(msg.result);
           else entry.reject(new Error(msg.error || "Rust bridge error"));
         }
@@ -320,7 +318,7 @@ export class RustBridgeClient {
     }
   }
 
-  request(cmd, payload = {}, options = {}) {
+  request(cmd, payload = {}) {
     return new Promise((resolve, reject) => {
       try {
         this._ensureRunning();
@@ -333,26 +331,10 @@ export class RustBridgeClient {
         reject(new Error("agyrs-omp sidecar stdin is unavailable"));
         return;
       }
-      const timeoutMs =
-        typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-          ? options.timeoutMs
-          : 0;
-      let timer = null;
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const entry = this._pending.get(reqId);
-          if (!entry) return;
-          this._pending.delete(reqId);
-          reject(new Error(`agyrs-omp sidecar request '${cmd}' timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-        timer.unref?.();
-      }
-      this._pending.set(reqId, { resolve, reject, timer });
+      this._pending.set(reqId, { resolve, reject });
       const line = JSON.stringify({ cmd, reqId, ...payload }) + "\n";
       this._proc.stdin.write(line, (err) => {
         if (err) {
-          const entry = this._pending.get(reqId);
-          clearTimeout(entry?.timer);
           this._pending.delete(reqId);
           reject(err);
         }

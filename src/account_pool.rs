@@ -1,6 +1,6 @@
 use crate::accounts::{
-    AccountHealthTracker, AccountProfile, FailoverReason, account_root_dir, accounts_root_dir,
-    derive_account_id_from_email, ensure_account_home_dir, probe_account_status,
+    AccountHealthTracker, AccountProfile, AccountAuthProbe, FailoverReason, account_root_dir,
+    accounts_root_dir, derive_account_id_from_email, ensure_account_home_dir, probe_account_status,
     probe_account_usage, run_browser_oauth_login, run_browser_oauth_login_in_home, run_cli_logout,
     sweep_stale_pending_account_dirs, validate_account_id,
 };
@@ -147,6 +147,45 @@ impl AccountPool {
         }
     }
 
+    pub(crate) async fn sync_probes_metadata<'a>(
+        &self,
+        probes: impl IntoIterator<Item = (&'a str, &'a AccountAuthProbe)> + Clone,
+    ) {
+        let needs_update = {
+            let cfg = self.config.read().await;
+            probes.clone().into_iter().any(|(id, probe)| {
+                cfg.find_account(id).is_some_and(|a| {
+                    if probe.signed_in && probe.email.is_some() {
+                        a.email != probe.email
+                    } else if !probe.signed_in {
+                        a.email.is_some() || a.tier_name.is_some()
+                    } else {
+                        false
+                    }
+                })
+            })
+        };
+        if needs_update {
+            let _ = self
+                .mutate_config(|cfg| {
+                    for (id, probe) in probes {
+                        if probe.signed_in && probe.email.is_some() {
+                            cfg.update_account_metadata(id, probe.email.clone(), None);
+                        } else if !probe.signed_in {
+                            cfg.clear_account_metadata(id);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+    }
+
+    pub(crate) async fn sync_probe_metadata(&self, account_id: &str, probe: &AccountAuthProbe) {
+        self.sync_probes_metadata(std::iter::once((account_id, probe)))
+            .await;
+    }
+
     pub(crate) async fn persist_account_tier_if_changed(&self, account_id: &str, tier: String) {
         let needs_update = {
             let cfg = self.config.read().await;
@@ -253,11 +292,10 @@ impl AccountPool {
                         to = %desired_account,
                         "active account changed; respawning agy acp backend"
                     );
-                    stale_backend = guard.take().map(|a| a.backend);
                 } else {
                     warn!("existing agy acp process is no longer alive; reconnecting");
-                    stale_backend = guard.take().map(|a| a.backend);
                 }
+                stale_backend = guard.take().map(|a| a.backend);
                 reconnected = true;
             }
 
@@ -344,7 +382,7 @@ impl AccountPool {
             .await;
     }
 
-    pub(crate) async fn reset_acp_backend_with_cancel(
+    async fn reset_acp_backend_with_cancel(
         &self,
         session_driver: &SessionDriver,
         cancel_turns: bool,
@@ -435,34 +473,10 @@ impl AccountPool {
                 }
             }
             if !auth_probes.is_empty() {
-                let needs_update = {
-                    let cfg = self.config.read().await;
-                    auth_probes.iter().any(|(id, probe)| {
-                        cfg.find_account(id).is_some_and(|a| {
-                            if probe.signed_in && probe.email.is_some() {
-                                a.email != probe.email
-                            } else if !probe.signed_in {
-                                a.email.is_some() || a.tier_name.is_some()
-                            } else {
-                                false
-                            }
-                        })
-                    })
-                };
-                if needs_update {
-                    let _ = self
-                        .mutate_config(|cfg| {
-                            for (id, probe) in &auth_probes {
-                                if probe.signed_in && probe.email.is_some() {
-                                    cfg.update_account_metadata(id, probe.email.clone(), None);
-                                } else if !probe.signed_in {
-                                    cfg.clear_account_metadata(id);
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await;
-                }
+                self.sync_probes_metadata(
+                    auth_probes.iter().map(|(id, probe)| (id.as_str(), probe)),
+                )
+                .await;
             }
         }
 
@@ -565,46 +579,47 @@ impl AccountPool {
 
             let (profile, prev_active) = {
                 let _op_guard = self.account_op_lock.lock().await;
-                let mut cfg = self.config.write().await;
-                let apply_add = |target_cfg: &mut PluginConfig| -> Result<(AccountProfile, String)> {
-                    let existing_ids: HashSet<String> =
-                        target_cfg.accounts.iter().map(|a| a.id.clone()).collect();
-                    let final_id = match validated_explicit.as_ref() {
-                        Some(id) => {
-                            if existing_ids.contains(id) {
-                                anyhow::bail!("Account '{id}' already exists");
+                let res = self
+                    .mutate_config(|target_cfg| {
+                        let existing_ids: HashSet<String> =
+                            target_cfg.accounts.iter().map(|a| a.id.clone()).collect();
+                        let final_id = match validated_explicit.as_ref() {
+                            Some(id) => {
+                                if existing_ids.contains(id) {
+                                    anyhow::bail!("Account '{id}' already exists");
+                                }
+                                id.clone()
                             }
-                            id.clone()
+                            None => {
+                                derive_account_id_from_email(probe.email.as_deref(), &existing_ids)
+                            }
+                        };
+
+                        let prev = target_cfg.active_account.clone();
+                        let mut profile = target_cfg.add_account(&final_id)?;
+                        if probe.email.is_some() {
+                            target_cfg.update_account_metadata(
+                                &profile.id,
+                                probe.email.clone(),
+                                None,
+                            );
+                            profile.email = probe.email.clone();
                         }
-                        None => derive_account_id_from_email(probe.email.as_deref(), &existing_ids),
-                    };
+                        target_cfg.set_active_account(&profile.id)?;
 
-                    let prev = target_cfg.active_account.clone();
-                    let mut profile = target_cfg.add_account(&final_id)?;
-                    if probe.email.is_some() {
-                        target_cfg.update_account_metadata(&profile.id, probe.email.clone(), None);
-                        profile.email = probe.email.clone();
-                    }
-                    target_cfg.set_active_account(&profile.id)?;
-
-                    if self.persist_config {
-                        let final_root = account_root_dir(&final_id);
-                        move_staged_account_dir(
-                            &staging_root,
-                            &final_root,
-                            target_cfg.app_data_dir.as_deref(),
-                        )?;
-                    } else {
-                        let _ = remove_dir_all_resilient(&staging_root);
-                    }
-                    Ok((profile, prev))
-                };
-
-                let res = if self.persist_config {
-                    cfg.update_on_disk(apply_add)
-                } else {
-                    apply_add(&mut cfg)
-                };
+                        if self.persist_config {
+                            let final_root = account_root_dir(&final_id);
+                            move_staged_account_dir(
+                                &staging_root,
+                                &final_root,
+                                target_cfg.app_data_dir.as_deref(),
+                            )?;
+                        } else {
+                            let _ = remove_dir_all_resilient(&staging_root);
+                        }
+                        Ok((profile, prev))
+                    })
+                    .await;
                 match res {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -897,15 +912,7 @@ impl AccountPool {
         if self.use_cli_oauth_login && method == "oauth-personal" {
             let (target, agy_bin) = {
                 let cfg = self.config.read().await;
-                let target = match raw_id {
-                    Some(id) => {
-                        let norm = validate_account_id(id)?;
-                        cfg.find_account(&norm)
-                            .cloned()
-                            .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?
-                    }
-                    None => cfg.active_account_profile(),
-                };
+                let target = resolve_account(&cfg, raw_id)?;
                 if target.disabled {
                     anyhow::bail!(
                         "Account '{}' is disabled. Enable it first with `/agyrs account enable {}`",
@@ -1004,86 +1011,72 @@ impl AccountPool {
             None
         };
 
-        let (account_id, backend) = match self.ensure_acp_with_account(session_driver).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                if switched_for_login {
-                    self.revert_login_switch(&prev_active, session_driver).await;
-                }
-                return Err(err);
+        let login_res: Result<Value> = async {
+            let (account_id, backend) = self.ensure_acp_with_account(session_driver).await?;
+            if let Some(want) = &expected_id
+                && &account_id != want
+            {
+                anyhow::bail!(
+                    "Active account changed to '{account_id}' before authenticating '{want}'; aborting login"
+                );
             }
-        };
-        if let Some(want) = &expected_id
-            && &account_id != want
-        {
-            if switched_for_login {
-                self.revert_login_switch(&prev_active, session_driver).await;
-            }
-            anyhow::bail!(
-                "Active account changed to '{account_id}' before authenticating '{want}'; aborting login"
-            );
-        }
-        let res = match backend.authenticate(method).await {
-            Ok(r) => r,
-            Err(err) => {
-                if switched_for_login {
-                    self.revert_login_switch(&prev_active, session_driver).await;
-                }
-                return Err(err);
-            }
-        };
-        self.account_health.lock().await.clear(&account_id);
+            let res = backend.authenticate(method).await?;
+            self.account_health.lock().await.clear(&account_id);
 
-        let (agy_bin_opt, acct_profile) = {
-            let cfg = self.config.read().await;
-            (
-                cfg.resolve_agy_bin().ok(),
-                cfg.find_account(&account_id).cloned(),
-            )
-        };
-        let mut email = acct_profile.as_ref().and_then(|a| a.email.clone());
-        let mut signed_in: Option<bool> = None;
-        let mut probe_warning: Option<String> = None;
-        if let (Some(bin), Some(profile)) = (agy_bin_opt, acct_profile) {
-            match probe_account_status(&bin, &profile).await {
-                Ok(probe) => {
-                    if !probe.signed_in {
-                        if switched_for_login {
-                            self.revert_login_switch(&prev_active, session_driver).await;
+            let (agy_bin_opt, acct_profile) = {
+                let cfg = self.config.read().await;
+                (
+                    cfg.resolve_agy_bin().ok(),
+                    cfg.find_account(&account_id).cloned(),
+                )
+            };
+            let mut email = acct_profile.as_ref().and_then(|a| a.email.clone());
+            let mut signed_in: Option<bool> = None;
+            let mut probe_warning: Option<String> = None;
+            if let (Some(bin), Some(profile)) = (agy_bin_opt, acct_profile) {
+                match probe_account_status(&bin, &profile).await {
+                    Ok(probe) => {
+                        if !probe.signed_in {
+                            anyhow::bail!(
+                                "Authentication completed, but account '{account_id}' is still not signed in"
+                            );
                         }
-                        anyhow::bail!(
-                            "Authentication completed, but account '{account_id}' is still not signed in"
-                        );
+                        signed_in = Some(true);
+                        if probe.email.is_some() {
+                            email = probe.email.clone();
+                            let _ = self
+                                .mutate_config(|cfg| {
+                                    cfg.update_account_metadata(&account_id, probe.email, None);
+                                    Ok(())
+                                })
+                                .await;
+                        }
                     }
-                    signed_in = Some(true);
-                    if probe.email.is_some() {
-                        email = probe.email.clone();
-                        let _ = self
-                            .mutate_config(|cfg| {
-                                cfg.update_account_metadata(&account_id, probe.email, None);
-                                Ok(())
-                            })
-                            .await;
+                    Err(err) => {
+                        probe_warning = Some(format!("{err:#}"));
                     }
-                }
-                Err(err) => {
-                    probe_warning = Some(format!("{err:#}"));
                 }
             }
-        }
 
-        let mut out = json!({
-            "account": account_id,
-            "method": method,
-            "email": email,
-            "signedIn": signed_in,
-            "verified": signed_in == Some(true),
-            "result": res,
-        });
-        if let Some(warn_msg) = probe_warning {
-            out["probeWarning"] = json!(warn_msg);
+            let mut out = json!({
+                "account": account_id,
+                "method": method,
+                "email": email,
+                "signedIn": signed_in,
+                "verified": signed_in == Some(true),
+                "result": res,
+            });
+            if let Some(warn_msg) = probe_warning {
+                out["probeWarning"] = json!(warn_msg);
+            }
+            Ok(out)
         }
-        Ok(out)
+        .await;
+
+        if login_res.is_err() && switched_for_login {
+            self.revert_login_switch(&prev_active, session_driver).await;
+        }
+        login_res
     }
 
     pub(crate) async fn logout_account(
@@ -1094,15 +1087,7 @@ impl AccountPool {
         let _op_guard = self.account_op_lock.lock().await;
         let (target, is_active, cfg_snap) = {
             let cfg = self.config.read().await;
-            let target = match raw_id {
-                Some(id) => {
-                    let norm = validate_account_id(id)?;
-                    cfg.find_account(&norm)
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?
-                }
-                None => cfg.active_account_profile(),
-            };
+            let target = resolve_account(&cfg, raw_id)?;
             let is_active = target.id == cfg.active_account;
             (target, is_active, cfg.clone())
         };
@@ -1118,18 +1103,19 @@ impl AccountPool {
                 .map(|a| Arc::clone(&a.backend))
         };
 
-        if let Some(backend) = running_backend {
-            if backend.is_alive().await {
-                match backend.logout().await {
-                    Ok(res) => result = res,
-                    Err(err) => {
-                        warn!(account = %target.id, "ACP logout RPC failed: {err:#}");
-                        warnings.push(format!("ACP logout failed: {err:#}"));
-                    }
+        let should_reset = running_backend.is_some() || is_active;
+        if let Some(backend) = running_backend
+            && backend.is_alive().await
+        {
+            match backend.logout().await {
+                Ok(res) => result = res,
+                Err(err) => {
+                    warn!(account = %target.id, "ACP logout RPC failed: {err:#}");
+                    warnings.push(format!("ACP logout failed: {err:#}"));
                 }
             }
-            self.reset_acp_backend(session_driver).await;
-        } else if is_active {
+        }
+        if should_reset {
             self.reset_acp_backend(session_driver).await;
         }
 
@@ -1165,14 +1151,7 @@ impl AccountPool {
         let cfg = self.snapshot_config().await;
         let bin = cfg.resolve_agy_bin()?;
         let targets = match raw_id {
-            Some(id) => {
-                let norm = validate_account_id(id)?;
-                let acct = cfg
-                    .find_account(&norm)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))?;
-                vec![acct]
-            }
+            Some(id) => vec![resolve_account(&cfg, Some(id))?],
             None => cfg.accounts.clone(),
         };
 
@@ -1322,5 +1301,17 @@ impl AccountPool {
         );
 
         Some(next_id)
+    }
+}
+
+fn resolve_account(cfg: &PluginConfig, raw_id: Option<&str>) -> Result<AccountProfile> {
+    match raw_id {
+        Some(id) => {
+            let norm = validate_account_id(id)?;
+            cfg.find_account(&norm)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown account '{norm}'"))
+        }
+        None => Ok(cfg.active_account_profile()),
     }
 }

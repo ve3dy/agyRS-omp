@@ -13,6 +13,13 @@ function Write-Log([string]$Msg) {
   Write-Host "[agyrs-omp] $Msg"
 }
 
+function Assert-Sha256([hashtable]$ExpectedSums, [string]$Path, [string]$AssetName) {
+  if ($ExpectedSums.ContainsKey($AssetName)) {
+    $Actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($Actual -ne $ExpectedSums[$AssetName]) { throw "SHA-256 mismatch for $AssetName" }
+  }
+}
+
 if ($Uninstall) {
   if (Get-Command omp -ErrorAction SilentlyContinue) {
     try { omp plugin uninstall agyrs-omp | Out-Null } catch {}
@@ -65,19 +72,13 @@ try {
     }
   }
 
-  if ($ExpectedSums.ContainsKey($Asset)) {
-    $Actual = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Actual -ne $ExpectedSums[$Asset]) { throw "SHA-256 mismatch for $Asset" }
-  }
+  Assert-Sha256 $ExpectedSums $TmpBin $Asset
 
   $PluginFiles = @("index.js")
   if ($ManifestAsset) {
     $TmpManifest = Join-Path $TmpDir "plugin-manifest.json"
     Invoke-WebRequest -Uri $ManifestAsset.browser_download_url -OutFile $TmpManifest
-    if ($ExpectedSums.ContainsKey("plugin-manifest.json")) {
-      $Actual = (Get-FileHash -Path $TmpManifest -Algorithm SHA256).Hash.ToLowerInvariant()
-      if ($Actual -ne $ExpectedSums["plugin-manifest.json"]) { throw "SHA-256 mismatch for plugin-manifest.json" }
-    }
+    Assert-Sha256 $ExpectedSums $TmpManifest "plugin-manifest.json"
     $ParsedManifest = Get-Content -Raw $TmpManifest | ConvertFrom-Json
     if ($ParsedManifest.files -and $ParsedManifest.files.Count -gt 0) {
       $PluginFiles = @($ParsedManifest.files)
@@ -93,10 +94,7 @@ try {
     $PluginAsset = $Release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
     if ($PluginAsset) {
       Invoke-WebRequest -Uri $PluginAsset.browser_download_url -OutFile $TmpPluginFile
-      if ($ExpectedSums.ContainsKey($AssetName)) {
-        $Actual = (Get-FileHash -Path $TmpPluginFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($Actual -ne $ExpectedSums[$AssetName]) { throw "SHA-256 mismatch for $AssetName" }
-      }
+      Assert-Sha256 $ExpectedSums $TmpPluginFile $AssetName
     } else {
       Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/plugin/$FileName" -OutFile $TmpPluginFile
     }
@@ -104,10 +102,7 @@ try {
 
   if ($PkgAsset) {
     Invoke-WebRequest -Uri $PkgAsset.browser_download_url -OutFile $TmpPkg
-    if ($ExpectedSums.ContainsKey("package.json")) {
-      $Actual = (Get-FileHash -Path $TmpPkg -Algorithm SHA256).Hash.ToLowerInvariant()
-      if ($Actual -ne $ExpectedSums["package.json"]) { throw "SHA-256 mismatch for package.json" }
-    }
+    Assert-Sha256 $ExpectedSums $TmpPkg "package.json"
   } else {
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/package.json" -OutFile $TmpPkg
   }

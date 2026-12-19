@@ -6,7 +6,6 @@ import { defaultSessionStore } from "./lifecycle.js";
 export const IMAGE_MESSAGE_TYPE = "agyrs-nano-banana-image";
 export const IMAGE_LOADING_WIDGET_KEY = "agyrs-nano-banana-loading";
 const MAX_PREVIEW_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_BLOB_CACHE_ENTRIES = 64;
 
 export async function loadHostTui() {
   try {
@@ -212,9 +211,9 @@ function resolveInlineImageFromBase64(img, hostTui, store) {
     if (spec && img.path) {
       try {
         const st = fs.statSync(img.path);
-        store.setBoundedBlobCache(`file:${img.path}:${st.mtimeMs}:${st.size}`, spec, MAX_BLOB_CACHE_ENTRIES);
+        store.setBoundedBlobCache(`file:${img.path}:${st.mtimeMs}:${st.size}`, spec);
       } catch {
-        store.setBoundedBlobCache(`path:${img.path}`, spec, MAX_BLOB_CACHE_ENTRIES);
+        store.setBoundedBlobCache(`path:${img.path}`, spec);
       }
     }
     return spec;
@@ -234,7 +233,7 @@ function resolveInlineImageFromPath(filePath, hostTui, store) {
     const buf = fs.readFileSync(filePath);
     const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     const spec = registerInlineImageBytes(u8, undefined, filePath, hostTui);
-    if (spec) store.setBoundedBlobCache(cacheKey, spec, MAX_BLOB_CACHE_ENTRIES);
+    if (spec) store.setBoundedBlobCache(cacheKey, spec);
     return spec;
   } catch {
     return store.getBlobCache(`path:${filePath}`) || null;

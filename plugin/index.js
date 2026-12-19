@@ -40,12 +40,10 @@ export {
   TURN_ACTIVITY_CONNECTING_DELAY_MS,
   TURN_ACTIVITY_ELAPSED_AFTER_MS,
   TURN_ACTIVITY_SHOW_DELAY_MS,
-  TURN_ACTIVITY_WARN_AFTER_MS,
   TURN_ACTIVITY_WIDGET_KEY,
 } from "./activity.js";
 export {
   getAgyrsArgumentCompletions,
-  getAgyrsCommandCompletions,
   handleAgyrsAccountCommand,
   handleAgyrsLoginCommand,
   handleAgyrsLogoutCommand,

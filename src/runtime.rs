@@ -274,28 +274,36 @@ impl Runtime {
         self.accounts.reply_permission(permission_id, allowed).await;
     }
 
+    async fn discover_and_store_models(
+        &self,
+        account_id: &str,
+        backend: &dyn AcpBackend,
+        cwd: &Path,
+    ) -> Result<ModelsCache> {
+        let cache = discover_models(backend, cwd).await?;
+        if !cache.models.is_empty() {
+            let _ = cache.save();
+            *self.models_cache.write().await = cache.models.clone();
+        }
+        if let Some(tier) = &cache.tier_name {
+            self.accounts
+                .persist_account_tier_if_changed(account_id, tier.clone())
+                .await;
+        }
+        Ok(cache)
+    }
+
     /// Pre-connect the ACP process AND boot its Go language server + OAuth + model catalog
     /// in the background so the user's first prompt skips the ~1s cold start completely.
     pub async fn warmup(&self, cwd: &Path) -> Result<()> {
         let (account_id, backend) = self.ensure_acp_with_account().await?;
-        if self.accounts.try_claim_warmup() {
-            match discover_models(backend.as_ref(), cwd).await {
-                Ok(cache) => {
-                    if !cache.models.is_empty() {
-                        let _ = cache.save();
-                        *self.models_cache.write().await = cache.models;
-                    }
-                    if let Some(tier) = cache.tier_name {
-                        self.accounts
-                            .persist_account_tier_if_changed(&account_id, tier)
-                            .await;
-                    }
-                }
-                Err(err) => {
-                    self.accounts.mark_warmed(false);
-                    debug!("background ACP warmup probe failed: {err:#}");
-                }
-            }
+        if self.accounts.try_claim_warmup()
+            && let Err(err) = self
+                .discover_and_store_models(&account_id, backend.as_ref(), cwd)
+                .await
+        {
+            self.accounts.mark_warmed(false);
+            debug!("background ACP warmup probe failed: {err:#}");
         }
         Ok(())
     }
@@ -309,16 +317,9 @@ impl Runtime {
         cwd: &Path,
     ) -> Result<(Arc<dyn AcpBackend>, ModelsCache)> {
         let (account_id, backend) = self.ensure_acp_with_account().await?;
-        let cache = discover_models(backend.as_ref(), cwd).await?;
-        if !cache.models.is_empty() {
-            let _ = cache.save();
-            *self.models_cache.write().await = cache.models.clone();
-        }
-        if let Some(tier) = &cache.tier_name {
-            self.accounts
-                .persist_account_tier_if_changed(&account_id, tier.clone())
-                .await;
-        }
+        let cache = self
+            .discover_and_store_models(&account_id, backend.as_ref(), cwd)
+            .await?;
         Ok((backend, cache))
     }
 
@@ -337,30 +338,9 @@ impl Runtime {
             if let Some(bin) = agy_bin_opt
                 && let Ok(probe) = probe_account_status(&bin, &active_acct).await
             {
-                if probe.signed_in && probe.email.is_some() {
-                    if active_acct.email != probe.email {
-                        let acct_id = active_acct.id.clone();
-                        let email = probe.email;
-                        let _ = self
-                            .accounts
-                            .mutate_config(|cfg| {
-                                cfg.update_account_metadata(&acct_id, email, None);
-                                Ok(())
-                            })
-                            .await;
-                    }
-                } else if !probe.signed_in
-                    && (active_acct.email.is_some() || active_acct.tier_name.is_some())
-                {
-                    let acct_id = active_acct.id.clone();
-                    let _ = self
-                        .accounts
-                        .mutate_config(|cfg| {
-                            cfg.clear_account_metadata(&acct_id);
-                            Ok(())
-                        })
-                        .await;
-                }
+                self.accounts
+                    .sync_probe_metadata(&active_acct.id, &probe)
+                    .await;
             }
         }
 
@@ -380,27 +360,10 @@ impl Runtime {
                 active_sessions,
             )),
             Err(err) => {
-                let active_acct = cfg.active_account_profile();
-                Ok(json!({
-                    "ok": false,
-                    "error": format!("{err:#}"),
-                    "agyBin": agy_bin,
-                    "activeAccount": active_acct.id,
-                    "activeAccountEmail": active_acct.email,
-                    "accountCount": cfg.accounts.len(),
-                    "enabledAccountCount": cfg.enabled_account_count(),
-                    "autoFailover": cfg.auto_failover,
-                    "failoverCooldownSecs": cfg.failover_cooldown_secs,
-                    "toolMode": cfg.tool_mode,
-                    "permissionMode": cfg.permission_mode,
-                    "dangerouslySkipPermissions": cfg.should_skip_agy_permissions(cfg.guard_profile()),
-                    "isolateGeminiDir": cfg.isolate_gemini_dir,
-                    "includeDefaultCustomizations": cfg.include_default_customizations,
-                    "batchCoalesceMs": cfg.batch_coalesce_ms,
-                    "idleStallTimeoutSecs": cfg.idle_stall_timeout_secs,
-                    "activeSessions": active_sessions,
-                    "config": &cfg,
-                }))
+                let mut map = build_doctor_base_json(false, &agy_bin, &cfg, active_sessions);
+                map.insert("error".to_string(), json!(format!("{err:#}")));
+                map.insert("config".to_string(), json!(&cfg));
+                Ok(Value::Object(map))
             }
         }
     }
@@ -510,30 +473,22 @@ impl Runtime {
     }
 }
 
-/// Shared doctor JSON schema used by BOTH CLI `agyrs-omp doctor` and IPC `doctor`.
-pub fn build_doctor_report_json(
+fn build_doctor_base_json(
+    ok: bool,
     agy_bin: &str,
-    init: &crate::acp::protocol::InitializeResult,
-    cache: &ModelsCache,
     cfg: &PluginConfig,
     active_sessions: usize,
-) -> Value {
+) -> serde_json::Map<String, Value> {
     let active_acct = cfg.active_account_profile();
-    json!({
-        "ok": true,
+    let Value::Object(map) = json!({
+        "ok": ok,
         "agyBin": agy_bin,
-        "protocolVersion": init.protocol_version,
-        "agentInfo": init.agent_info,
-        "authMethods": init.auth_methods,
         "activeAccount": active_acct.id,
         "activeAccountEmail": active_acct.email,
         "accountCount": cfg.accounts.len(),
         "enabledAccountCount": cfg.enabled_account_count(),
         "autoFailover": cfg.auto_failover,
         "failoverCooldownSecs": cfg.failover_cooldown_secs,
-        "tierName": cache.tier_name,
-        "modelCount": cache.models.len(),
-        "models": cache.models,
         "toolMode": cfg.tool_mode,
         "permissionMode": cfg.permission_mode,
         "dangerouslySkipPermissions": cfg.should_skip_agy_permissions(cfg.guard_profile()),
@@ -542,12 +497,36 @@ pub fn build_doctor_report_json(
         "batchCoalesceMs": cfg.batch_coalesce_ms,
         "idleStallTimeoutSecs": cfg.idle_stall_timeout_secs,
         "activeSessions": active_sessions,
-        "nanoBanana": {
+    }) else {
+        unreachable!("json! object literal is always Value::Object");
+    };
+    map
+}
+
+/// Shared doctor JSON schema used by BOTH CLI `agyrs-omp doctor` and IPC `doctor`.
+pub fn build_doctor_report_json(
+    agy_bin: &str,
+    init: &crate::acp::protocol::InitializeResult,
+    cache: &ModelsCache,
+    cfg: &PluginConfig,
+    active_sessions: usize,
+) -> Value {
+    let mut map = build_doctor_base_json(true, agy_bin, cfg, active_sessions);
+    map.insert("protocolVersion".to_string(), json!(init.protocol_version));
+    map.insert("agentInfo".to_string(), json!(init.agent_info));
+    map.insert("authMethods".to_string(), json!(init.auth_methods));
+    map.insert("tierName".to_string(), json!(cache.tier_name));
+    map.insert("modelCount".to_string(), json!(cache.models.len()));
+    map.insert("models".to_string(), json!(cache.models));
+    map.insert(
+        "nanoBanana".to_string(),
+        json!({
             "available": true,
             "via": "invoke_subagent(image-generator)",
             "dispatcherModel": cfg.image_model
-        }
-    })
+        }),
+    );
+    Value::Object(map)
 }
 
 #[cfg(test)]
@@ -2970,5 +2949,209 @@ mod tests {
         );
         assert_eq!(text, "progress-ok");
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[tokio::test]
+    async fn warm_acp_session_survives_omp_image_omission_and_spotlight_trimming_but_resets_on_edit()
+    {
+        let backend = FakeBackend::new(true);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(PluginConfig::default(), tx, connector)
+            .await
+            .unwrap();
+
+        let read_tool = OmpToolDef {
+            name: "read".into(),
+            description: "Read file".into(),
+            parameters: json!({"type": "object"}),
+        };
+
+        // Turn 1: user message with an image triggers a bridged MCP `read` call and pauses in-flight.
+        let req1 = TurnRequest {
+            turn_id: "cache-t1".into(),
+            session_id: "s_cache_warm".into(),
+            model_id: "gemini-4-neon".into(),
+            reasoning: None,
+            disable_reasoning: false,
+            cwd: None,
+            system_prompt: Some(json!("Sys")),
+            use_cached_system_prompt: false,
+            tools: Some(vec![read_tool]),
+            use_cached_tools: false,
+            tool_choice: None,
+            ephemeral: false,
+            messages: vec![json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect this file"},
+                    {"type": "image", "data": "OLD_SCREENSHOT_BASE64", "mimeType": "image/webp"}
+                ]
+            })],
+        };
+        let c1 = rt.register_turn("cache-t1").await;
+        Arc::clone(&rt).run_turn(req1, c1).await;
+
+        let mut tc_id = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::ToolCall { id, .. },
+            } = ev
+            {
+                tc_id = id;
+            }
+        }
+        assert!(!tc_id.is_empty(), "expected bridged MCP tool call");
+        assert_eq!(backend.session_counter.load(Ordering::SeqCst), 1);
+
+        // Turn 2: OMP omits the older user image (provider image limit) while returning the toolResult
+        // for the paused bridged call. Must reuse `fake_sid_1` without tearing down the in-flight bridge.
+        let req2 = TurnRequest {
+            turn_id: "cache-t2".into(),
+            session_id: "s_cache_warm".into(),
+            model_id: "gemini-4-neon".into(),
+            reasoning: None,
+            disable_reasoning: false,
+            cwd: None,
+            system_prompt: None,
+            use_cached_system_prompt: true,
+            tools: None,
+            use_cached_tools: true,
+            tool_choice: None,
+            ephemeral: false,
+            messages: vec![
+                json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "inspect this file"},
+                        {"type": "text", "text": "[1 image omitted: provider image limit]"}
+                    ]
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "checking"},
+                        {"type": "toolCall", "id": tc_id, "name": "read", "arguments": {"path": "README.md"}}
+                    ]
+                }),
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": tc_id,
+                    "toolName": "read",
+                    "isError": false,
+                    "content": [{"type": "text", "text": "full readme contents"}]
+                }),
+            ],
+        };
+        let c2 = rt.register_turn("cache-t2").await;
+        Arc::clone(&rt).run_turn(req2, c2).await;
+
+        let mut t2_done = false;
+        let mut t2_errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::Done { stop_reason, .. },
+                } if stop_reason == "stop" => t2_done = true,
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::Error { message, .. },
+                } => t2_errors.push(message),
+                _ => {}
+            }
+        }
+        assert!(t2_done, "turn 2 should complete on the resumed ACP prompt");
+        assert!(t2_errors.is_empty(), "unexpected errors: {t2_errors:?}");
+        assert_eq!(
+            backend.session_counter.load(Ordering::SeqCst),
+            1,
+            "image omission must NOT tear down the warm ACP session"
+        );
+
+        // Turn 3: OMP also Spotlight-trims the historical toolResult and strips assistant thinking.
+        // Still must reuse `fake_sid_1`.
+        let req3 = TurnRequest {
+            turn_id: "cache-t3".into(),
+            session_id: "s_cache_warm".into(),
+            model_id: "gemini-4-neon".into(),
+            reasoning: None,
+            disable_reasoning: false,
+            cwd: None,
+            system_prompt: None,
+            use_cached_system_prompt: true,
+            tools: None,
+            use_cached_tools: true,
+            tool_choice: None,
+            ephemeral: false,
+            messages: vec![
+                json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "inspect this file"},
+                        {"type": "text", "text": "[1 image omitted: provider image limit]"}
+                    ]
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "toolCall", "id": tc_id, "name": "read", "arguments": {"path": "README.md"}}
+                    ]
+                }),
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": tc_id,
+                    "toolName": "read",
+                    "isError": false,
+                    "content": [{"type": "text", "text": "[display only: compacted/trimmed; verbatim: local://1.log]\n[cut: local://1.log]"}]
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "File read successfully."}]
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "follow-up question"}]
+                }),
+            ],
+        };
+        let c3 = rt.register_turn("cache-t3").await;
+        Arc::clone(&rt).run_turn(req3, c3).await;
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            backend.session_counter.load(Ordering::SeqCst),
+            1,
+            "Spotlight trimming and thinking stripping must NOT tear down the warm ACP session"
+        );
+
+        // Turn 4: Genuine user prompt edit at index 0 MUST tear down and create a fresh session.
+        let req4 = TurnRequest {
+            turn_id: "cache-t4".into(),
+            session_id: "s_cache_warm".into(),
+            model_id: "gemini-4-neon".into(),
+            reasoning: None,
+            disable_reasoning: false,
+            cwd: None,
+            system_prompt: None,
+            use_cached_system_prompt: true,
+            tools: None,
+            use_cached_tools: true,
+            tool_choice: None,
+            ephemeral: false,
+            messages: vec![json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "completely different branched prompt"}]
+            })],
+        };
+        let c4 = rt.register_turn("cache-t4").await;
+        Arc::clone(&rt).run_turn(req4, c4).await;
+        assert_eq!(
+            backend.session_counter.load(Ordering::SeqCst),
+            2,
+            "genuine rewind/edit must rebuild a fresh ACP session"
+        );
     }
 }
