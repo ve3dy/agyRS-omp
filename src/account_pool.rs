@@ -562,10 +562,25 @@ impl AccountPool {
         });
     }
 
+    async fn reload_config_from_disk_if_persisted(&self) {
+        if !self.persist_config {
+            return;
+        }
+        let _write_guard = self.config_write_lock.lock().await;
+        let fallback = self.config.read().await.clone();
+        if let Ok(disk_cfg) =
+            tokio::task::spawn_blocking(move || PluginConfig::load_on_disk_for_update(&fallback))
+                .await
+        {
+            *self.config.write().await = disk_cfg;
+        }
+    }
+
     /// Single-flight automatic failover from `failed_account_id` to the next eligible enabled account.
     ///
-    /// If a concurrent turn already switched away from `failed_account_id` to an untried account,
-    /// adopts that new account without double-failing over or emitting duplicate switch events.
+    /// If a concurrent turn (or another process on disk) already switched away from
+    /// `failed_account_id` to an untried account, adopts that new account without double-failing
+    /// over or emitting duplicate switch events.
     pub(crate) async fn failover_to_next_account(
         &self,
         failed_account_id: &str,
@@ -575,6 +590,7 @@ impl AccountPool {
         sessions: &impl SessionLifecycle,
     ) -> Option<String> {
         let _guard = self.account_op_lock.lock().await;
+        self.reload_config_from_disk_if_persisted().await;
         let now = Instant::now();
 
         let (live_active, auto_failover, cooldown_default, accounts) = {

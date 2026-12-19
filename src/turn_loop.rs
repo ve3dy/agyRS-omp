@@ -1,3 +1,6 @@
+use crate::accounts::{
+    InlineAcpError, InlineAcpErrorKind, classify_failover_error, classify_inline_acp_error_chunk,
+};
 use crate::acp::client::{AcpBackend, PromptStream, wait_for_cancel};
 use crate::acp::protocol::{AcpToolCallInfo, AcpUsage, ConfigOption, SessionUpdateEvent};
 use crate::mcp::bridge::{EmittedToolCall, SessionBridge, omp_tool_result_to_mcp};
@@ -60,6 +63,30 @@ impl UpdateEmission {
     fn merge(&mut self, other: Self) {
         self.any_content |= other.any_content;
         self.visible_text |= other.visible_text;
+    }
+}
+
+struct PendingInlineError {
+    raw_text: String,
+    parsed: InlineAcpError,
+}
+
+fn flush_pending_inline_error(
+    outbound_tx: &mpsc::UnboundedSender<OutboundEvent>,
+    turn_id: &str,
+    pending: &mut Option<PendingInlineError>,
+    emission: &mut UpdateEmission,
+) {
+    if let Some(prev) = pending.take() {
+        emit_turn_event(
+            outbound_tx,
+            TurnStreamEvent::TextDelta {
+                turn_id: turn_id.to_string(),
+                delta: prev.raw_text,
+            },
+        );
+        emission.any_content = true;
+        emission.visible_text = true;
     }
 }
 
@@ -185,6 +212,7 @@ pub(crate) async fn pump_prompt_stream(
 
     let mut updates_closed = false;
     let mut emission = UpdateEmission::default();
+    let mut pending_inline_err: Option<PendingInlineError> = None;
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
@@ -205,7 +233,14 @@ pub(crate) async fn pump_prompt_stream(
                 match maybe_ev {
                     Some(ev) => {
                         last_activity = tokio::time::Instant::now();
-                        emission.merge(handle_prompt_update(outbound_tx, &mut inflight, turn_id, ev));
+                        handle_prompt_update_with_inline_err(
+                            outbound_tx,
+                            &mut inflight,
+                            turn_id,
+                            ev,
+                            &mut pending_inline_err,
+                            &mut emission,
+                        );
                     }
                     None => updates_closed = true,
                 }
@@ -218,6 +253,12 @@ pub(crate) async fn pump_prompt_stream(
                 }
             } => {
                 last_activity = tokio::time::Instant::now();
+                flush_pending_inline_error(
+                    outbound_tx,
+                    turn_id,
+                    &mut pending_inline_err,
+                    &mut emission,
+                );
                 if let Some(bridge) = bridge_opt {
                     // Brief adaptive coalesce window so parallel sibling MCP calls land in the
                     // same batch AND any in-flight `usage_update` notification is captured.
@@ -238,11 +279,40 @@ pub(crate) async fn pump_prompt_stream(
 
             done_res = &mut inflight.stream.done_rx => {
                 while let Ok(ev) = inflight.stream.updates_rx.try_recv() {
-                    emission.merge(handle_prompt_update(outbound_tx, &mut inflight, turn_id, ev));
+                    handle_prompt_update_with_inline_err(
+                        outbound_tx,
+                        &mut inflight,
+                        turn_id,
+                        ev,
+                        &mut pending_inline_err,
+                        &mut emission,
+                    );
                 }
                 match done_res {
                     Ok(Ok(prompt_res)) => {
                         let delta = inflight.usage.take_delta(prompt_res.usage.as_ref());
+                        if let Some(pending) = pending_inline_err.take() {
+                            let is_cancelled = prompt_res.stop_reason == "cancelled";
+                            let bare_has_model_tokens =
+                                pending.parsed.kind == InlineAcpErrorKind::BareBanner
+                                    && (delta.output_tokens > 0 || delta.thought_tokens > 0);
+                            if !is_cancelled && !bare_has_model_tokens {
+                                if let Some(bridge) = bridge_opt {
+                                    bridge.fail_all_pending(&pending.parsed.message);
+                                }
+                                return AttemptOutcome::Failed {
+                                    message: pending.parsed.message,
+                                    emitted_any_content: emission.any_content,
+                                };
+                            }
+                            emit_turn_event(
+                                outbound_tx,
+                                TurnStreamEvent::TextDelta {
+                                    turn_id: turn_id.to_string(),
+                                    delta: pending.raw_text,
+                                },
+                            );
+                        }
                         let stop_reason = map_acp_stop_reason(&prompt_res.stop_reason);
                         emit_turn_event(
                             outbound_tx,
@@ -254,7 +324,12 @@ pub(crate) async fn pump_prompt_stream(
                         );
                         return AttemptOutcome::Turn(TurnOutcome::Completed);
                     }
-                    Ok(Err(err_msg)) => {
+                    Ok(Err(mut err_msg)) => {
+                        if let Some(pending) = pending_inline_err.take()
+                            && classify_failover_error(&err_msg).is_none()
+                        {
+                            err_msg = format!("{err_msg}: {}", pending.parsed.message);
+                        }
                         if let Some(bridge) = bridge_opt {
                             bridge.fail_all_pending(&err_msg);
                         }
@@ -264,7 +339,11 @@ pub(crate) async fn pump_prompt_stream(
                         };
                     }
                     Err(_) => {
-                        let msg = "ACP prompt worker terminated unexpectedly".to_string();
+                        let msg = if let Some(pending) = pending_inline_err.take() {
+                            pending.parsed.message
+                        } else {
+                            "ACP prompt worker terminated unexpectedly".to_string()
+                        };
                         if let Some(bridge) = bridge_opt {
                             bridge.fail_all_pending(&msg);
                         }
@@ -345,6 +424,52 @@ async fn drain_tool_batch(
         break;
     }
     emission
+}
+
+fn handle_prompt_update_with_inline_err(
+    outbound_tx: &mpsc::UnboundedSender<OutboundEvent>,
+    inflight: &mut InFlightPrompt,
+    turn_id: &str,
+    ev: SessionUpdateEvent,
+    pending_inline_err: &mut Option<PendingInlineError>,
+    emission: &mut UpdateEmission,
+) {
+    match ev {
+        SessionUpdateEvent::AgentMessageChunk { ref text, .. } if text.is_empty() => {}
+        SessionUpdateEvent::AgentThoughtChunk { ref text, .. } if text.is_empty() => {}
+        SessionUpdateEvent::AgentMessageChunk { text, .. } => {
+            if pending_inline_err.is_some() {
+                flush_pending_inline_error(outbound_tx, turn_id, pending_inline_err, emission);
+            }
+            if let Some(parsed) = classify_inline_acp_error_chunk(&text)
+                && (parsed.kind == InlineAcpErrorKind::WarningBanner || !emission.any_content)
+            {
+                *pending_inline_err = Some(PendingInlineError {
+                    raw_text: text,
+                    parsed,
+                });
+                return;
+            }
+            emit_turn_event(
+                outbound_tx,
+                TurnStreamEvent::TextDelta {
+                    turn_id: turn_id.to_string(),
+                    delta: text,
+                },
+            );
+            emission.any_content = true;
+            emission.visible_text = true;
+        }
+        SessionUpdateEvent::UsageUpdate { .. } => {
+            emission.merge(handle_prompt_update(outbound_tx, inflight, turn_id, ev));
+        }
+        other => {
+            if pending_inline_err.is_some() {
+                flush_pending_inline_error(outbound_tx, turn_id, pending_inline_err, emission);
+            }
+            emission.merge(handle_prompt_update(outbound_tx, inflight, turn_id, other));
+        }
+    }
 }
 
 fn handle_prompt_update(

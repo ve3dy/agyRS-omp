@@ -820,6 +820,10 @@ mod tests {
     /// Scriptable backend for deterministic multi-account switching & auto-failover tests.
     enum ScriptedBehavior {
         OkReply(String),
+        OkChunksWithUsage {
+            chunks: Vec<String>,
+            usage: Option<AcpUsage>,
+        },
         SessionNewError(String),
         PromptError(String),
         MidStreamError { partial: String, error: String },
@@ -918,6 +922,24 @@ mod tests {
                         let _ = done_tx.send(Ok(PromptResult {
                             stop_reason: "end_turn".into(),
                             usage: None,
+                            meta: None,
+                        }));
+                    });
+                    PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+                }
+                ScriptedBehavior::OkChunksWithUsage { chunks, usage } => {
+                    let chunks = chunks.clone();
+                    let usage = usage.clone();
+                    let worker = tokio::spawn(async move {
+                        for chunk in chunks {
+                            let _ = updates_tx.send(SessionUpdateEvent::AgentMessageChunk {
+                                session_id: session_id.clone(),
+                                text: chunk,
+                            });
+                        }
+                        let _ = done_tx.send(Ok(PromptResult {
+                            stop_reason: "end_turn".into(),
+                            usage,
                             meta: None,
                         }));
                     });
@@ -1100,6 +1122,218 @@ mod tests {
         assert_eq!(text, "answered from work");
         assert_eq!(rt.config_snapshot().await.active_account, "work");
         assert_eq!(*connected.lock().await, vec!["default", "work"]);
+    }
+
+    #[tokio::test]
+    async fn auto_failover_switches_on_inline_agy_quota_message_chunk_and_completes_same_turn() {
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+
+        let connector: BackendConnector = Arc::new(move |c, _| {
+            let acct = c.active_account.clone();
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if acct == "default" {
+                    // Exact wire format emitted by `agy acp` `sendStepUpdatesForGen` + `awaitTurnRelease`
+                    // when hitting `Individual quota reached` (agent_message_chunk + end_turn, no RPC error).
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkChunksWithUsage {
+                        chunks: vec![
+                            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.\n"
+                                .into(),
+                        ],
+                        usage: None,
+                    })
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply(
+                        "answered cleanly from work".into(),
+                    ))
+                };
+                Ok(backend)
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("iq1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("iq1", "s_iq", "skip gofile"), c1)
+            .await;
+
+        let mut text = String::new();
+        let mut saw_switch = false;
+        let mut switch_cooldown = None;
+        let mut saw_done = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::AccountSwitched {
+                    from,
+                    to,
+                    automatic,
+                    cooldown_secs,
+                    ..
+                } => {
+                    assert_eq!(from, "default");
+                    assert_eq!(to, "work");
+                    assert!(automatic);
+                    switch_cooldown = cooldown_secs;
+                    saw_switch = true;
+                }
+                OutboundEvent::TurnEvent { payload } => match payload {
+                    TurnStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                    TurnStreamEvent::Done { stop_reason, .. } => {
+                        assert_eq!(stop_reason, "stop");
+                        saw_done = true;
+                    }
+                    TurnStreamEvent::Error { message, .. } => {
+                        panic!("unexpected error after inline failover: {message}");
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        assert!(saw_switch, "expected automatic AccountSwitched event");
+        assert_eq!(switch_cooldown, Some(3600));
+        assert!(saw_done);
+        assert_eq!(
+            text, "answered cleanly from work",
+            "quota banner must not leak into assistant output before failover"
+        );
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
+    }
+
+    #[tokio::test]
+    async fn auto_failover_handles_bare_quota_chunk_without_false_positives_when_model_generates_tokens() {
+        // 1. Bare quota banner with zero output tokens triggers transparent failover.
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+        let connector: BackendConnector = Arc::new(move |c, _| {
+            let acct = c.active_account.clone();
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if acct == "default" {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkChunksWithUsage {
+                        chunks: vec![
+                            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 15m30s."
+                                .into(),
+                        ],
+                        usage: None,
+                    })
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply("from work".into()))
+                };
+                Ok(backend)
+            })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+        let c1 = rt.register_turn("bare1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("bare1", "s_bare1", "skip gofile"), c1)
+            .await;
+
+        let mut text = String::new();
+        let mut cooldown = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::AccountSwitched { cooldown_secs, .. } => cooldown = cooldown_secs,
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::TextDelta { delta, .. },
+                } => text.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "from work");
+        assert_eq!(cooldown, Some(930));
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
+
+        // 2. Real model reply with output_tokens > 0 echoing the exact banner text MUST NOT fail over.
+        let mut cfg2 = PluginConfig::default();
+        cfg2.add_account("work").unwrap();
+        let connector2: BackendConnector = Arc::new(move |c, _| {
+            assert_eq!(c.active_account, "default");
+            Box::pin(async move {
+                Ok(ScriptedAccountBackend::new(ScriptedBehavior::OkChunksWithUsage {
+                    chunks: vec!["Individual quota reached.".into()],
+                    usage: Some(AcpUsage {
+                        input_tokens: 10,
+                        output_tokens: 4,
+                        total_tokens: 14,
+                        ..Default::default()
+                    }),
+                }) as Arc<dyn AcpBackend>)
+            })
+        });
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let rt2 = Runtime::with_connector(cfg2, tx2, connector2).await.unwrap();
+        let c2 = rt2.register_turn("bare2").await;
+        Arc::clone(&rt2)
+            .run_turn(simple_turn_req("bare2", "s_bare2", "echo that string"), c2)
+            .await;
+
+        let mut text2 = String::new();
+        let mut switched2 = false;
+        while let Ok(ev) = rx2.try_recv() {
+            match ev {
+                OutboundEvent::AccountSwitched { .. } => switched2 = true,
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::TextDelta { delta, .. },
+                } => text2.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert!(!switched2);
+        assert_eq!(text2, "Individual quota reached.");
+        assert_eq!(rt2.config_snapshot().await.active_account, "default");
+    }
+
+    #[tokio::test]
+    async fn mid_stream_inline_quota_warning_arms_next_account_for_subsequent_turns() {
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+
+        let connector: BackendConnector = Arc::new(move |c, _| {
+            let acct = c.active_account.clone();
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if acct == "default" {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkChunksWithUsage {
+                        chunks: vec![
+                            "partial output ".into(),
+                            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.\n"
+                                .into(),
+                        ],
+                        usage: None,
+                    })
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply("from work".into()))
+                };
+                Ok(backend)
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+        let c1 = rt.register_turn("mid_iq").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("mid_iq", "s_mid_iq", "go"), c1)
+            .await;
+
+        let mut text = String::new();
+        let mut err_msg = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                    TurnStreamEvent::Error { message, .. } => err_msg = Some(message),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(text, "partial output ");
+        let err = err_msg.expect("should emit terminal error instead of silent done");
+        assert!(err.contains("Individual quota reached"));
+        assert!(err.contains("work"));
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
     }
 
     #[tokio::test]

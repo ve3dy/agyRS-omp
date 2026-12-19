@@ -403,6 +403,14 @@ impl SessionDriver {
                             .await
                             .is_some()
                     {
+                        emit_turn_event(
+                            &self.outbound_tx,
+                            TurnStreamEvent::TurnProgress {
+                                turn_id: req.turn_id.clone(),
+                                phase: "retrying".to_string(),
+                                tool_name: None,
+                            },
+                        );
                         continue;
                     }
                     return Err(format_turn_errors(&attempt_errors));
@@ -513,6 +521,14 @@ impl SessionDriver {
                             .await;
                         if !emitted_any_content && switched_to.is_some() {
                             attempt_errors.push((account_id, message));
+                            emit_turn_event(
+                                &self.outbound_tx,
+                                TurnStreamEvent::TurnProgress {
+                                    turn_id: req.turn_id.clone(),
+                                    phase: "retrying".to_string(),
+                                    tool_name: None,
+                                },
+                            );
                             continue;
                         }
                         if emitted_any_content {
@@ -565,6 +581,14 @@ impl SessionDriver {
                             .is_some()
                     {
                         attempt_errors.push((account_id, msg));
+                        emit_turn_event(
+                            &self.outbound_tx,
+                            TurnStreamEvent::TurnProgress {
+                                turn_id: req.turn_id.clone(),
+                                phase: "retrying".to_string(),
+                                tool_name: None,
+                            },
+                        );
                         continue;
                     }
                     attempt_errors.push((account_id, msg));

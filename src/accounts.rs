@@ -405,6 +405,16 @@ fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
             "quota exceeded",
             "quota_exceeded",
             "quota exhausted",
+            "quota_exhausted",
+            "quota reached",
+            "quota will reset",
+            "exhausted your capacity",
+            "upgrade your subscription to increase your limits",
+            "daily limit",
+            "daily quota",
+            "quota per day",
+            "insufficient quota",
+            "no quota",
             "weekly limit",
             "five hour limit",
             "5-hour limit",
@@ -426,6 +436,9 @@ fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
         "auth_required",
         "not logged into antigravity",
         "not signed in",
+        "run 'agy login'",
+        "please sign in",
+        "please log in",
         "unauthenticated",
         "invalid_grant",
         "token expired",
@@ -455,8 +468,11 @@ fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
         "503 service unavailable",
         "model is overloaded",
         "server overloaded",
+        "temporarily overloaded",
+        "experiencing high traffic",
         "capacity exhausted",
         "no capacity available",
+        "resource temporarily unavailable",
     ] {
         if lower.contains(cap_pat) {
             return Some(FailoverReason::CapacityOrOverloaded);
@@ -491,7 +507,118 @@ pub fn classify_failover_error(message: &str) -> Option<FailoverReason> {
     None
 }
 
-/// Extract a cooldown hint in seconds from error text (e.g. "retry after 45s", "in 2m", "retry-after: 120").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineAcpErrorKind {
+    /// Explicit `agy acp` error-step banner (`"\n⚠ <error>\n"` / `"⚠ <error>"`).
+    WarningBanner,
+    /// Bare standalone provider error banner without `⚠` prefix (only honored when no prior
+    /// turn content and zero model output/thought tokens were emitted).
+    BareBanner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAcpError {
+    pub kind: InlineAcpErrorKind,
+    pub message: String,
+    pub reason: FailoverReason,
+}
+
+const BARE_INLINE_ERROR_PREFIXES: &[&str] = &[
+    "individual quota reached",
+    "model quota reached",
+    "third-party quota reached",
+    "5-hour usage limit reached",
+    "5-hour third-party usage limit reached",
+    "five hour limit",
+    "weekly limit",
+    "you have exhausted your capacity",
+    "quota exceeded",
+    "quota_exceeded",
+    "quota exhausted",
+    "quota_exhausted",
+    "resource_exhausted",
+    "resource exhausted",
+    "too many requests",
+    "rate limit",
+    "rate_limit",
+    "our servers are experiencing high traffic",
+    "http 429",
+    "status 429",
+    "429 ",
+    "http 401",
+    "status 401",
+    "401 ",
+    "http 403",
+    "status 403",
+    "403 ",
+    "http 503",
+    "status 503",
+    "503 ",
+    "authentication required",
+    "auth_required",
+    "not logged into antigravity",
+    "you are not logged into antigravity",
+    "not signed in",
+    "error getting token source",
+    "model is overloaded",
+    "server overloaded",
+    "acp rpc error",
+    "error:",
+];
+
+/// Detect an `agy acp` Cortex error step emitted inline as an `agent_message_chunk`
+/// (e.g. `"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.\n"`).
+///
+/// `agy acp` renders `CortexStepErrorMessage` steps as `"\n⚠ <message>\n"` `agent_message_chunk`
+/// notifications and finishes `session/prompt` with `stopReason: "end_turn"` instead of returning
+/// a JSON-RPC error. Returns `Some(InlineAcpError)` only when the chunk matches a failover-worthy
+/// provider error banner, avoiding false positives on normal assistant prose.
+pub fn classify_inline_acp_error_chunk(text: &str) -> Option<InlineAcpError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 || trimmed.contains("```") {
+        return None;
+    }
+
+    if let Some(after_warn) = trimmed.strip_prefix('⚠') {
+        let after_vs = after_warn.strip_prefix('\u{fe0f}').unwrap_or(after_warn);
+        let has_ws_sep = after_vs.starts_with(char::is_whitespace);
+        if has_ws_sep {
+            let body = after_vs.trim();
+            if body.is_empty() || body.contains("\n#") {
+                return None;
+            }
+            if let Some(reason) = classify_failover_error(body) {
+                return Some(InlineAcpError {
+                    kind: InlineAcpErrorKind::WarningBanner,
+                    message: body.to_string(),
+                    reason,
+                });
+            }
+        }
+        return None;
+    }
+
+    // Standalone bare error banner without `⚠`: keep strict bounds to avoid matching prose.
+    if trimmed.len() > 600 || trimmed.contains("\n\n") || trimmed.contains("\n#") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !BARE_INLINE_ERROR_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return None;
+    }
+    let reason = classify_failover_error(trimmed)?;
+    Some(InlineAcpError {
+        kind: InlineAcpErrorKind::BareBanner,
+        message: trimmed.to_string(),
+        reason,
+    })
+}
+
+/// Extract a cooldown hint in seconds from error text (e.g. "retry after 45s", "in 2m",
+/// "Resets in 3h29m44s.", "reset after 2h15m", "try again in a minute", "retry-after: 120").
 pub fn parse_retry_after_secs(message: &str) -> Option<u64> {
     let lower = message.to_ascii_lowercase();
     for marker in [
@@ -500,7 +627,10 @@ pub fn parse_retry_after_secs(message: &str) -> Option<u64> {
         "retry after ",
         "retry in ",
         "try again in ",
+        "resets in ",
         "reset in ",
+        "resets after ",
+        "reset after ",
         "wait ",
     ] {
         if let Some(pos) = lower.find(marker) {
@@ -513,29 +643,66 @@ pub fn parse_retry_after_secs(message: &str) -> Option<u64> {
     None
 }
 
+fn duration_unit_secs(unit_word: &str, val: u64) -> Option<u64> {
+    match unit_word {
+        "ms" | "millisecond" | "milliseconds" => Some(val.div_ceil(1000)),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(val),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(val.saturating_mul(60)),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(val.saturating_mul(3600)),
+        "d" | "day" | "days" => Some(val.saturating_mul(86_400)),
+        _ => None,
+    }
+}
+
 fn parse_leading_duration_secs(s: &str) -> Option<u64> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
+    if let Some(rest) = s.strip_prefix("a ").or_else(|| s.strip_prefix("an ")) {
+        let word = rest
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or("");
+        return duration_unit_secs(word, 1);
     }
-    if i == 0 {
-        return None;
+
+    let mut cur = s;
+    let mut total_secs: u64 = 0;
+    let mut parsed_any = false;
+
+    loop {
+        let trimmed = cur.trim_start();
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 {
+            break;
+        }
+        let val: u64 = trimmed[..i].parse().ok()?;
+        let after_num = trimmed[i..].trim_start();
+        let mut u_end = 0;
+        let abytes = after_num.as_bytes();
+        while u_end < abytes.len() && abytes[u_end].is_ascii_alphabetic() {
+            u_end += 1;
+        }
+        let unit_word = &after_num[..u_end];
+
+        if let Some(seg_secs) = duration_unit_secs(unit_word, val) {
+            total_secs = total_secs.saturating_add(seg_secs);
+            parsed_any = true;
+            cur = &after_num[u_end..];
+            // Continue for compound durations like "3h29m44s" or "2h 15m"
+            continue;
+        }
+
+        if !parsed_any {
+            // Bare integer or unrecognized trailing word on the first segment -> seconds
+            return Some(val);
+        }
+        break;
     }
-    let val: u64 = s[..i].parse().ok()?;
-    let unit = s[i..].trim_start();
-    let unit_word = unit
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    let secs = match unit_word {
-        "ms" | "millisecond" | "milliseconds" => val.div_ceil(1000),
-        "m" | "min" | "mins" | "minute" | "minutes" => val.saturating_mul(60),
-        "h" | "hr" | "hrs" | "hour" | "hours" => val.saturating_mul(3600),
-        // Default seconds ("s", "sec", "seconds", bare integer, or unrelated trailing words)
-        _ => val,
-    };
-    Some(secs)
+
+    parsed_any.then_some(total_secs)
 }
 
 #[derive(Debug, Clone)]
@@ -1089,6 +1256,30 @@ mod tests {
             classify_failover_error("HTTP 503 Service Unavailable: model is overloaded"),
             Some(FailoverReason::CapacityOrOverloaded)
         );
+        assert_eq!(
+            classify_failover_error(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s."
+            ),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error("Model quota reached. Your quota will reset after 2h15m."),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error("third-party quota reached"),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error("You have exhausted your capacity on this model."),
+            Some(FailoverReason::QuotaOrRateLimit)
+        );
+        assert_eq!(
+            classify_failover_error(
+                "Our servers are experiencing high traffic right now, please try again in a minute."
+            ),
+            Some(FailoverReason::CapacityOrOverloaded)
+        );
 
         // Must NOT trigger failover
         assert_eq!(classify_failover_error("Aborted"), None);
@@ -1109,7 +1300,68 @@ mod tests {
         assert_eq!(parse_retry_after_secs("Please try again in 3m."), Some(180));
         assert_eq!(parse_retry_after_secs("Retry-After: 5"), Some(MIN_COOLDOWN_SECS));
         assert_eq!(parse_retry_after_secs("wait 10 hours"), Some(MAX_COOLDOWN_SECS));
+        assert_eq!(
+            parse_retry_after_secs(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12m34s."
+            ),
+            Some(754)
+        );
+        assert_eq!(
+            parse_retry_after_secs(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s."
+            ),
+            Some(MAX_COOLDOWN_SECS)
+        );
+        assert_eq!(
+            parse_retry_after_secs("Your quota will reset after 45m10s."),
+            Some(2710)
+        );
+        assert_eq!(
+            parse_retry_after_secs(
+                "Our servers are experiencing high traffic right now, please try again in a minute."
+            ),
+            Some(60)
+        );
         assert_eq!(parse_retry_after_secs("no hint here"), None);
+    }
+
+    #[test]
+    fn inline_acp_error_classifier_matches_banners_and_ignores_normal_prose() {
+        let warn_banner = classify_inline_acp_error_chunk(
+            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.\n",
+        )
+        .expect("should match agy warning banner");
+        assert_eq!(warn_banner.kind, InlineAcpErrorKind::WarningBanner);
+        assert_eq!(warn_banner.reason, FailoverReason::QuotaOrRateLimit);
+        assert_eq!(
+            warn_banner.message,
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s."
+        );
+
+        let bare_banner = classify_inline_acp_error_chunk(
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.",
+        )
+        .expect("should match standalone bare quota banner");
+        assert_eq!(bare_banner.kind, InlineAcpErrorKind::BareBanner);
+        assert_eq!(bare_banner.reason, FailoverReason::QuotaOrRateLimit);
+
+        // Must NOT match normal warnings or prose discussing quota errors.
+        assert_eq!(
+            classify_inline_acp_error_chunk("\n⚠ Warning: uncommitted changes in workspace.\n"),
+            None
+        );
+        assert_eq!(
+            classify_inline_acp_error_chunk(
+                "The error 'Individual quota reached' occurs when your 5-hour quota is exhausted."
+            ),
+            None
+        );
+        assert_eq!(
+            classify_inline_acp_error_chunk(
+                "⚠ Quota exceeded:\n```text\nHTTP 429\n```"
+            ),
+            None
+        );
     }
 
     #[test]

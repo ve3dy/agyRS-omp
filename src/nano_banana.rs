@@ -1,4 +1,6 @@
-use crate::accounts::{AccountHealthTracker, AccountProfile, classify_failover_error};
+use crate::accounts::{
+    AccountHealthTracker, AccountProfile, classify_failover_error, classify_inline_acp_error_chunk,
+};
 use crate::acp::client::{AcpBackend, PermissionHandler, StdioAcpBackend};
 use crate::acp::protocol::SessionUpdateEvent;
 use crate::config::{GuardProfile, PluginConfig};
@@ -356,6 +358,11 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
     }
 
     let mut found_paths = extract_existing_image_paths(&combined_search);
+    if found_paths.is_empty()
+        && let Some(inline_err) = classify_inline_acp_error_chunk(&message_text)
+    {
+        anyhow::bail!("{}", inline_err.message);
+    }
 
     let mut saved_paths = Vec::new();
     if let Some(ref desired_out) = req.output_path {
@@ -854,5 +861,58 @@ mod tests {
         assert!(msg.contains("All 2 Antigravity accounts failed image generation"), "got: {msg}");
         assert!(msg.contains("default:"), "got: {msg}");
         assert!(msg.contains("backup:"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn failover_triggers_on_inline_quota_message_chunk_without_rpc_error() {
+        let dir = std::env::temp_dir().join(format!("agyrs-nb-iq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("ok.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let cfg = two_account_config();
+        let health = Mutex::new(AccountHealthTracker::default());
+        let attempted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let attempted_clone = Arc::clone(&attempted);
+        let img_str = img.display().to_string();
+
+        let res = run_nano_banana_with_connector(
+            &cfg,
+            &simple_image_req(&dir),
+            None,
+            Some(&health),
+            move |_cfg, acct, _perm| {
+                let attempted = Arc::clone(&attempted_clone);
+                let img_str = img_str.clone();
+                async move {
+                    attempted.lock().unwrap().push(acct.id.clone());
+                    if acct.id == "default" {
+                        // Simulate `agy acp` sending `CortexStepErrorMessage` as `agent_message_chunk` + `end_turn`.
+                        Ok(FakeImageBackend::new(Ok(
+                            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.\n"
+                                .to_string(),
+                        )) as Arc<dyn AcpBackend>)
+                    } else {
+                        Ok(FakeImageBackend::new(Ok(img_str)) as Arc<dyn AcpBackend>)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("image generation should fail over on inline quota banner");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["default".to_string(), "backup".to_string()]
+        );
+        assert_eq!(res.saved_paths, vec![img.display().to_string()]);
+        assert!(
+            health
+                .lock()
+                .await
+                .cooldown_remaining_secs("default", Instant::now())
+                > 0
+        );
     }
 }
