@@ -27,12 +27,13 @@
 ## Features
 
 - **Exclusive OMP tools:** Bridges every OMP tool (`read`, `edit`, `write`, `bash`, `grep`, `find`, `glob`, `lsp`, `ast_edit`, `task`, `todo`, `web_search`, extensions, and MCP tools) over an authenticated loopback HTTP MCP server, while a fast Rust `PreToolUse` hook (`agyrs-omp hook-guard`) blocks native Antigravity tools including read-only `read_file`.
-- **Fast boot and low overhead:** Isolates `agy acp` in a dedicated `--gemini-dir` with `--include-default-customizations=false`, skips redundant config RPCs, warms up the ACP backend on `session_start`, and caches unchanged tool schemas across turns.
+- **Fast boot, warm sessions & smooth streaming:** Isolates `agy acp` in a dedicated `--gemini-dir` with `--include-default-customizations=false`, warms up on `session_start`, caches unchanged tool schemas, preserves warm ACP sessions across OMP pruning, and paces text/thinking output smoothly.
+- **Idle-stall watchdog & live progress:** Detects silent upstream hangs (`idleStallTimeoutSecs`), safely auto-retries once before visible text is emitted, and shows unwrapped tool names (`Preparing bash…`) on OMP's working line.
 - **No permission stalls:** Passes `--dangerously-skip-permissions` to `agy acp` by default so OMP stays in charge of tool approvals.
 - **Multi-account pooling & failover:** Add isolated Google accounts via `/agyrs login` (automatically named from Gmail), fail over seamlessly on quota/429/auth/503 errors, and inspect live pooled or active-only quotas directly inside OMP's native `/usage` dashboard.
 - **Interactive `/agyrs` UX & autocompletion:** Tab-completes subcommands, flags, and account names in OMP, and opens native interactive pickers when arguments are omitted.
-- **Nano Banana image generation:** Exposes `antigravity_generate_image` and `/agyrs image` to every model in OMP.
-- **Built-in updater:** Checks GitHub Releases every 24 hours and updates in place with SHA-256 verification via `/agyrs update` or `agyrs-omp update`.
+- **Nano Banana image generation:** Exposes `antigravity_generate_image` and `/agyrs image` to every model in OMP with inline terminal previews (Kitty / iTerm2 / Sixel / Tern), a pulsing progress indicator, and shared multi-account failover.
+- **Built-in atomic updater:** Checks GitHub Releases every 24 hours and swaps self-contained platform archives (`.tar.gz` / `.zip`) atomically with SHA-256 verification and automatic rollback via `/agyrs update` or `agyrs-omp update`.
 
 ## Install
 
@@ -50,12 +51,20 @@ curl -fsSL https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.sh | b
 irm https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.ps1 | iex
 ```
 
-The installer downloads the SHA-256 verified binary for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`), links the plugin with `omp plugin link`, and caches available models.
+The installer downloads the SHA-256 verified platform archive (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`) containing the binary, `plugin/*.js` modules, and `package.json`, links the plugin with `omp plugin link`, and caches available models.
+
+> **Upgrading from `v0.1.x`:** `v0.2.0` switched releases from loose binaries to self-contained platform archives. Re-run the installer above once (and restart any open `omp` sessions); from `v0.2.0` onward, `/agyrs update` works in place again.
 
 To uninstall:
 
 ```bash
+# macOS & Linux
 curl -fsSL https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.sh | bash -s -- --uninstall
+```
+
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.ps1))) -Uninstall
 ```
 
 <details>
@@ -129,9 +138,9 @@ agyrs-omp update [--check] [--force]
 ## Multi-Account & Auto-Failover
 
 - **`default` account**: Uses your normal Antigravity login (`agy login` / OS keychain) with zero migration needed.
-- **Additional accounts** (e.g. `/agyrs login` → `+ Add new account`, `/agyrs login work`, or `agyrs-omp account add work --login`): When no name is provided, the account is automatically named from the signed-in Google email (e.g. `example@gmail.com` → `example`), with atomic rollback if sign-in is cancelled or fails. Each account gets a private (`0700`) isolated home directory and `--gemini-dir` under `~/.omp/agent/agyrs-omp/accounts/<name>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, so `agy` stores separate per-account OAuth tokens on disk without touching or overwriting your OS keychain / primary login. Use `/agyrs logout` (or `/agyrs logout work`) to sign out and remove an isolated account.
+- **Additional accounts** (e.g. `/agyrs login` → `+ Add new account`, `/agyrs login work`, or `agyrs-omp account add work --login`): When no name is provided, the account is automatically named from the signed-in Google email (e.g. `example@gmail.com` → `example`), with atomic rollback if sign-in is cancelled or fails. Each account gets a private (`0700`) isolated home directory and `--gemini-dir` under `~/.omp/agent/agyrs-omp/accounts/<name>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (no Administrator privileges required on Windows), so `agy` stores separate per-account OAuth tokens on disk without touching or overwriting your OS keychain / primary login. Use `/agyrs logout` (or `/agyrs logout work`) to sign out and remove an isolated account.
 - **Native OMP `/usage` dashboard**: Quotas appear directly inside OMP's `/usage` command. When auto-failover is `on`, enabled accounts are pooled into 4 concise overview bars (`Gemini 5h`, `Gemini 7d`, `Claude/GPT 5h`, `Claude/GPT 7d`) with per-account breakdowns in Details (`Enter` / `d`); disabled accounts are excluded, and turning auto-failover `off` switches `/usage` to show only the active account's quota.
-- **Automatic failover** *(enabled by default)*: When a turn fails before streaming content due to quota exhaustion, HTTP 429 / `RESOURCE_EXHAUSTED`, auth errors (`Authentication required` / 401 / 403), or 503 overload, `agyrs-omp` puts the failed account into cooldown (respecting any retry-after hint or `failover_cooldown_secs`), switches to the next healthy enabled account, replays conversation history seamlessly, and completes the turn. Mid-stream failures arm the next account for subsequent turns without duplicating partial output.
+- **Automatic failover** *(enabled by default)*: When a turn fails before streaming content due to quota exhaustion, HTTP 429 / `RESOURCE_EXHAUSTED`, auth errors (`Authentication required` / 401 / 403), or 503 overload, `agyrs-omp` puts the failed account into cooldown (respecting any retry-after hint or `failover_cooldown_secs`), switches to the next healthy enabled account, replays conversation history seamlessly, and completes the turn. Mid-stream failures arm the next account for subsequent turns without duplicating partial output. Nano Banana image generation (`antigravity_generate_image` / `/agyrs image`) shares the same failover and cooldown tracker.
 
 ## Modes
 
@@ -155,6 +164,7 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `dangerously_skip_permissions` | `true` | Pass `--dangerously-skip-permissions` to `agy acp` (`hook-guard` still blocks native tools in `bridged` mode) |
 | `batch_coalesce_ms` | `20` | Parallel tool-call batching window (5 to 500 ms) |
 | `tool_call_timeout_secs` | `600` | Bridged tool timeout (minimum 10 s) |
+| `idleStallTimeoutSecs` | `180` | Silent upstream stall watchdog timeout (`15` to `3600` s, or `0` to disable; alias `idle_stall_timeout_secs`) |
 | `image_model` | `"gemini-4-hydrogen"` | Dispatcher model for Nano Banana |
 | `image_effort` | `"low"` | Thinking effort for Nano Banana |
 | `sandbox` | `false` | Pass `--sandbox` to `agy acp` |
@@ -164,12 +174,12 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `auto_update_check` | `true` | Background 24h update check against GitHub Releases |
 | `extra_args` | `[]` | Additional flags passed to `agy acp` |
 
-Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_ACCOUNT`, `AGYRS_OMP_AUTO_FAILOVER`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
+Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_ACCOUNT`, `AGYRS_OMP_AUTO_FAILOVER`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_GITHUB_TOKEN`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
 
 ### Notes
 
 - The local MCP bridge binds only to `127.0.0.1` with a random per-session bearer token verified in constant time.
-- `src/sync.rs` rewrites OMP's default identity phrasing before sending it to `agy acp` so Google Cloud Code's consumer OAuth endpoint never enters an HTTP 429 retry loop. For ACP logs, inspect `~/.omp/agent/agyrs-omp/agy-gemini-bridged/antigravity-cli/log/acp-server-*.log`.
+- `src/prompt_format.rs` rewrites OMP's default identity phrasing before sending it to `agy acp` so Google Cloud Code's consumer OAuth endpoint never enters an HTTP 429 retry loop. For ACP logs, inspect `~/.omp/agent/agyrs-omp/agy-gemini-bridged/antigravity-cli/log/acp-server-*.log`.
 - For verbose bridge logs, run: `AGYRS_OMP_DEBUG=1 AGYRS_OMP_LOG=debug omp -e ./plugin/index.js --model antigravity-acp/gemini-4-neon`.
 - Restart any open OMP session after updating or rebuilding the Rust binary.
 

@@ -136,12 +136,19 @@ try {
   if (-not (Test-Path -Path $ExtractedPkg -PathType Leaf)) { throw "Extracted archive missing package.json." }
   if (-not (Test-Path -Path (Join-Path $ExtractedPluginDir "index.js") -PathType Leaf)) { throw "Extracted archive missing plugin\index.js." }
 
-  New-Item -ItemType Directory -Force -Path (Join-Path $Dir "bin") | Out-Null
+  $BinDir = Join-Path $Dir "bin"
+  New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+  # Opportunistically clean up old side-by-side binaries left from previous upgrades while OMP was open.
+  Get-ChildItem -LiteralPath $BinDir -Filter "agyrs-omp.exe.old-*" -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+
   $StageToken = [System.Guid]::NewGuid().ToString("N")
   $StagePlugin = Join-Path $Dir ".plugin-stage-$StageToken"
   $BackupPlugin = Join-Path $Dir ".plugin-backup-$StageToken"
+  $BackupPkg = Join-Path $Dir ".package.json.backup-$StageToken"
+  $BackupBin = Join-Path $BinDir "agyrs-omp.exe.old-$StageToken"
   $DestPlugin = Join-Path $Dir "plugin"
-  $DestBin = Join-Path $Dir "bin\agyrs-omp.exe"
+  $DestBin = Join-Path $BinDir "agyrs-omp.exe"
   $DestPkg = Join-Path $Dir "package.json"
 
   New-Item -ItemType Directory -Force -Path $StagePlugin | Out-Null
@@ -151,8 +158,17 @@ try {
   }
 
   $HadPlugin = Test-Path $DestPlugin
+  $HadPkg = Test-Path $DestPkg
+  $HadBin = Test-Path $DestBin
   if ($HadPlugin) {
     Move-Item -Force $DestPlugin $BackupPlugin
+  }
+  if ($HadPkg) {
+    Move-Item -Force $DestPkg $BackupPkg
+  }
+  # Windows allows renaming a running .exe aside, whereas overwriting it in place fails.
+  if ($HadBin) {
+    Move-Item -Force $DestBin $BackupBin
   }
   try {
     Move-Item -Force $StagePlugin $DestPlugin
@@ -163,10 +179,19 @@ try {
     if ($HadPlugin -and (Test-Path $BackupPlugin)) {
       Move-Item -Force $BackupPlugin $DestPlugin -ErrorAction SilentlyContinue
     }
+    if ($HadPkg -and (Test-Path $BackupPkg)) {
+      Move-Item -Force $BackupPkg $DestPkg -ErrorAction SilentlyContinue
+    }
+    if ($HadBin -and (Test-Path $BackupBin)) {
+      if (Test-Path $DestBin) { Remove-Item -Force $DestBin -ErrorAction SilentlyContinue }
+      Move-Item -Force $BackupBin $DestBin -ErrorAction SilentlyContinue
+    }
     if (Test-Path $StagePlugin) { Remove-Item -Recurse -Force $StagePlugin -ErrorAction SilentlyContinue }
     throw
   }
   if (Test-Path $BackupPlugin) { Remove-Item -Recurse -Force $BackupPlugin -ErrorAction SilentlyContinue }
+  if (Test-Path $BackupPkg) { Remove-Item -Force $BackupPkg -ErrorAction SilentlyContinue }
+  if (Test-Path $BackupBin) { Remove-Item -Force $BackupBin -ErrorAction SilentlyContinue }
 
   if (-not $NoLink) {
     if (Get-Command omp -ErrorAction SilentlyContinue) {

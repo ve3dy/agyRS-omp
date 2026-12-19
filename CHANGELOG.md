@@ -4,6 +4,12 @@ All notable changes to `agyRS-omp` are documented in this file.
 
 ## [0.2.0] - 2026-12-19
 
+### Upgrading from v0.1.x
+> `v0.2.0` splits `plugin/index.js` into 10 ESM modules and switches GitHub Releases from loose binaries to self-contained platform archives (`.tar.gz` / `.zip`). Older `v0.1.x` installations cannot self-update across this format change via `/agyrs update` — re-run the installer once, then restart any open `omp` sessions. From `v0.2.0` onward, `/agyrs update` and `agyrs-omp update` work normally again.
+>
+> - **macOS & Linux:** `curl -fsSL https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.sh | bash`
+> - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/ve3dy/agyRS-omp/main/install.ps1 | iex`
+
 ### What's New
 - **Idle-stall watchdog & safe auto-retry:** Added a configurable `idleStallTimeoutSecs` watchdog that detects silent upstream hangs during ACP turns and retries once automatically when no visible text has been emitted yet, alongside live `turn_progress` updates (`tool_call`, `retrying`), cancellable `session/new` and `session/set_config_option` RPCs, and automatic wedged-backend resets.
 - **Smooth streaming & calmer activity indicators:** Added a 16ms `LiveStreamPacer` for surrogate-pair-safe text and thinking streaming, accurate thinking duration tracking, unwrapped bridged OMP tool names in the working line (`Preparing bash…` instead of `Preparing call_mcp_tool…`), and human-readable elapsed durations (`m`/`h`).
