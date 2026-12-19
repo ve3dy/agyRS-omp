@@ -213,6 +213,7 @@ struct ManagedSession {
     current_effort: Option<String>,
     sync: ConversationSync,
     in_flight: Option<InFlightPrompt>,
+    cancelling_prompt: Option<PromptStream>,
 }
 
 type BackendConnector = Arc<
@@ -550,6 +551,7 @@ impl Runtime {
                 self.mcp_server.unregister(&bridge.bridge_id).await;
             }
             sess.in_flight.take();
+            sess.cancelling_prompt.take();
         }
     }
 
@@ -588,6 +590,7 @@ impl Runtime {
                 self.mcp_server.unregister(&bridge.bridge_id).await;
             }
             sess.in_flight.take();
+            sess.cancelling_prompt.take();
             if cancel_turns
                 && let Some(acp) = &old_backend
             {
@@ -1649,6 +1652,7 @@ impl Runtime {
             self.mcp_server.unregister(&bridge.bridge_id).await;
         }
         sess.in_flight.take();
+        sess.cancelling_prompt.take();
         if let Some(active) = self.acp.lock().await.as_ref()
             && active.account_id == sess.account_id
         {
@@ -1943,6 +1947,7 @@ impl Runtime {
                     self.mcp_server.unregister(&bridge.bridge_id).await;
                 }
                 old.in_flight.take();
+                old.cancelling_prompt.take();
                 if old.account_id == account_id {
                     let _ = backend.session_cancel(&old.acp_session_id);
                     let _ = backend.session_close(&old.acp_session_id).await;
@@ -2022,6 +2027,7 @@ impl Runtime {
                 current_effort: initial_effort,
                 sync: ConversationSync::new(),
                 in_flight: None,
+                cancelling_prompt: None,
             }));
 
             self.sessions
@@ -2046,7 +2052,7 @@ impl Runtime {
             && let Some(bridge) = &sess.bridge
         {
             let new_msgs = sess.sync.unsynced(&req.messages);
-            let mut matched_any = false;
+            let mut matched_results = Vec::new();
             let mut has_user_steering = false;
 
             for m in new_msgs {
@@ -2064,29 +2070,41 @@ impl Runtime {
                             m.get("content").unwrap_or(&Value::Null),
                             is_err,
                         );
-                        bridge.resolve_tool_result(tc_id, mcp_res);
-                        matched_any = true;
+                        matched_results.push((tc_id.to_string(), mcp_res));
                     }
                 } else if role != "assistant" {
                     has_user_steering = true;
                 }
             }
 
-            if matched_any && !has_user_steering {
+            if !matched_results.is_empty() && !has_user_steering {
+                for (tc_id, mcp_res) in matched_results {
+                    bridge.resolve_tool_result(&tc_id, mcp_res);
+                }
                 resumed_in_flight = true;
             } else {
-                // User interrupted, steered mid-batch, or sent a non-toolResult message:
-                // cancel old in-flight prompt cleanly and fail any unresolved calls.
+                // User interrupted, steered mid-batch, or OMP injected a non-toolResult message
+                // (e.g. dynamic rules): cancel old in-flight prompt cleanly WITHOUT first
+                // unblocking its pending MCP calls, and wait for cancellation to settle before
+                // starting the fresh `session/prompt`.
                 debug!("cancelling stale in-flight ACP prompt before starting fresh turn");
                 let _ = backend.session_cancel(&sess.acp_session_id);
                 bridge.fail_all_pending("Previous tool turn interrupted by new user input");
-                sess.in_flight.take();
+                if let Some(stale) = sess.in_flight.take() {
+                    park_cancelling_prompt(&mut sess, stale.stream);
+                }
             }
         }
 
-        // 2. If not resuming an in-flight prompt, sync model/effort and start a new `session/prompt`.
+        // 2. If not resuming an in-flight prompt, wait for any prior cancellation to settle,
+        //    sync model/effort, and start a new `session/prompt`.
         let mut model_set_err: Option<String> = None;
         if !resumed_in_flight {
+            if !await_cancelling_prompt(&mut sess, cancel_rx).await {
+                self.emit_aborted(&req.turn_id);
+                return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
+            }
+
             let desired_effort = {
                 let models = self.models_cache.read().await;
                 resolve_effort(
@@ -2158,9 +2176,53 @@ impl Runtime {
 
         // 3. Drive the in-flight prompt until bridged tool batch, completion, failure, or cancellation.
         let coalesce = Duration::from_millis(cfg.batch_coalesce_ms.clamp(5, 500));
-        let mut outcome = self
-            .drive_in_flight(backend.as_ref(), &mut sess, &req.turn_id, coalesce, cancel_rx)
-            .await;
+        let mut cancel_retry_idx = 0usize;
+        let mut outcome = loop {
+            let attempt = self
+                .drive_in_flight(backend.as_ref(), &mut sess, &req.turn_id, coalesce, cancel_rx)
+                .await;
+
+            let retry_cancelling = !resumed_in_flight
+                && cancel_retry_idx < CANCELLING_RETRY_BACKOFF_MS.len()
+                && matches!(
+                    &attempt,
+                    AttemptOutcome::Failed {
+                        message,
+                        emitted_any_content: false,
+                    } if is_prompt_cancelling_error(message)
+                );
+
+            if !retry_cancelling {
+                break attempt;
+            }
+
+            let delay = Duration::from_millis(CANCELLING_RETRY_BACKOFF_MS[cancel_retry_idx]);
+            cancel_retry_idx += 1;
+            debug!(
+                session_id = %sess.acp_session_id,
+                retry = cancel_retry_idx,
+                delay_ms = delay.as_millis() as u64,
+                "ACP session still finishing previous cancellation; retrying session/prompt"
+            );
+
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel_rx) => {
+                    self.emit_aborted(&req.turn_id);
+                    break AttemptOutcome::Turn(TurnOutcome::Aborted);
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+
+            let prompt_blocks = sess
+                .sync
+                .build_prompt_blocks(&req.messages, req.tool_choice.as_ref());
+            let stream = backend.start_prompt(sess.acp_session_id.clone(), prompt_blocks);
+            sess.in_flight = Some(InFlightPrompt {
+                stream,
+                usage: UsageTracker::default(),
+            });
+        };
 
         // Only commit `req.messages` once the turn succeeds or pauses for tools, so failed or
         // aborted turns never leave unsent messages marked as synced.
@@ -2220,6 +2282,7 @@ impl Runtime {
                     if let Some(bridge) = &bridge_opt {
                         bridge.fail_all_pending("Cancelled by user");
                     }
+                    park_cancelling_prompt(sess, inflight.stream);
                     self.emit_aborted(turn_id);
                     return AttemptOutcome::Turn(TurnOutcome::Aborted);
                 }
@@ -2447,6 +2510,62 @@ fn extract_current_model_and_effort(
         .and_then(|c| c.current_value.clone())
         .filter(|s| !s.trim().is_empty());
     (model, effort)
+}
+
+const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCELLING_RETRY_BACKOFF_MS: &[u64] = &[50, 100, 200, 400, 800, 1000, 1000, 1500];
+
+fn park_cancelling_prompt(sess: &mut ManagedSession, mut stream: PromptStream) {
+    // Close and drain updates_rx immediately so the background forwarder does not buffer
+    // trailing notifications while waiting for the cancelled `session/prompt` RPC to finish.
+    stream.updates_rx.close();
+    while stream.updates_rx.try_recv().is_ok() {}
+    sess.cancelling_prompt = Some(stream);
+}
+
+/// Wait for any previously cancelled `session/prompt` RPC on this ACP session to settle before
+/// issuing the next `session/prompt`. Returns `false` if `cancel_rx` fired while waiting.
+async fn await_cancelling_prompt(
+    sess: &mut ManagedSession,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let Some(mut prev) = sess.cancelling_prompt.take() else {
+        return true;
+    };
+    if *cancel_rx.borrow() {
+        sess.cancelling_prompt = Some(prev);
+        return false;
+    }
+    debug!(
+        session_id = %sess.acp_session_id,
+        "waiting for previously cancelled ACP prompt to finish before starting next turn"
+    );
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel_rx) => {
+            sess.cancelling_prompt = Some(prev);
+            false
+        }
+        res = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, &mut prev.done_rx) => {
+            match res {
+                Ok(_) => debug!(
+                    session_id = %sess.acp_session_id,
+                    "previous cancelled ACP prompt finished cleanly"
+                ),
+                Err(_) => warn!(
+                    session_id = %sess.acp_session_id,
+                    "timed out waiting for cancelled ACP prompt to finish; proceeding"
+                ),
+            }
+            true
+        }
+    }
+}
+
+fn is_prompt_cancelling_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("running prompt is being cancelled")
+        || lower.contains("being cancelled; wait for it to finish")
 }
 
 fn is_missing_model_executor_error(message: &str) -> bool {
@@ -3971,5 +4090,393 @@ mod tests {
             err_msg.contains("dial tcp 172.217.114.4:443: i/o timeout"),
             "expected underlying set_config_option error to be surfaced, got: {err_msg}"
         );
+    }
+
+    struct CancellationRaceBackend {
+        alive: AtomicBool,
+        cancelling: Arc<AtomicBool>,
+        cancel_notify: Arc<tokio::sync::Notify>,
+        prompt_started: Arc<tokio::sync::Notify>,
+        start_prompt_calls: AtomicUsize,
+        reject_first_n_as_cancelling: usize,
+        mcp_servers: Mutex<Vec<McpHttpServer>>,
+        trigger_mcp_tool_on_first_prompt: bool,
+        first_mcp_response: Arc<Mutex<Option<Value>>>,
+    }
+
+    impl CancellationRaceBackend {
+        fn new(trigger_mcp_tool_on_first_prompt: bool, reject_first_n: usize) -> Arc<Self> {
+            Arc::new(Self {
+                alive: AtomicBool::new(true),
+                cancelling: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                prompt_started: Arc::new(tokio::sync::Notify::new()),
+                start_prompt_calls: AtomicUsize::new(0),
+                reject_first_n_as_cancelling: reject_first_n,
+                mcp_servers: Mutex::new(Vec::new()),
+                trigger_mcp_tool_on_first_prompt,
+                first_mcp_response: Arc::new(Mutex::new(None)),
+            })
+        }
+    }
+
+    impl AcpBackend for CancellationRaceBackend {
+        fn init_info(&self) -> &InitializeResult {
+            static INIT: std::sync::LazyLock<InitializeResult> =
+                std::sync::LazyLock::new(|| InitializeResult {
+                    protocol_version: 1,
+                    agent_info: None,
+                    auth_methods: vec![],
+                    agent_capabilities: Value::Null,
+                });
+            &INIT
+        }
+
+        fn is_alive(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async move { self.alive.load(Ordering::SeqCst) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.alive.store(false, Ordering::SeqCst);
+            })
+        }
+
+        fn session_new<'a>(
+            &'a self,
+            _cwd: &'a Path,
+            mcp_servers: Vec<McpHttpServer>,
+            _system_prompt_append: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<SessionNewResult>> {
+            Box::pin(async move {
+                *self.mcp_servers.lock().await = mcp_servers;
+                Ok(SessionNewResult {
+                    session_id: "cancel_sid".into(),
+                    models: None,
+                    modes: None,
+                    config_options: vec![ConfigOption {
+                        id: "model".into(),
+                        name: "Model".into(),
+                        category: None,
+                        kind: None,
+                        current_value: Some("gemini-4-neon".into()),
+                        options: vec![],
+                    }],
+                    meta: None,
+                })
+            })
+        }
+
+        fn session_set_config_option<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _config_id: &'a str,
+            value: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<ConfigOption>>> {
+            let v = value.to_string();
+            Box::pin(async move {
+                Ok(vec![ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    category: None,
+                    kind: None,
+                    current_value: Some(v),
+                    options: vec![],
+                }])
+            })
+        }
+
+        fn start_prompt(&self, session_id: String, _prompt_blocks: Vec<Value>) -> PromptStream {
+            let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+            let (done_tx, done_rx) = oneshot::channel();
+            let call_num = self.start_prompt_calls.fetch_add(1, Ordering::SeqCst) + 1;
+
+            if call_num <= self.reject_first_n_as_cancelling
+                || self.cancelling.load(Ordering::SeqCst)
+            {
+                let sid = session_id.clone();
+                let worker = tokio::spawn(async move {
+                    let _ = done_tx.send(Err(format!(
+                        "ACP RPC error on session/prompt (code -32603): Can't add this prompt to session {sid}: the running prompt is being cancelled; wait for it to finish, then send this prompt again"
+                    )));
+                });
+                return PromptStream::from_channels(updates_rx, done_rx, Some(worker));
+            }
+
+            let cancelling = Arc::clone(&self.cancelling);
+            let cancel_notify = Arc::clone(&self.cancel_notify);
+            let prompt_started = Arc::clone(&self.prompt_started);
+            let trigger_tool = self.trigger_mcp_tool_on_first_prompt && call_num == 1;
+            let mcp_servers = self
+                .mcp_servers
+                .try_lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let first_mcp_response = Arc::clone(&self.first_mcp_response);
+
+            let worker = tokio::spawn(async move {
+                if trigger_tool && !mcp_servers.is_empty() {
+                    let srv = &mcp_servers[0];
+                    let auth = srv.headers[0].value.clone();
+                    let client = reqwest::Client::new();
+                    let resp: Value = client
+                        .post(&srv.url)
+                        .header("Authorization", auth)
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": { "name": "write", "arguments": { "path": "a.ts" } }
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    *first_mcp_response.lock().await = Some(resp);
+                    // Wait for cancellation unwind to finish (simulates `agy acp` cancelling)
+                    if cancelling.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        cancelling.store(false, Ordering::SeqCst);
+                    }
+                    let _ = done_tx.send(Ok(PromptResult {
+                        stop_reason: "cancelled".into(),
+                        usage: None,
+                        meta: None,
+                    }));
+                    return;
+                }
+
+                if call_num == 1 && !trigger_tool {
+                    prompt_started.notify_one();
+                    cancel_notify.notified().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    cancelling.store(false, Ordering::SeqCst);
+                    let _ = done_tx.send(Ok(PromptResult {
+                        stop_reason: "cancelled".into(),
+                        usage: None,
+                        meta: None,
+                    }));
+                    return;
+                }
+
+                let _ = updates_tx.send(SessionUpdateEvent::AgentMessageChunk {
+                    session_id,
+                    text: "next-turn-ok".into(),
+                });
+                let _ = done_tx.send(Ok(PromptResult {
+                    stop_reason: "end_turn".into(),
+                    usage: None,
+                    meta: None,
+                }));
+            });
+
+            PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+        }
+
+        fn session_cancel(&self, _session_id: &str) -> Result<()> {
+            self.cancelling.store(true, Ordering::SeqCst);
+            self.cancel_notify.notify_waiters();
+            Ok(())
+        }
+
+        fn session_close<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn authenticate<'a>(&'a self, _method_id: &'a str) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move { Ok(json!({})) })
+        }
+
+        fn logout(&self) -> BoxFuture<'_, Result<Value>> {
+            Box::pin(async move { Ok(json!({})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_then_immediate_next_turn_waits_for_cancellation_to_settle() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = CancellationRaceBackend::new(false, 0);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("cancel1").await;
+        let rt1 = Arc::clone(&rt);
+        let t1 = tokio::spawn(async move {
+            rt1.run_turn(simple_turn_req("cancel1", "s_cancel", "first"), c1)
+                .await;
+        });
+
+        backend.prompt_started.notified().await;
+        rt.cancel_turn("cancel1").await;
+        t1.await.unwrap();
+
+        // Drain turn 1 abort event
+        let mut saw_abort = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::Error { aborted: true, .. },
+            } = ev
+            {
+                saw_abort = true;
+            }
+        }
+        assert!(saw_abort, "turn 1 should abort immediately on cancel");
+
+        // Immediately issue turn 2 on the same session while turn 1 is still cancelling on ACP
+        let c2 = rt.register_turn("cancel2").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("cancel2", "s_cancel", "second"), c2)
+            .await;
+
+        let mut text = String::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::TextDelta { delta, .. },
+                } => text.push_str(&delta),
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::Error { message, .. },
+                } => errors.push(message),
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "turn 2 must not fail: {errors:?}");
+        assert_eq!(text, "next-turn-ok");
+        assert_eq!(
+            backend.start_prompt_calls.load(Ordering::SeqCst),
+            2,
+            "turn 2 must wait for turn 1 cancellation to settle and succeed on its first start_prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_rule_during_tool_batch_cancels_without_unblocking_mcp_call() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = CancellationRaceBackend::new(true, 0);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let write_tool = OmpToolDef {
+            name: "write".into(),
+            description: "Write file".into(),
+            parameters: json!({"type": "object"}),
+        };
+
+        let mut req1 = simple_turn_req("rule1", "s_rule", "write a.ts");
+        req1.tools = Some(vec![write_tool.clone()]);
+        let first_user_msg = req1.messages[0].clone();
+        let c1 = rt.register_turn("rule1").await;
+        Arc::clone(&rt).run_turn(req1, c1).await;
+
+        let mut tool_call_id = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::ToolCall { id, .. },
+            } = ev
+            {
+                tool_call_id = id;
+            }
+        }
+        assert!(!tool_call_id.is_empty(), "expected bridged tool call");
+
+        // Turn 2 sends both toolResult and an injected rule message (non-toolResult)
+        let mut req2 = simple_turn_req("rule2", "s_rule", "write a.ts");
+        req2.tools = Some(vec![write_tool]);
+        req2.messages = vec![
+            first_user_msg,
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": tool_call_id, "name": "write"}]}),
+            json!({"role": "toolResult", "toolCallId": tool_call_id, "content": [{"type": "text", "text": "wrote a.ts"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "Injecting 3 rules: ts-no-any"}]}),
+        ];
+        let c2 = rt.register_turn("rule2").await;
+        Arc::clone(&rt).run_turn(req2, c2).await;
+
+        let mut text = String::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::TextDelta { delta, .. },
+                } => text.push_str(&delta),
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::Error { message, .. },
+                } => errors.push(message),
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "turn 2 must not fail: {errors:?}");
+        assert_eq!(text, "next-turn-ok");
+        assert_eq!(backend.start_prompt_calls.load(Ordering::SeqCst), 2);
+
+        // Verify the stale bridged MCP call received an error (interrupted), not the toolResult!
+        let mcp_resp = backend
+            .first_mcp_response
+            .lock()
+            .await
+            .clone()
+            .expect("first MCP call should have completed");
+        assert_eq!(
+            mcp_resp.pointer("/result/isError").and_then(|v| v.as_bool()),
+            Some(true),
+            "stale MCP call must be failed instead of resolved with toolResult before cancelling: {mcp_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_retries_when_acp_reports_prompt_still_being_cancelled() {
+        let cfg = PluginConfig {
+            auto_failover: false,
+            ..Default::default()
+        };
+        let backend = CancellationRaceBackend::new(false, 2);
+        let backend_ref = Arc::clone(&backend);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let b = Arc::clone(&backend_ref);
+            Box::pin(async move { Ok(b as Arc<dyn AcpBackend>) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("retry1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("retry1", "s_retry", "hello"), c1)
+            .await;
+
+        let mut text = String::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::TextDelta { delta, .. },
+                } => text.push_str(&delta),
+                OutboundEvent::TurnEvent {
+                    payload: TurnStreamEvent::Error { message, .. },
+                } => errors.push(message),
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "transient cancelling error must be retried transparently: {errors:?}");
+        assert_eq!(text, "next-turn-ok");
+        assert_eq!(backend.start_prompt_calls.load(Ordering::SeqCst), 3);
     }
 }

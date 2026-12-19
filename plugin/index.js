@@ -14,7 +14,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 export const FALLBACK_MODELS = [
   {
     id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
+    name: "Gemini Neon",
     efforts: ["low", "medium", "high", "xhigh"],
     contextWindow: 1048576,
     maxTokens: 65536,
@@ -23,7 +23,7 @@ export const FALLBACK_MODELS = [
   },
   {
     id: "gemini-4-carbon",
-    name: "Gemini 4 Carbon",
+    name: "Gemini Carbon",
     efforts: ["low", "medium", "high"],
     contextWindow: 1048576,
     maxTokens: 65536,
@@ -31,8 +31,17 @@ export const FALLBACK_MODELS = [
     supportsImages: true,
   },
   {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    efforts: ["low", "medium", "high", "xhigh"],
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    reasoning: true,
+    supportsImages: true,
+  },
+  {
     id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
+    name: "Gemini Hydrogen",
     efforts: ["low", "medium", "high", "xhigh"],
     contextWindow: 1048576,
     maxTokens: 65536,

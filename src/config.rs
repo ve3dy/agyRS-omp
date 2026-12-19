@@ -1398,7 +1398,7 @@ pub fn default_fallback_models() -> Vec<DiscoveredModel> {
     vec![
         DiscoveredModel {
             id: "gemini-4-neon".into(),
-            name: "Gemini 4 Neon".into(),
+            name: "Gemini Neon".into(),
             efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
             default_effort: Some("high".into()),
             context_window: 1_048_576,
@@ -1408,7 +1408,7 @@ pub fn default_fallback_models() -> Vec<DiscoveredModel> {
         },
         DiscoveredModel {
             id: "gemini-4-carbon".into(),
-            name: "Gemini 4 Carbon".into(),
+            name: "Gemini Carbon".into(),
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_effort: Some("high".into()),
             context_window: 1_048_576,
@@ -1417,8 +1417,18 @@ pub fn default_fallback_models() -> Vec<DiscoveredModel> {
             supports_images: true,
         },
         DiscoveredModel {
+            id: "gemini-helium".into(),
+            name: "Gemini Helium".into(),
+            efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            default_effort: Some("high".into()),
+            context_window: 1_048_576,
+            max_tokens: 65_536,
+            reasoning: true,
+            supports_images: true,
+        },
+        DiscoveredModel {
             id: "gemini-4-hydrogen".into(),
-            name: "Gemini 4 Hydrogen".into(),
+            name: "Gemini Hydrogen".into(),
             efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
             default_effort: Some("high".into()),
             context_window: 1_048_576,
