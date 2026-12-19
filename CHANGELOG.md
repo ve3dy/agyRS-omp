@@ -2,6 +2,14 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.1] - 2026-12-20
+
+### Fixes
+- **Automatic failover on inline `agy acp` quota & API errors:** `agy acp` delivers `CortexStepErrorMessage` steps (such as `Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h29m44s.`) as `agent_message_chunk` (`"\n⚠ <error>\n"`) followed by `stopReason: "end_turn"` rather than a JSON-RPC error. `turn_loop` and `nano_banana` now detect and buffer candidate inline error steps before flushing to OMP, failing over seamlessly on the same turn (while guarding against false positives when real model tokens are generated), expanding quota/high-traffic classification (`quota reached`, `quota_exhausted`, `exhausted your capacity`, `experiencing high traffic`), parsing `"Resets in 3h29m44s"` / `"reset after"` / `"a minute"` compound cooldown hints, emitting retrying turn progress, and reloading persisted `config.json` on failover so externally added accounts are discovered without restarting OMP.
+
+### What's New
+- **OMP-style immediate startup auto-updater (no 24-hour wait):** Replaced the 24-hour update-check TTL with ETag (`If-None-Match`) conditional GitHub Releases checks (zero rate-limit cost on `304 Not Modified`, 60s burst dedup) and non-blocking background auto-install on startup for installed binaries (`auto_update: true`, skipped in git source checkouts, guarded by `.update.lock`, configurable via `AGYRS_OMP_AUTO_UPDATE` / `AGYRS_OMP_NO_AUTO_UPDATE`), delivering `update_status` notifications once the main UI attaches.
+
 ## [0.2.0] - 2026-12-19
 
 ### Upgrading from v0.1.x
