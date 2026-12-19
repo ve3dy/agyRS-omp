@@ -8,6 +8,7 @@ import agyrsOmpExtension, {
   buildOmpUsageReport,
   buildSystemPromptSignature,
   buildToolsSignature,
+  createSessionLifecycleHandlers,
   emptyUsage,
   formatAccountList,
   formatAccountSwitchNotice,
@@ -23,6 +24,7 @@ import agyrsOmpExtension, {
   IMAGE_LOADING_WIDGET_KEY,
   IMAGE_MESSAGE_TYPE,
   IMAGE_PULSE_FRAMES,
+  isSubagentContext,
   loadCachedModelsSync,
   loadConfiguredAccountsSync,
   mapUsage,
@@ -1446,3 +1448,343 @@ test("startImageLoadingIndicator falls back to notify when setWidget is unavaila
   assert.match(notified[0], /Generating image/);
   stop(); // idempotent no-op
 });
+
+test("isSubagentContext distinguishes main sessions from subagents and legacy contexts", () => {
+  assert.equal(isSubagentContext(undefined), false);
+  assert.equal(isSubagentContext({}), false);
+  assert.equal(isSubagentContext({ agent: { kind: "main", id: "main", depth: 0 } }), false);
+  assert.equal(
+    isSubagentContext({ agent: { kind: "sub", id: "SwiftAppScout", depth: 1, parentId: "main" } }),
+    true
+  );
+  assert.equal(isSubagentContext({ agent: { kind: "advisor", id: "__advisor", depth: 0 } }), true);
+  assert.equal(isSubagentContext({ agent: { kind: "main", id: "nested", depth: 1 } }), true);
+  assert.equal(isSubagentContext({ agent: { kind: "main", id: "child", parentId: "main" } }), true);
+});
+
+test("subagent lifecycle events never shut down shared sidecar or close main/sibling sessions", async () => {
+  const notifications = [];
+  const requests = [];
+  let shutdownCalls = 0;
+  const bridge = {
+    notify(cmd, payload) {
+      notifications.push({ cmd, payload });
+    },
+    async request(cmd, payload) {
+      requests.push({ cmd, payload });
+      return {};
+    },
+    async shutdown() {
+      shutdownCalls += 1;
+    },
+  };
+
+  const trackedSessionIds = new Set(["sess_main", "sess_sub1", "sess_sub2"]);
+  const sessionIpcCache = new Map([
+    ["sess_main", { toolsSig: "a" }],
+    ["sess_sub1", { toolsSig: "b" }],
+    ["sess_sub2", { toolsSig: "c" }],
+  ]);
+  let latestCtx = null;
+
+  const lifecycle = createSessionLifecycleHandlers({
+    bridge,
+    trackedSessionIds,
+    sessionIpcCache,
+    getLatestCtx: () => latestCtx,
+    setLatestCtx: (ctx) => {
+      latestCtx = ctx;
+    },
+    defaultCwd: () => "/tmp",
+  });
+
+  const mainCtx = {
+    hasUI: true,
+    cwd: "/tmp/proj",
+    model: { provider: "antigravity-acp" },
+    agent: { kind: "main", id: "main", depth: 0 },
+    sessionManager: { getSessionId: () => "sess_main" },
+  };
+  const sub1Ctx = {
+    hasUI: false,
+    cwd: "/tmp/proj",
+    model: { provider: "antigravity-acp" },
+    agent: { kind: "sub", id: "SwiftAppScout", depth: 1, parentId: "main" },
+    sessionManager: { getSessionId: () => "sess_sub1" },
+  };
+  const sub2Ctx = {
+    hasUI: false,
+    cwd: "/tmp/proj",
+    model: { provider: "antigravity-acp" },
+    agent: { kind: "sub", id: "BackendScout", depth: 1, parentId: "main" },
+    sessionManager: { getSessionId: () => "sess_sub2" },
+  };
+
+  lifecycle.onSessionStart({ type: "session_start" }, mainCtx);
+  assert.equal(latestCtx, mainCtx);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].cmd, "warmup");
+
+  // Subagent start/agent_start must not clobber main UI context or trigger redundant warmup.
+  lifecycle.onSessionStart({ type: "session_start" }, sub1Ctx);
+  lifecycle.onAgentStart({ type: "agent_start" }, sub1Ctx);
+  assert.equal(latestCtx, mainCtx);
+  assert.equal(requests.length, 1);
+
+  // Subagent compaction closes ONLY sub2's session.
+  lifecycle.onSessionStart({ type: "session_start" }, sub2Ctx);
+  lifecycle.onSessionCompact({ type: "session_compact" }, sub2Ctx);
+  assert.deepEqual(notifications, [{ cmd: "close_session", payload: { sessionId: "sess_sub2" } }]);
+  assert.equal(trackedSessionIds.has("sess_main"), true);
+  assert.equal(trackedSessionIds.has("sess_sub1"), true);
+  assert.equal(trackedSessionIds.has("sess_sub2"), false);
+  assert.equal(shutdownCalls, 0);
+
+  // Parked subagent disposal (session_shutdown) closes ONLY sub1 and NEVER shuts down the bridge.
+  await lifecycle.onSessionShutdown({ type: "session_shutdown" }, sub1Ctx);
+  assert.deepEqual(notifications, [
+    { cmd: "close_session", payload: { sessionId: "sess_sub2" } },
+    { cmd: "close_session", payload: { sessionId: "sess_sub1" } },
+  ]);
+  assert.equal(trackedSessionIds.has("sess_main"), true);
+  assert.equal(sessionIpcCache.has("sess_main"), true);
+  assert.equal(latestCtx, mainCtx);
+  assert.equal(shutdownCalls, 0);
+
+  // Main session switch closes ONLY the previous main session, leaving any active background subagent intact.
+  trackedSessionIds.add("sess_bg_sub");
+  let currentMainSid = "sess_main_v2";
+  const mainSwitchedCtx = {
+    ...mainCtx,
+    sessionManager: { getSessionId: () => currentMainSid },
+  };
+  lifecycle.onSessionSwitch({ type: "session_switch" }, mainSwitchedCtx);
+  assert.deepEqual(notifications.at(-1), { cmd: "close_session", payload: { sessionId: "sess_main" } });
+  assert.equal(trackedSessionIds.has("sess_bg_sub"), true);
+  assert.equal(shutdownCalls, 0);
+
+  // Main session shutdown tears down remaining sessions and shuts down the shared bridge.
+  await lifecycle.onSessionShutdown({ type: "session_shutdown" }, mainSwitchedCtx);
+  assert.equal(shutdownCalls, 1);
+  assert.equal(trackedSessionIds.size, 0);
+  assert.equal(latestCtx, null);
+});
+
+test("multi-main-session shutdown keeps shared bridge alive until last main session exits", async () => {
+  const closed = [];
+  let shutdownCalls = 0;
+  const bridge = {
+    notify(cmd, payload) {
+      if (cmd === "close_session") closed.push(payload.sessionId);
+    },
+    async request() {
+      return {};
+    },
+    async shutdown() {
+      shutdownCalls += 1;
+    },
+  };
+
+  const trackedSessionIds = new Set(["s1", "s2"]);
+  const sessionIpcCache = new Map();
+  let latestCtx = null;
+
+  const lifecycle = createSessionLifecycleHandlers({
+    bridge,
+    trackedSessionIds,
+    sessionIpcCache,
+    getLatestCtx: () => latestCtx,
+    setLatestCtx: (ctx) => {
+      latestCtx = ctx;
+    },
+    defaultCwd: () => "/tmp",
+  });
+
+  const main1 = {
+    agent: { kind: "main", id: "acp:s1", depth: 0 },
+    sessionManager: { getSessionId: () => "s1" },
+  };
+  const main2 = {
+    agent: { kind: "main", id: "acp:s2", depth: 0 },
+    sessionManager: { getSessionId: () => "s2" },
+  };
+
+  lifecycle.onSessionStart({ type: "session_start" }, main1);
+  lifecycle.onSessionStart({ type: "session_start" }, main2);
+
+  await lifecycle.onSessionShutdown({ type: "session_shutdown" }, main1);
+  assert.equal(shutdownCalls, 0);
+  assert.deepEqual(closed, ["s1"]);
+  assert.equal(trackedSessionIds.has("s2"), true);
+
+  await lifecycle.onSessionShutdown({ type: "session_shutdown" }, main2);
+  assert.equal(shutdownCalls, 1);
+  assert.deepEqual(closed, ["s1", "s2"]);
+});
+
+test("legacy host session_shutdown without ctx still shuts down bridge cleanly", async () => {
+  let shutdownCalls = 0;
+  const closed = [];
+  const bridge = {
+    notify(cmd, payload) {
+      if (cmd === "close_session") closed.push(payload.sessionId);
+    },
+    async request() {
+      return {};
+    },
+    async shutdown() {
+      shutdownCalls += 1;
+    },
+  };
+  const trackedSessionIds = new Set(["legacy_s1"]);
+  const lifecycle = createSessionLifecycleHandlers({
+    bridge,
+    trackedSessionIds,
+    sessionIpcCache: new Map(),
+    getLatestCtx: () => null,
+    setLatestCtx: () => {},
+    defaultCwd: () => "/tmp",
+  });
+
+  await lifecycle.onSessionShutdown({ type: "session_shutdown" }, undefined);
+  assert.deepEqual(closed, ["legacy_s1"]);
+  assert.equal(shutdownCalls, 1);
+});
+
+test(
+  "in-flight main turn survives parked subagent session_shutdown end-to-end",
+  { skip: process.platform === "win32" },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-subagent-shutdown-"));
+    const prevStateDir = process.env.AGYRS_OMP_STATE_DIR;
+    const prevBin = process.env.AGYRS_OMP_BIN;
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "models-cache.json"),
+        JSON.stringify({ schemaVersion: 1, models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }] })
+      );
+      const logFile = path.join(tmpDir, "ipc-log.jsonl");
+      const fakeSidecar = path.join(tmpDir, "fake-agyrs-omp");
+      fs.writeFileSync(
+        fakeSidecar,
+        `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const logFile = ${JSON.stringify(logFile)};
+let activeMainTurnId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(logFile, JSON.stringify(msg) + "\\n");
+  if (msg.cmd === "start_turn") {
+    const turnId = msg.params.turnId;
+    const sessionId = msg.params.sessionId;
+    process.stdout.write(JSON.stringify({ reqId: msg.reqId, ok: true, result: { turnId, started: true } }) + "\\n");
+    if (sessionId === "sess_sub_parked") {
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "text_delta", turn_id: turnId, delta: "scout done" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "done", turn_id: turnId, stop_reason: "stop", usage: {} } }) + "\\n");
+    } else {
+      activeMainTurnId = turnId;
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "thinking_delta", turn_id: turnId, delta: "still working..." } }) + "\\n");
+    }
+  } else if (msg.cmd === "close_session") {
+    if (msg.sessionId === "sess_sub_parked" && activeMainTurnId) {
+      const tid = activeMainTurnId;
+      activeMainTurnId = null;
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "text_delta", turn_id: tid, delta: "main completed" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "done", turn_id: tid, stop_reason: "stop", usage: {} } }) + "\\n");
+    }
+  } else if (msg.cmd === "shutdown") {
+    if (activeMainTurnId) {
+      process.stdout.write(JSON.stringify({ event: "turn_event", payload: { kind: "error", turn_id: activeMainTurnId, message: "Aborted", aborted: true } }) + "\\n");
+      activeMainTurnId = null;
+    }
+    if (msg.reqId !== undefined) {
+      process.stdout.write(JSON.stringify({ reqId: msg.reqId, ok: true, result: {} }) + "\\n");
+    }
+    process.exit(0);
+  }
+});
+`,
+        { mode: 0o755 }
+      );
+
+      process.env.AGYRS_OMP_STATE_DIR = tmpDir;
+      process.env.AGYRS_OMP_BIN = fakeSidecar;
+
+      let providerDef = null;
+      const handlers = new Map();
+      await agyrsOmpExtension({
+        registerProvider(_id, def) {
+          providerDef = def;
+        },
+        registerCommand() {},
+        on(ev, fn) {
+          handlers.set(ev, fn);
+        },
+      });
+
+      const model = { id: "gemini-4-neon", api: "antigravity-acp-v1", provider: "antigravity-acp" };
+      const mainCtx = {
+        hasUI: true,
+        agent: { kind: "main", id: "main", depth: 0 },
+        sessionManager: { getSessionId: () => "sess_main" },
+      };
+      const subCtx = {
+        hasUI: false,
+        agent: { kind: "sub", id: "SwiftAppScout", depth: 1, parentId: "main" },
+        sessionManager: { getSessionId: () => "sess_sub_parked" },
+      };
+
+      handlers.get("session_start")({ type: "session_start" }, mainCtx);
+      handlers.get("session_start")({ type: "session_start" }, subCtx);
+
+      // 1. Subagent runs and finishes its turn.
+      const subStream = providerDef.streamSimple(
+        model,
+        { messages: [{ role: "user", content: "scout" }] },
+        { sessionId: "sess_sub_parked" }
+      );
+      const subResult = await subStream.result();
+      assert.equal(subResult.stopReason, "stop");
+
+      // 2. Main session starts a turn and receives a thinking delta (mid-turn).
+      const mainStream = providerDef.streamSimple(
+        model,
+        { messages: [{ role: "user", content: "main work" }] },
+        { sessionId: "sess_main" }
+      );
+      const iter = mainStream[Symbol.asyncIterator]();
+      const firstEv = await iter.next();
+      assert.equal(firstEv.value.type, "start");
+      const secondEv = await iter.next();
+      assert.equal(secondEv.value.type, "thinking_start");
+
+      // 3. Parked subagent is disposed while main turn is still in flight.
+      await handlers.get("session_shutdown")({ type: "session_shutdown" }, subCtx);
+
+      // 4. Main turn MUST finish normally, NOT abort!
+      const mainResult = await mainStream.result();
+      assert.equal(mainResult.stopReason, "stop");
+      assert.equal(mainResult.errorMessage, undefined);
+      assert.ok(mainResult.content.some((b) => b.type === "text" && b.text === "main completed"));
+
+      // 5. Main session exits cleanly and shuts down the sidecar.
+      await handlers.get("session_shutdown")({ type: "session_shutdown" }, mainCtx);
+      const cmds = fs
+        .readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const closeCmds = cmds.filter((c) => c.cmd === "close_session").map((c) => c.sessionId);
+      assert.ok(closeCmds.includes("sess_sub_parked"));
+      assert.equal(cmds.filter((c) => c.cmd === "shutdown").length, 1);
+    } finally {
+      if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
+      else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
+      if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+      else process.env.AGYRS_OMP_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+);

@@ -1653,11 +1653,16 @@ impl Runtime {
         }
         sess.in_flight.take();
         sess.cancelling_prompt.take();
-        if let Some(active) = self.acp.lock().await.as_ref()
-            && active.account_id == sess.account_id
-        {
-            let _ = active.backend.session_cancel(&sess.acp_session_id);
-            let _ = active.backend.session_close(&sess.acp_session_id).await;
+        let backend_opt = {
+            let guard = self.acp.lock().await;
+            guard
+                .as_ref()
+                .filter(|active| active.account_id == sess.account_id)
+                .map(|active| Arc::clone(&active.backend))
+        };
+        if let Some(backend) = backend_opt {
+            let _ = backend.session_cancel(&sess.acp_session_id);
+            let _ = backend.session_close(&sess.acp_session_id).await;
         }
     }
 

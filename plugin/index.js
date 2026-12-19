@@ -2368,6 +2368,184 @@ function resolveDeadlineMs(deadline) {
   return null;
 }
 
+export function isSubagentContext(ctx) {
+  const agent = ctx?.agent;
+  if (!agent || typeof agent !== "object") return false;
+  if (typeof agent.kind === "string" && agent.kind !== "main") return true;
+  if (typeof agent.depth === "number" && agent.depth > 0) return true;
+  if (agent.parentId) return true;
+  return false;
+}
+
+function getContextSessionId(ctx) {
+  try {
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    if (typeof sid === "string" && sid.length > 0) return sid;
+  } catch {}
+  return null;
+}
+
+function getContextAgentKey(ctx) {
+  const id = ctx?.agent?.id;
+  if (typeof id === "string" && id.length > 0) return id;
+  return null;
+}
+
+/**
+ * Create session lifecycle handlers shared across an extension instance.
+ *
+ * OMP reuses a single loaded extension instance (`preloadedExtensions`) across the main session
+ * and all spawned subagents/advisors. When a parked subagent is later disposed, OMP emits
+ * `session_shutdown` on that subagent's ExtensionRunner. Subagent lifecycle events must therefore
+ * only close that subagent's own ACP session and must NEVER shut down the shared sidecar bridge
+ * or close other active sessions.
+ */
+export function createSessionLifecycleHandlers({
+  bridge,
+  trackedSessionIds,
+  sessionIpcCache,
+  getLatestCtx,
+  setLatestCtx,
+  defaultCwd,
+  onWarmupResult,
+}) {
+  const activeMainAgents = new Set();
+  const agentSessionIds = new Map();
+
+  const closeTrackedSession = (sessionId) => {
+    if (!sessionId) return;
+    sessionIpcCache.delete(sessionId);
+    if (trackedSessionIds.delete(sessionId)) {
+      bridge.notify("close_session", { sessionId });
+    }
+  };
+
+  const closeTrackedSessions = () => {
+    for (const sid of trackedSessionIds) {
+      sessionIpcCache.delete(sid);
+      bridge.notify("close_session", { sessionId: sid });
+    }
+    trackedSessionIds.clear();
+    sessionIpcCache.clear();
+  };
+
+  return {
+    onSessionStart(_event, ctx) {
+      const agentKey = getContextAgentKey(ctx);
+      const sid = getContextSessionId(ctx);
+      if (agentKey && sid) {
+        agentSessionIds.set(agentKey, sid);
+      }
+      if (isSubagentContext(ctx)) {
+        return;
+      }
+      if (ctx) {
+        setLatestCtx(ctx);
+      }
+      if (agentKey) {
+        activeMainAgents.add(agentKey);
+      }
+      const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
+      if (activeProvider === PROVIDER_ID) {
+        bridge
+          .request("warmup", { cwd: ctx?.cwd || defaultCwd() })
+          .then((res) => {
+            if (onWarmupResult) onWarmupResult(res, ctx);
+          })
+          .catch(() => {});
+      }
+    },
+
+    onAgentStart(_event, ctx) {
+      const agentKey = getContextAgentKey(ctx);
+      const sid = getContextSessionId(ctx);
+      if (agentKey && sid) {
+        agentSessionIds.set(agentKey, sid);
+      }
+      if (isSubagentContext(ctx)) {
+        return;
+      }
+      if (ctx) {
+        setLatestCtx(ctx);
+      }
+      if (agentKey) {
+        activeMainAgents.add(agentKey);
+      }
+    },
+
+    onSessionSwitch(_event, ctx) {
+      const agentKey = getContextAgentKey(ctx);
+      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
+      const currSid = getContextSessionId(ctx);
+      if (isSubagentContext(ctx)) {
+        if (prevSid) closeTrackedSession(prevSid);
+        if (agentKey) {
+          if (currSid) agentSessionIds.set(agentKey, currSid);
+          else agentSessionIds.delete(agentKey);
+        }
+        return;
+      }
+      if (prevSid || currSid) {
+        if (prevSid) closeTrackedSession(prevSid);
+        if (agentKey) {
+          if (currSid) agentSessionIds.set(agentKey, currSid);
+          else agentSessionIds.delete(agentKey);
+        }
+        return;
+      }
+      closeTrackedSessions();
+    },
+
+    onSessionCompact(_event, ctx) {
+      const agentKey = getContextAgentKey(ctx);
+      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
+      const currSid = getContextSessionId(ctx);
+      if (isSubagentContext(ctx)) {
+        if (currSid) closeTrackedSession(currSid);
+        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
+        if (agentKey && currSid) agentSessionIds.set(agentKey, currSid);
+        return;
+      }
+      if (currSid || prevSid) {
+        if (currSid) closeTrackedSession(currSid);
+        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
+        if (agentKey && currSid) agentSessionIds.set(agentKey, currSid);
+        return;
+      }
+      closeTrackedSessions();
+    },
+
+    async onSessionShutdown(_event, ctx) {
+      const agentKey = getContextAgentKey(ctx);
+      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
+      const currSid = getContextSessionId(ctx);
+      if (isSubagentContext(ctx)) {
+        if (currSid) closeTrackedSession(currSid);
+        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
+        if (agentKey) agentSessionIds.delete(agentKey);
+        return;
+      }
+      if (agentKey) {
+        activeMainAgents.delete(agentKey);
+        agentSessionIds.delete(agentKey);
+      }
+      const currentLatest = getLatestCtx();
+      const latestMatchesShuttingDown =
+        currentLatest === ctx ||
+        (agentKey !== null && getContextAgentKey(currentLatest) === agentKey);
+      if (activeMainAgents.size > 0) {
+        if (currSid) closeTrackedSession(currSid);
+        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
+        if (latestMatchesShuttingDown) setLatestCtx(null);
+        return;
+      }
+      setLatestCtx(null);
+      closeTrackedSessions();
+      await bridge.shutdown();
+    },
+  };
+}
+
 export default async function agyrsOmpExtension(pi) {
   const hostTui = await loadHostTui();
   let latestCtx = null;
@@ -3094,55 +3272,40 @@ export default async function agyrsOmpExtension(pi) {
     });
   }
 
-  const closeTrackedSessions = () => {
-    for (const sid of trackedSessionIds) {
-      sessionIpcCache.delete(sid);
-      bridge.notify("close_session", { sessionId: sid });
-    }
-    trackedSessionIds.clear();
-    sessionIpcCache.clear();
-  };
-
   let notifiedUpdate = false;
+  const lifecycle = createSessionLifecycleHandlers({
+    bridge,
+    trackedSessionIds,
+    sessionIpcCache,
+    getLatestCtx: () => latestCtx,
+    setLatestCtx: (ctx) => {
+      latestCtx = ctx;
+    },
+    defaultCwd: () => pi.cwd || process.cwd(),
+    onWarmupResult: (res, ctx) => {
+      if (Array.isArray(res?.models) && res.models.length > 0) {
+        registerWithModels(res.models);
+      }
+      if (
+        !notifiedUpdate &&
+        res?.update?.updateAvailable &&
+        res?.update?.latestVersion &&
+        ctx?.ui?.notify
+      ) {
+        notifiedUpdate = true;
+        ctx.ui.notify(
+          `agyrs-omp v${res.update.latestVersion} available (current v${res.update.currentVersion}) — run /agyrs update`
+        );
+      }
+    },
+  });
+
   // Track active UI context, pre-warm ACP when using Antigravity, and clean up sessions cleanly.
   if (typeof pi.on === "function") {
-    pi.on("session_start", (_event, ctx) => {
-      latestCtx = ctx || latestCtx;
-      const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
-      if (activeProvider === PROVIDER_ID) {
-        bridge
-          .request("warmup", { cwd: ctx?.cwd || pi.cwd || process.cwd() })
-          .then((res) => {
-            if (Array.isArray(res?.models) && res.models.length > 0) {
-              registerWithModels(res.models);
-            }
-            if (
-              !notifiedUpdate &&
-              res?.update?.updateAvailable &&
-              res?.update?.latestVersion &&
-              ctx?.ui?.notify
-            ) {
-              notifiedUpdate = true;
-              ctx.ui.notify(
-                `agyrs-omp v${res.update.latestVersion} available (current v${res.update.currentVersion}) — run /agyrs update`
-              );
-            }
-          })
-          .catch(() => {});
-      }
-    });
-    pi.on("agent_start", (_event, ctx) => {
-      latestCtx = ctx || latestCtx;
-    });
-    pi.on("session_switch", () => {
-      closeTrackedSessions();
-    });
-    pi.on("session_compact", () => {
-      closeTrackedSessions();
-    });
-    pi.on("session_shutdown", async () => {
-      closeTrackedSessions();
-      await bridge.shutdown();
-    });
+    pi.on("session_start", (event, ctx) => lifecycle.onSessionStart(event, ctx));
+    pi.on("agent_start", (event, ctx) => lifecycle.onAgentStart(event, ctx));
+    pi.on("session_switch", (event, ctx) => lifecycle.onSessionSwitch(event, ctx));
+    pi.on("session_compact", (event, ctx) => lifecycle.onSessionCompact(event, ctx));
+    pi.on("session_shutdown", (event, ctx) => lifecycle.onSessionShutdown(event, ctx));
   }
 }
