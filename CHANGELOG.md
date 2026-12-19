@@ -2,6 +2,11 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.10] - 2026-12-19
+
+### Fixes
+- **Cleaner single-line ACP turn activity indicator:** Replaced the duplicate above-editor widget and `"Waiting for Antigravity ACP"` wording with OMP's native single working line (`Thinking…`, `Preparing tool call…`, and `Still working (Xs) — Esc to cancel`), delayed initial TTFT overrides to 12s, and deferred elapsed-second counters until 15s of silence.
+
 ## [0.1.9] - 2026-12-19
 
 ### Fixes
