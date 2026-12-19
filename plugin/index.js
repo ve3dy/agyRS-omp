@@ -1443,6 +1443,8 @@ export const IMAGE_MESSAGE_TYPE = "agyrs-nano-banana-image";
 export const IMAGE_LOADING_WIDGET_KEY = "agyrs-nano-banana-loading";
 export const TURN_ACTIVITY_WIDGET_KEY = "agyrs-acp-turn-activity";
 export const TURN_ACTIVITY_SHOW_DELAY_MS = 4000;
+export const TURN_ACTIVITY_CONNECTING_DELAY_MS = 12000;
+export const TURN_ACTIVITY_ELAPSED_AFTER_MS = 15000;
 export const TURN_ACTIVITY_WARN_AFTER_MS = 90000;
 export const IMAGE_PULSE_FRAMES = [
   { glyph: "○", tone: "dim" },
@@ -1823,6 +1825,7 @@ export function buildTurnActivitySpans({
   phase = "connecting",
   silentSinceMs,
   now = Date.now(),
+  elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
   warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
 }) {
   const frame = IMAGE_PULSE_FRAMES[Math.abs(Math.floor(frameIndex)) % IMAGE_PULSE_FRAMES.length];
@@ -1832,27 +1835,24 @@ export function buildTurnActivitySpans({
       : 0;
   const elapsedSecs = Math.floor(silentMs / 1000);
   const isLongWait = silentMs >= warnAfterMs;
+  const showElapsed = (isLongWait || silentMs >= elapsedAfterMs) && elapsedSecs > 0;
   const isPostStream = phase === "post_stream";
 
   const label = isLongWait
-    ? isPostStream
-      ? "Antigravity ACP · still waiting for tool payload or response"
-      : "Antigravity ACP · still waiting for model response"
+    ? "Still working"
     : isPostStream
-      ? "Antigravity ACP · generating tool calls or response"
-      : "Antigravity ACP · waiting for model response";
+      ? "Preparing tool call…"
+      : "Thinking…";
 
   const spans = [
-    { t: frame.glyph, s: isLongWait ? "warning" : frame.tone },
-    { t: ` ${label}`, s: isLongWait ? "warning" : "accent" },
+    { t: frame.glyph, s: isLongWait ? "warning" : "dim" },
+    { t: ` ${label}`, s: isLongWait ? "warning" : "muted" },
   ];
-  if (elapsedSecs > 0) {
+  if (showElapsed) {
     spans.push({ t: ` (${elapsedSecs}s)`, s: "dim" });
   }
   if (isLongWait) {
     spans.push({ t: " · Esc to cancel", s: "muted" });
-  } else if (isPostStream) {
-    spans.push({ t: " · ACP delivers full tool payloads when ready", s: "dim" });
   }
   return spans;
 }
@@ -1861,6 +1861,7 @@ export function formatTurnActivityWorkingMessage({
   phase = "connecting",
   silentSinceMs,
   now = Date.now(),
+  elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
   warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
 }) {
   const silentMs =
@@ -1868,14 +1869,16 @@ export function formatTurnActivityWorkingMessage({
       ? Math.max(0, now - silentSinceMs)
       : 0;
   const elapsedSecs = Math.floor(silentMs / 1000);
-  const suffix = elapsedSecs > 0 ? ` (${elapsedSecs}s)` : "";
-  if (silentMs >= warnAfterMs) {
-    return `Still waiting on Antigravity ACP${suffix} — Esc to cancel`;
+  const isLongWait = silentMs >= warnAfterMs;
+  if (isLongWait) {
+    const warnSuffix = elapsedSecs > 0 ? ` (${elapsedSecs}s)` : "";
+    return `Still working${warnSuffix} — Esc to cancel`;
   }
+  const suffix = silentMs >= elapsedAfterMs && elapsedSecs > 0 ? ` (${elapsedSecs}s)` : "";
   if (phase === "post_stream") {
-    return `Antigravity ACP generating tool payload${suffix}…`;
+    return `Preparing tool call${suffix}…`;
   }
-  return `Waiting for Antigravity ACP${suffix}…`;
+  return `Thinking${suffix}…`;
 }
 
 export function startTurnActivityMonitor(
@@ -1883,14 +1886,19 @@ export function startTurnActivityMonitor(
   {
     hostTui = null,
     showDelayMs = TURN_ACTIVITY_SHOW_DELAY_MS,
+    connectingDelayMs = TURN_ACTIVITY_CONNECTING_DELAY_MS,
+    elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
     warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
     pulseIntervalMs = IMAGE_PULSE_INTERVAL_MS,
   } = {}
 ) {
-  const canUseWidget = Boolean(ctx && ctx.hasUI !== false && typeof ctx.ui?.setWidget === "function");
   const canSetWorking = Boolean(
     ctx && ctx.hasUI !== false && typeof ctx.ui?.setWorkingMessage === "function"
   );
+  // Prefer OMP's single native working line; only fall back to a widget when unavailable.
+  const canUseWidget =
+    !canSetWorking &&
+    Boolean(ctx && ctx.hasUI !== false && typeof ctx.ui?.setWidget === "function");
   if (!canUseWidget && !canSetWorking) {
     return NOOP_TURN_ACTIVITY;
   }
@@ -1899,7 +1907,7 @@ export function startTurnActivityMonitor(
   let stopped = false;
   let visible = false;
   let didSetWorking = false;
-  let lastWorkingSec = -1;
+  let lastWorkingText = null;
   let phase = "connecting";
   let silentSinceMs = Date.now();
   let delayTimer = null;
@@ -1918,14 +1926,18 @@ export function startTurnActivityMonitor(
 
   const syncWorkingMessage = (now = Date.now()) => {
     if (!canSetWorking || activeTurnActivityToken !== token) return;
-    const sec = Math.max(0, Math.floor((now - silentSinceMs) / 1000));
-    if (sec === lastWorkingSec) return;
-    lastWorkingSec = sec;
+    const text = formatTurnActivityWorkingMessage({
+      phase,
+      silentSinceMs,
+      now,
+      elapsedAfterMs,
+      warnAfterMs,
+    });
+    if (text === lastWorkingText) return;
+    lastWorkingText = text;
     didSetWorking = true;
     try {
-      ctx.ui.setWorkingMessage(
-        formatTurnActivityWorkingMessage({ phase, silentSinceMs, now, warnAfterMs })
-      );
+      ctx.ui.setWorkingMessage(text);
     } catch {}
   };
 
@@ -1946,20 +1958,25 @@ export function startTurnActivityMonitor(
       } catch {}
     }
     didSetWorking = false;
-    lastWorkingSec = -1;
+    lastWorkingText = null;
   };
 
   const show = () => {
     if (stopped || visible || activeTurnActivityToken !== token) return;
     visible = true;
-    syncWorkingMessage();
-    if (canUseWidget) {
+    if (canSetWorking) {
+      syncWorkingMessage();
+      pulseTimer = setInterval(() => {
+        if (stopped || !visible) return;
+        syncWorkingMessage();
+      }, 1000);
+      pulseTimer.unref?.();
+    } else if (canUseWidget) {
       if (hostTui?.tui?.jsx && hostTui?.tui?.signal) {
         const tick = hostTui.tui.signal(0);
         pulseTimer = setInterval(() => {
           if (stopped || !visible) return;
           tick.set(tick() + 1);
-          syncWorkingMessage();
         }, pulseIntervalMs);
         pulseTimer.unref?.();
 
@@ -1979,6 +1996,7 @@ export function startTurnActivityMonitor(
                     frameIndex: tick(),
                     phase,
                     silentSinceMs,
+                    elapsedAfterMs,
                     warnAfterMs,
                   }),
               });
@@ -1993,6 +2011,7 @@ export function startTurnActivityMonitor(
           const text = formatTurnActivityWorkingMessage({
             phase,
             silentSinceMs,
+            elapsedAfterMs,
             warnAfterMs,
           });
           try {
@@ -2005,16 +2024,9 @@ export function startTurnActivityMonitor(
         pulseTimer = setInterval(() => {
           if (stopped || !visible) return;
           renderPlain();
-          syncWorkingMessage();
         }, 1000);
         pulseTimer.unref?.();
       }
-    } else if (canSetWorking) {
-      pulseTimer = setInterval(() => {
-        if (stopped || !visible) return;
-        syncWorkingMessage();
-      }, 1000);
-      pulseTimer.unref?.();
     }
   };
 
@@ -2024,10 +2036,11 @@ export function startTurnActivityMonitor(
       delayTimer = null;
     }
     if (stopped) return;
+    const delayMs = phase === "connecting" ? connectingDelayMs : showDelayMs;
     delayTimer = setTimeout(() => {
       delayTimer = null;
       show();
-    }, Math.max(0, showDelayMs));
+    }, Math.max(0, delayMs));
     delayTimer.unref?.();
   };
 

@@ -1796,6 +1796,7 @@ rl.on("line", (line) => {
 test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connecting, post-stream, and long-wait states", () => {
   const baseNow = 100_000;
 
+  // Before elapsedAfterMs (15s): calm copy with no stopwatch.
   const connecting = buildTurnActivitySpans({
     frameIndex: 2,
     phase: "connecting",
@@ -1803,20 +1804,23 @@ test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connec
     now: baseNow,
   });
   assert.equal(connecting[0].t, IMAGE_PULSE_FRAMES[2].glyph);
-  assert.equal(connecting[1].s, "accent");
-  assert.match(connecting.map((s) => s.t).join(""), /waiting for model response \(8s\)/);
+  assert.equal(connecting[1].s, "muted");
+  assert.equal(connecting.map((s) => s.t).join(""), `${IMAGE_PULSE_FRAMES[2].glyph} Thinking…`);
 
+  // After elapsedAfterMs (15s): shows subtle elapsed seconds.
   const postStream = buildTurnActivitySpans({
     frameIndex: 3,
     phase: "post_stream",
     silentSinceMs: baseNow - 19_000,
     now: baseNow,
   });
-  assert.equal(postStream[1].s, "accent");
-  const postText = postStream.map((s) => s.t).join("");
-  assert.match(postText, /generating tool calls or response \(19s\)/);
-  assert.match(postText, /ACP delivers full tool payloads when ready/);
+  assert.equal(postStream[1].s, "muted");
+  assert.equal(
+    postStream.map((s) => s.t).join(""),
+    `${IMAGE_PULSE_FRAMES[3].glyph} Preparing tool call… (19s)`
+  );
 
+  // Long stall (>= 90s): escalates to warning with Esc hint.
   const longWait = buildTurnActivitySpans({
     frameIndex: 1,
     phase: "post_stream",
@@ -1825,19 +1829,27 @@ test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connec
   });
   assert.equal(longWait[0].s, "warning");
   assert.equal(longWait[1].s, "warning");
-  assert.match(longWait.map((s) => s.t).join(""), /still waiting for tool payload or response \(95s\).*Esc to cancel/);
+  assert.match(longWait.map((s) => s.t).join(""), /Still working \(95s\) · Esc to cancel/);
 
-  assert.match(
-    formatTurnActivityWorkingMessage({ phase: "post_stream", silentSinceMs: baseNow - 12_000, now: baseNow }),
-    /generating tool payload \(12s\)/
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "connecting", silentSinceMs: baseNow - 12_000, now: baseNow }),
+    "Thinking…"
   );
-  assert.match(
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "post_stream", silentSinceMs: baseNow - 8_000, now: baseNow }),
+    "Preparing tool call…"
+  );
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "post_stream", silentSinceMs: baseNow - 19_000, now: baseNow }),
+    "Preparing tool call (19s)…"
+  );
+  assert.equal(
     formatTurnActivityWorkingMessage({ phase: "connecting", silentSinceMs: baseNow - 95_000, now: baseNow }),
-    /Esc to cancel/
+    "Still working (95s) — Esc to cancel"
   );
 });
 
-test("startTurnActivityMonitor stays silent on fast turns, shows after silence, hides on activity, and guards overlapping tokens", async () => {
+test("startTurnActivityMonitor prefers single native working line, falls back to widget, and guards overlapping tokens", async () => {
   const widgetCalls = [];
   const workingCalls = [];
   const mockHostTui = {
@@ -1864,54 +1876,76 @@ test("startTurnActivityMonitor stays silent on fast turns, shows after silence, 
     },
   };
 
-  // Fast turn: stopped before showDelayMs -> zero UI noise.
-  const fast = startTurnActivityMonitor(ctx, { hostTui: mockHostTui, showDelayMs: 60 });
+  // Fast turn: stopped before connectingDelayMs -> zero UI noise.
+  const fast = startTurnActivityMonitor(ctx, {
+    hostTui: mockHostTui,
+    showDelayMs: 25,
+    connectingDelayMs: 60,
+  });
   fast.stop();
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(widgetCalls.length, 0);
   assert.equal(workingCalls.length, 0);
 
-  // Silent turn -> mounts widget & working message, hides on noteActivity, re-shows in post_stream phase, then clears on stop.
+  // When setWorkingMessage is available: single native line only (no duplicate widget).
   const monitor = startTurnActivityMonitor(ctx, {
     hostTui: mockHostTui,
-    showDelayMs: 25,
+    showDelayMs: 20,
+    connectingDelayMs: 35,
+  });
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(widgetCalls.length, 0);
+  assert.deepEqual(workingCalls, ["Thinking…"]);
+
+  // Stream activity resumes -> resets working message.
+  monitor.noteActivity("post_stream");
+  assert.equal(workingCalls[workingCalls.length - 1], undefined);
+
+  // Silent again while generating tool payloads -> re-shows faster (showDelayMs) with Preparing tool call….
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(widgetCalls.length, 0);
+  assert.equal(workingCalls[workingCalls.length - 1], "Preparing tool call…");
+
+  // Newer monitor takes ownership; stopping the older monitor must NOT clear the newer working message.
+  const newer = startTurnActivityMonitor(ctx, {
+    hostTui: mockHostTui,
+    showDelayMs: 15,
+    connectingDelayMs: 15,
+  });
+  await new Promise((r) => setTimeout(r, 35));
+  const callsBeforeOldStop = workingCalls.length;
+  monitor.stop();
+  assert.equal(workingCalls.length, callsBeforeOldStop);
+
+  newer.stop();
+  assert.equal(workingCalls[workingCalls.length - 1], undefined);
+
+  // Fallback when setWorkingMessage is unavailable -> mounts widget and clears on stop.
+  const widgetOnlyCtx = {
+    hasUI: true,
+    ui: {
+      setWidget: (key, value, opts) => widgetCalls.push({ key, value, opts }),
+    },
+  };
+  const fallback = startTurnActivityMonitor(widgetOnlyCtx, {
+    hostTui: mockHostTui,
+    showDelayMs: 15,
+    connectingDelayMs: 20,
     pulseIntervalMs: 15,
   });
-  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 40));
   assert.equal(widgetCalls.length, 1);
   assert.equal(widgetCalls[0].key, TURN_ACTIVITY_WIDGET_KEY);
   assert.equal(widgetCalls[0].opts?.placement, "aboveEditor");
-  assert.match(widgetCalls[0].value().props.spans().map((s) => s.t).join(""), /waiting for model response/);
-  assert.equal(workingCalls.length, 1);
-  assert.match(workingCalls[0], /Waiting for Antigravity ACP/);
-
-  // Stream activity resumes -> hides widget and resets working message.
-  monitor.noteActivity("post_stream");
-  assert.equal(widgetCalls.length, 2);
-  assert.equal(widgetCalls[1].value, undefined);
-  assert.equal(workingCalls[workingCalls.length - 1], undefined);
-
-  // Silent again while generating tool payloads -> re-shows with post_stream messaging.
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(widgetCalls.length, 3);
-  assert.match(
-    widgetCalls[2].value().props.spans().map((s) => s.t).join(""),
-    /generating tool calls or response/
-  );
-
-  // Newer monitor takes ownership; stopping the older monitor must NOT clear the newer widget.
-  const newer = startTurnActivityMonitor(ctx, { hostTui: mockHostTui, showDelayMs: 15 });
-  await new Promise((r) => setTimeout(r, 35));
-  const callsBeforeOldStop = widgetCalls.length;
-  monitor.stop();
-  assert.equal(widgetCalls.length, callsBeforeOldStop);
-
-  newer.stop();
+  assert.match(widgetCalls[0].value().props.spans().map((s) => s.t).join(""), /Thinking…/);
+  fallback.stop();
   assert.equal(widgetCalls[widgetCalls.length - 1].value, undefined);
-  assert.equal(workingCalls[workingCalls.length - 1], undefined);
 
   // Non-UI context is a no-op.
-  const headless = startTurnActivityMonitor({ hasUI: false, ui: ctx.ui }, { showDelayMs: 10 });
+  const headless = startTurnActivityMonitor(
+    { hasUI: false, ui: ctx.ui },
+    { showDelayMs: 10, connectingDelayMs: 10 }
+  );
   await new Promise((r) => setTimeout(r, 25));
   headless.stop();
 });
