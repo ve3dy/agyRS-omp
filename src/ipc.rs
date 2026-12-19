@@ -1,5 +1,5 @@
 use crate::config::{CUSTOM_API_ID, PROVIDER_ID, PluginConfig};
-use crate::nano_banana::{ImageGenRequest, run_nano_banana};
+use crate::nano_banana::ImageGenRequest;
 use crate::runtime::{ConfigPatch, OutboundEvent, Runtime, TurnRequest};
 use crate::updater;
 use anyhow::Result;
@@ -113,31 +113,45 @@ fn default_true() -> bool {
 }
 
 pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
-    let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<Value>();
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<Value>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<OutboundEvent>();
 
     let runtime = Runtime::new(config, event_tx).await?;
 
-    // Forward typed Runtime OutboundEvents into the NDJSON stdout queue.
-    let wire_tx_for_events = wire_tx.clone();
-    let event_fwd_task = tokio::spawn(async move {
-        while let Some(ev) = event_rx.recv().await {
-            if let Ok(val) = serde_json::to_value(ev)
-                && wire_tx_for_events.send(val).is_err() {
-                    break;
-                }
-        }
-    });
-
-    // Dedicated stdout writer (NDJSON)
+    // Dedicated stdout writer (NDJSON): serializes typed OutboundEvents and JSON RPC replies
+    // directly into a reusable byte buffer without an intermediate `serde_json::Value` hop.
     let writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(msg) = wire_rx.recv().await {
-            if let Ok(line) = serde_json::to_string(&msg) {
-                if stdout.write_all(line.as_bytes()).await.is_err() {
-                    break;
+        let mut buf = Vec::<u8>::with_capacity(1024);
+        let mut events_open = true;
+        let mut replies_open = true;
+
+        while events_open || replies_open {
+            buf.clear();
+            let write_res = tokio::select! {
+                maybe_ev = event_rx.recv(), if events_open => {
+                    match maybe_ev {
+                        Some(ev) => serde_json::to_writer(&mut buf, &ev),
+                        None => {
+                            events_open = false;
+                            continue;
+                        }
+                    }
                 }
-                if stdout.write_all(b"\n").await.is_err() {
+                maybe_reply = reply_rx.recv(), if replies_open => {
+                    match maybe_reply {
+                        Some(reply) => serde_json::to_writer(&mut buf, &reply),
+                        None => {
+                            replies_open = false;
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if write_res.is_ok() {
+                buf.push(b'\n');
+                if stdout.write_all(&buf).await.is_err() {
                     break;
                 }
                 if stdout.flush().await.is_err() {
@@ -166,7 +180,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
             Ok(cmd) => cmd,
             Err(err) => {
                 if let Some(id) = req_id {
-                    let _ = wire_tx.send(json!({
+                    let _ = reply_tx.send(json!({
                         "reqId": id,
                         "ok": false,
                         "error": format!("Invalid IPC command: {err}")
@@ -182,7 +196,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
             IpcCommand::Shutdown => {
                 runtime.shutdown().await;
                 if let Some(id) = req_id {
-                    let _ = wire_tx.send(json!({ "reqId": id, "ok": true, "result": {} }));
+                    let _ = reply_tx.send(json!({ "reqId": id, "ok": true, "result": {} }));
                 }
                 break;
             }
@@ -195,7 +209,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                     rt.run_turn(params, cancel_rx).await;
                 });
                 if let Some(id) = req_id {
-                    let _ = wire_tx.send(json!({
+                    let _ = reply_tx.send(json!({
                         "reqId": id,
                         "ok": true,
                         "result": { "turnId": turn_id, "started": true }
@@ -208,7 +222,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                     runtime.cancel_turn(&turn_id).await;
                 }
                 if let Some(id) = req_id {
-                    let _ = wire_tx.send(json!({
+                    let _ = reply_tx.send(json!({
                         "reqId": id,
                         "ok": true,
                         "result": { "cancelled": true }
@@ -224,10 +238,9 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                     None => None,
                 };
                 let rt = Arc::clone(&runtime);
-                let tx = wire_tx.clone();
+                let tx = reply_tx.clone();
                 tokio::spawn(async move {
-                    let cfg = rt.config_snapshot().await;
-                    let outcome = match run_nano_banana(&cfg, &params, cancel_rx).await {
+                    let outcome = match rt.generate_image(&params, cancel_rx).await {
                         Ok(res) => serde_json::to_value(res).map_err(anyhow::Error::from),
                         Err(err) => Err(err),
                     };
@@ -249,7 +262,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
             }
             other => {
                 let rt = Arc::clone(&runtime);
-                let tx = wire_tx.clone();
+                let tx = reply_tx.clone();
                 tokio::spawn(async move {
                     let outcome = dispatch_command(rt, other).await;
                     if let Some(id) = req_id {
@@ -270,8 +283,7 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
 
     runtime.shutdown().await;
     drop(runtime);
-    drop(wire_tx);
-    let _ = event_fwd_task.await;
+    drop(reply_tx);
     let _ = writer_task.await;
     Ok(())
 }

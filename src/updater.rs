@@ -1,4 +1,5 @@
-use crate::config::{now_ms, update_check_path, write_file_atomic, write_private_file_atomic};
+use crate::config::{now_ms, update_check_path};
+use crate::fs_util::{write_file_atomic, write_private_file_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,6 +58,12 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginManifest {
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 pub fn platform_asset_name() -> Option<&'static str> {
@@ -357,40 +364,105 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             verify_sha256(&bin_bytes, expected_hex, &bin_asset.name)?;
         }
 
-        // Download and verify `plugin/index.js` BEFORE replacing the binary so a failed JS
-        // download or checksum mismatch never leaves binary and JS out of sync.
-        let pending_js = if let Some(js_asset) = check
-            .assets
-            .iter()
-            .find(|a| a.name == "plugin-index.js" || a.name == "index.js")
-            && let Some(plugin_js_path) = detect_installed_plugin_js(&current_exe)
-        {
-            let js_url = validate_github_download_url(&js_asset.download_url)?;
-            let js_bytes = client
-                .get(js_url)
-                .send()
-                .await
-                .context("failed to download updated plugin/index.js")?
-                .error_for_status()?
-                .bytes()
-                .await?;
-            if let Some(sums) = &checksums {
-                let expected_hex = sums.get(&js_asset.name).with_context(|| {
-                    format!(
-                        "SHA256SUMS.txt is missing a checksum entry for {}",
-                        js_asset.name
-                    )
-                })?;
-                verify_sha256(&js_bytes, expected_hex, &js_asset.name)?;
+        // Download and verify all plugin JS modules BEFORE replacing the binary so a failed
+        // download, invalid manifest, or checksum mismatch never leaves binary and JS out of sync.
+        let mut pending_plugin_files: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        let mut pending_package_json: Option<(PathBuf, Vec<u8>)> = None;
+
+        if let Some(plugin_dir) = detect_installed_plugin_dir(&current_exe) {
+            let manifest_files = if let Some(manifest_asset) = check
+                .assets
+                .iter()
+                .find(|a| a.name == "plugin-manifest.json")
+            {
+                let manifest_url = validate_github_download_url(&manifest_asset.download_url)?;
+                let manifest_bytes = client
+                    .get(manifest_url)
+                    .send()
+                    .await
+                    .context("failed to download plugin-manifest.json")?
+                    .error_for_status()?
+                    .bytes()
+                    .await?;
+                if let Some(sums) = &checksums {
+                    let expected_hex = sums.get(&manifest_asset.name).with_context(|| {
+                        format!(
+                            "SHA256SUMS.txt is missing a checksum entry for {}",
+                            manifest_asset.name
+                        )
+                    })?;
+                    verify_sha256(&manifest_bytes, expected_hex, &manifest_asset.name)?;
+                }
+                let manifest_str = std::str::from_utf8(&manifest_bytes)
+                    .context("plugin-manifest.json is not valid UTF-8")?;
+                Some(parse_plugin_manifest(manifest_str)?)
+            } else {
+                None
+            };
+
+            let planned = plan_plugin_assets(&check.assets, manifest_files.as_deref())?;
+            for (dest_name, asset) in planned {
+                let asset_url = validate_github_download_url(&asset.download_url)?;
+                let bytes = client
+                    .get(asset_url)
+                    .send()
+                    .await
+                    .with_context(|| format!("failed to download updated plugin/{dest_name}"))?
+                    .error_for_status()?
+                    .bytes()
+                    .await?;
+                if let Some(sums) = &checksums {
+                    let expected_hex = sums.get(&asset.name).with_context(|| {
+                        format!(
+                            "SHA256SUMS.txt is missing a checksum entry for {}",
+                            asset.name
+                        )
+                    })?;
+                    verify_sha256(&bytes, expected_hex, &asset.name)?;
+                }
+                let dest_path = plugin_dir.join(&dest_name);
+                pending_plugin_files.push((dest_name, dest_path, bytes.to_vec()));
             }
-            Some((plugin_js_path, js_bytes))
-        } else {
-            None
-        };
+
+            // Keep standalone install's package.json in sync when shipped in the release.
+            if detect_git_repo_root().is_none()
+                && let Some(pkg_asset) = check.assets.iter().find(|a| a.name == "package.json")
+                && let Some(install_root) = plugin_dir.parent()
+            {
+                let pkg_path = install_root.join("package.json");
+                if pkg_path.is_file() {
+                    let pkg_url = validate_github_download_url(&pkg_asset.download_url)?;
+                    let pkg_bytes = client
+                        .get(pkg_url)
+                        .send()
+                        .await
+                        .context("failed to download updated package.json")?
+                        .error_for_status()?
+                        .bytes()
+                        .await?;
+                    if let Some(sums) = &checksums {
+                        let expected_hex = sums.get(&pkg_asset.name).with_context(|| {
+                            format!(
+                                "SHA256SUMS.txt is missing a checksum entry for {}",
+                                pkg_asset.name
+                            )
+                        })?;
+                        verify_sha256(&pkg_bytes, expected_hex, &pkg_asset.name)?;
+                    }
+                    pending_package_json = Some((pkg_path, pkg_bytes.to_vec()));
+                }
+            }
+        }
+
+        // Write helper modules before `index.js` so relative ESM imports resolve even if interrupted.
+        pending_plugin_files.sort_by_key(|(name, _, _)| (name == "index.js", name.clone()));
 
         replace_executable_atomic(&current_exe, &bin_bytes)?;
-        if let Some((plugin_js_path, js_bytes)) = pending_js {
-            write_file_atomic(&plugin_js_path, &js_bytes)?;
+        for (_, dest_path, bytes) in pending_plugin_files {
+            write_file_atomic(&dest_path, &bytes)?;
+        }
+        if let Some((pkg_path, pkg_bytes)) = pending_package_json {
+            write_file_atomic(&pkg_path, &pkg_bytes)?;
         }
 
         return Ok(UpdateApplyResult {
@@ -460,25 +532,100 @@ fn replace_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn detect_installed_plugin_js(current_exe: &Path) -> Option<PathBuf> {
-    // Case 1: standalone install `<install_dir>/bin/agyrs-omp` -> `<install_dir>/plugin/index.js`
+pub fn validate_plugin_filename(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed.ends_with(".js")
+        || trimmed.ends_with(".test.js")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        anyhow::bail!("invalid plugin filename '{name}'");
+    }
+    Ok(trimmed)
+}
+
+pub fn parse_plugin_manifest(raw: &str) -> Result<Vec<String>> {
+    let manifest: PluginManifest =
+        serde_json::from_str(raw).context("failed to parse plugin-manifest.json")?;
+    let mut out = Vec::new();
+    for file in manifest.files {
+        let valid = validate_plugin_filename(&file)?;
+        if !out.iter().any(|existing| existing == valid) {
+            out.push(valid.to_string());
+        }
+    }
+    if !out.iter().any(|f| f == "index.js") {
+        anyhow::bail!("plugin-manifest.json must include 'index.js'");
+    }
+    Ok(out)
+}
+
+pub fn plan_plugin_assets(
+    assets: &[ReleaseAssetInfo],
+    manifest_files: Option<&[String]>,
+) -> Result<Vec<(String, ReleaseAssetInfo)>> {
+    let mut planned = Vec::new();
+    if let Some(files) = manifest_files {
+        for file in files {
+            let valid = validate_plugin_filename(file)?;
+            let want_asset = format!("plugin-{valid}");
+            let asset = assets
+                .iter()
+                .find(|a| a.name == want_asset)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "release is missing plugin asset '{want_asset}' listed in plugin-manifest.json"
+                    )
+                })?;
+            planned.push((valid.to_string(), asset));
+        }
+        return Ok(planned);
+    }
+
+    // Legacy / manifest-less fallback: collect any `plugin-*.js` assets, or bare `index.js`.
+    for asset in assets {
+        if let Some(suffix) = asset.name.strip_prefix("plugin-")
+            && let Ok(valid) = validate_plugin_filename(suffix)
+            && !planned.iter().any(|(name, _)| name == valid)
+        {
+            planned.push((valid.to_string(), asset.clone()));
+        }
+    }
+    if planned.is_empty()
+        && let Some(index_asset) = assets.iter().find(|a| a.name == "index.js")
+    {
+        planned.push(("index.js".to_string(), index_asset.clone()));
+    }
+    Ok(planned)
+}
+
+fn detect_installed_plugin_dir(current_exe: &Path) -> Option<PathBuf> {
+    // Case 1: standalone install `<install_dir>/bin/agyrs-omp` -> `<install_dir>/plugin`
     if let Some(bin_dir) = current_exe.parent()
         && let Some(install_dir) = bin_dir.parent()
     {
-        let candidate = install_dir.join("plugin").join("index.js");
-        if candidate.is_file() {
-            return Some(candidate);
+        let plugin_dir = install_dir.join("plugin");
+        if plugin_dir.join("index.js").is_file() {
+            return Some(plugin_dir);
         }
     }
-    // Case 2: cargo checkout `<repo>/target/release/agyrs-omp` -> `<repo>/plugin/index.js`
+    // Case 2: cargo checkout `<repo>/target/release/agyrs-omp` -> `<repo>/plugin`
     if let Some(repo_root) = current_exe
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
     {
-        let candidate = repo_root.join("plugin").join("index.js");
-        if candidate.is_file() {
-            return Some(candidate);
+        let plugin_dir = repo_root.join("plugin");
+        if plugin_dir.join("index.js").is_file() {
+            return Some(plugin_dir);
         }
     }
     None
@@ -634,5 +781,104 @@ mod tests {
             validate_github_download_url("https://user:pass@github.com/ve3dy/agyRS-omp/bin")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_plugin_filename_accepts_modules_and_rejects_traversal() {
+        assert_eq!(validate_plugin_filename("index.js").unwrap(), "index.js");
+        assert_eq!(validate_plugin_filename("stream.js").unwrap(), "stream.js");
+        assert_eq!(
+            validate_plugin_filename("my_mod-1.js").unwrap(),
+            "my_mod-1.js"
+        );
+        assert!(validate_plugin_filename("").is_err());
+        assert!(validate_plugin_filename("../index.js").is_err());
+        assert!(validate_plugin_filename("sub/index.js").is_err());
+        assert!(validate_plugin_filename("sub\\index.js").is_err());
+        assert!(validate_plugin_filename(".hidden.js").is_err());
+        assert!(validate_plugin_filename("index.test.js").is_err());
+        assert!(validate_plugin_filename("package.json").is_err());
+        assert!(validate_plugin_filename(" index.js ").is_err());
+    }
+
+    #[test]
+    fn parse_plugin_manifest_validates_files_and_requires_index() {
+        let files = parse_plugin_manifest(
+            r#"{"files":["index.js","bridge.js","stream.js","index.js"]}"#,
+        )
+        .unwrap();
+        assert_eq!(files, vec!["index.js", "bridge.js", "stream.js"]);
+
+        assert!(parse_plugin_manifest(r#"{"files":["bridge.js"]}"#).is_err());
+        assert!(parse_plugin_manifest(r#"{"files":["index.js","../evil.js"]}"#).is_err());
+        assert!(parse_plugin_manifest(r#"{"files":[]}"#).is_err());
+    }
+
+    #[test]
+    fn plan_plugin_assets_uses_manifest_and_falls_back_to_legacy() {
+        let assets = vec![
+            ReleaseAssetInfo {
+                name: "plugin-index.js".to_string(),
+                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/plugin-index.js".to_string(),
+            },
+            ReleaseAssetInfo {
+                name: "plugin-stream.js".to_string(),
+                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/plugin-stream.js".to_string(),
+            },
+            ReleaseAssetInfo {
+                name: "agyrs-omp-darwin-arm64".to_string(),
+                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/agyrs-omp-darwin-arm64".to_string(),
+            },
+        ];
+
+        let manifest = vec!["index.js".to_string(), "stream.js".to_string()];
+        let planned = plan_plugin_assets(&assets, Some(&manifest)).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].0, "index.js");
+        assert_eq!(planned[1].0, "stream.js");
+
+        let missing = vec!["index.js".to_string(), "activity.js".to_string()];
+        assert!(plan_plugin_assets(&assets, Some(&missing)).is_err());
+
+        let legacy = plan_plugin_assets(&assets, None).unwrap();
+        assert_eq!(legacy.len(), 2);
+
+        let bare = vec![ReleaseAssetInfo {
+            name: "index.js".to_string(),
+            download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.1.0/index.js".to_string(),
+        }];
+        let bare_planned = plan_plugin_assets(&bare, None).unwrap();
+        assert_eq!(bare_planned.len(), 1);
+        assert_eq!(bare_planned[0].0, "index.js");
+    }
+
+    #[test]
+    fn detect_installed_plugin_dir_finds_standalone_and_cargo_layouts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-updater-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let standalone_bin = tmp.join("standalone").join("bin").join("agyrs-omp");
+        let standalone_plugin = tmp.join("standalone").join("plugin");
+        std::fs::create_dir_all(standalone_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&standalone_plugin).unwrap();
+        std::fs::write(standalone_plugin.join("index.js"), "// ok").unwrap();
+        assert_eq!(
+            detect_installed_plugin_dir(&standalone_bin),
+            Some(standalone_plugin)
+        );
+
+        let cargo_bin = tmp
+            .join("repo")
+            .join("target")
+            .join("release")
+            .join("agyrs-omp");
+        let cargo_plugin = tmp.join("repo").join("plugin");
+        std::fs::create_dir_all(cargo_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cargo_plugin).unwrap();
+        std::fs::write(cargo_plugin.join("index.js"), "// ok").unwrap();
+        assert_eq!(detect_installed_plugin_dir(&cargo_bin), Some(cargo_plugin));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

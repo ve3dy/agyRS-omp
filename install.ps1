@@ -40,7 +40,7 @@ if (-not $BinAsset) {
   throw "Release $Tag does not contain $Asset. Install from source with git + cargo."
 }
 
-$JsAsset = $Release.assets | Where-Object { $_.name -eq "plugin-index.js" } | Select-Object -First 1
+$ManifestAsset = $Release.assets | Where-Object { $_.name -eq "plugin-manifest.json" } | Select-Object -First 1
 $PkgAsset = $Release.assets | Where-Object { $_.name -eq "package.json" } | Select-Object -First 1
 $SumsAsset = $Release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
 
@@ -49,41 +49,67 @@ New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
   $TmpBin = Join-Path $TmpDir $Asset
-  $TmpJs = Join-Path $TmpDir "plugin-index.js"
   $TmpPkg = Join-Path $TmpDir "package.json"
 
   Write-Log "Downloading agyRS-omp $Tag ($Asset)..."
   Invoke-WebRequest -Uri $BinAsset.browser_download_url -OutFile $TmpBin
 
-  if ($JsAsset) {
-    Invoke-WebRequest -Uri $JsAsset.browser_download_url -OutFile $TmpJs
-  } else {
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/plugin/index.js" -OutFile $TmpJs
+  $ExpectedSums = @{}
+  if ($SumsAsset) {
+    $TmpSums = Join-Path $TmpDir "SHA256SUMS.txt"
+    Invoke-WebRequest -Uri $SumsAsset.browser_download_url -OutFile $TmpSums
+    foreach ($Line in (Get-Content $TmpSums)) {
+      if ($Line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+)$') {
+        $ExpectedSums[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+      }
+    }
+  }
+
+  if ($ExpectedSums.ContainsKey($Asset)) {
+    $Actual = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($Actual -ne $ExpectedSums[$Asset]) { throw "SHA-256 mismatch for $Asset" }
+  }
+
+  $PluginFiles = @("index.js")
+  if ($ManifestAsset) {
+    $TmpManifest = Join-Path $TmpDir "plugin-manifest.json"
+    Invoke-WebRequest -Uri $ManifestAsset.browser_download_url -OutFile $TmpManifest
+    if ($ExpectedSums.ContainsKey("plugin-manifest.json")) {
+      $Actual = (Get-FileHash -Path $TmpManifest -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($Actual -ne $ExpectedSums["plugin-manifest.json"]) { throw "SHA-256 mismatch for plugin-manifest.json" }
+    }
+    $ParsedManifest = Get-Content -Raw $TmpManifest | ConvertFrom-Json
+    if ($ParsedManifest.files -and $ParsedManifest.files.Count -gt 0) {
+      $PluginFiles = @($ParsedManifest.files)
+    }
+  }
+
+  foreach ($FileName in $PluginFiles) {
+    if ($FileName -notmatch '^[a-zA-Z0-9._-]+\.js$' -or $FileName.Contains("..")) {
+      throw "Invalid plugin filename in manifest: $FileName"
+    }
+    $AssetName = "plugin-$FileName"
+    $TmpPluginFile = Join-Path $TmpDir $AssetName
+    $PluginAsset = $Release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+    if ($PluginAsset) {
+      Invoke-WebRequest -Uri $PluginAsset.browser_download_url -OutFile $TmpPluginFile
+      if ($ExpectedSums.ContainsKey($AssetName)) {
+        $Actual = (Get-FileHash -Path $TmpPluginFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($Actual -ne $ExpectedSums[$AssetName]) { throw "SHA-256 mismatch for $AssetName" }
+      }
+    } else {
+      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/plugin/$FileName" -OutFile $TmpPluginFile
+    }
   }
 
   if ($PkgAsset) {
     Invoke-WebRequest -Uri $PkgAsset.browser_download_url -OutFile $TmpPkg
+    if ($ExpectedSums.ContainsKey("package.json")) {
+      $Actual = (Get-FileHash -Path $TmpPkg -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($Actual -ne $ExpectedSums["package.json"]) { throw "SHA-256 mismatch for package.json" }
+    }
   } else {
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/package.json" -OutFile $TmpPkg
-  }
-
-  if ($SumsAsset) {
-    $TmpSums = Join-Path $TmpDir "SHA256SUMS.txt"
-    Invoke-WebRequest -Uri $SumsAsset.browser_download_url -OutFile $TmpSums
-    $SumsLines = Get-Content $TmpSums
-    foreach ($Line in $SumsLines) {
-      if ($Line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+)$') {
-        $Hash = $Matches[1].ToLowerInvariant()
-        $Name = $Matches[2].Trim()
-        if ($Name -eq $Asset) {
-          $Actual = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($Actual -ne $Hash) { throw "SHA-256 mismatch for $Asset" }
-        } elseif ($Name -eq "plugin-index.js") {
-          $Actual = (Get-FileHash -Path $TmpJs -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($Actual -ne $Hash) { throw "SHA-256 mismatch for plugin-index.js" }
-        }
-      }
-    }
   }
 
   New-Item -ItemType Directory -Force -Path (Join-Path $Dir "bin") | Out-Null
@@ -91,7 +117,9 @@ try {
 
   $DestBin = Join-Path $Dir "bin\agyrs-omp.exe"
   Move-Item -Force $TmpBin $DestBin
-  Move-Item -Force $TmpJs (Join-Path $Dir "plugin\index.js")
+  foreach ($FileName in $PluginFiles) {
+    Move-Item -Force (Join-Path $TmpDir "plugin-$FileName") (Join-Path $Dir "plugin\$FileName")
+  }
   Move-Item -Force $TmpPkg (Join-Path $Dir "package.json")
 
   if (-not $NoLink) {

@@ -300,7 +300,6 @@ pub enum SessionUpdateEvent {
     Other {
         session_id: String,
         kind: String,
-        raw: Value,
     },
 }
 
@@ -321,9 +320,9 @@ impl SessionUpdateEvent {
 pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
     let session_id = params.get("sessionId")?.as_str()?.to_string();
     let update = params.get("update")?;
-    let kind = update.get("sessionUpdate")?.as_str()?.to_string();
+    let kind = update.get("sessionUpdate")?.as_str()?;
 
-    match kind.as_str() {
+    match kind {
         "agent_message_chunk" => {
             let text = extract_chunk_text(update).unwrap_or_default();
             Some(SessionUpdateEvent::AgentMessageChunk { session_id, text })
@@ -333,11 +332,11 @@ pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
             Some(SessionUpdateEvent::AgentThoughtChunk { session_id, text })
         }
         "tool_call" => {
-            let info: AcpToolCallInfo = serde_json::from_value(update.clone()).ok()?;
+            let info = AcpToolCallInfo::deserialize(update).ok()?;
             Some(SessionUpdateEvent::ToolCall { session_id, info })
         }
         "tool_call_update" => {
-            let info: AcpToolCallInfo = serde_json::from_value(update.clone()).ok()?;
+            let info = AcpToolCallInfo::deserialize(update).ok()?;
             Some(SessionUpdateEvent::ToolCallUpdate { session_id, info })
         }
         "usage_update" => {
@@ -345,7 +344,7 @@ pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
             let size = update.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
             let turn_usage = update
                 .pointer("/_meta/antigravity/turnUsage")
-                .and_then(|v| serde_json::from_value::<AcpUsage>(v.clone()).ok());
+                .and_then(|v| AcpUsage::deserialize(v).ok());
             Some(SessionUpdateEvent::UsageUpdate {
                 session_id,
                 used,
@@ -356,7 +355,7 @@ pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
         "config_option_update" => {
             let config_options = update
                 .get("configOptions")
-                .and_then(|v| serde_json::from_value::<Vec<ConfigOption>>(v.clone()).ok())
+                .and_then(|v| Vec::<ConfigOption>::deserialize(v).ok())
                 .unwrap_or_default();
             Some(SessionUpdateEvent::ConfigOptionUpdate {
                 session_id,
@@ -365,8 +364,7 @@ pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
         }
         _ => Some(SessionUpdateEvent::Other {
             session_id,
-            kind,
-            raw: update.clone(),
+            kind: kind.to_string(),
         }),
     }
 }
@@ -417,5 +415,134 @@ mod tests {
         // Context window size == input + cacheRead + output == 19,337 (exact match to `used`!)
         assert_eq!(d2.total_tokens, 19_337);
         assert_eq!(d1.total_tokens + d2.total_tokens, step2_cum.total_tokens);
+    }
+
+    #[test]
+    fn parse_session_update_handles_structured_and_other_variants() {
+        let tool_call = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "read",
+                "args": { "path": "Cargo.toml" },
+                "status": "in_progress"
+            }
+        }));
+        match tool_call {
+            Some(SessionUpdateEvent::ToolCall { session_id, info }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(info.tool_call_id, "tc-1");
+                assert_eq!(info.name, "read");
+                assert_eq!(info.args["path"], "Cargo.toml");
+                assert_eq!(info.status.as_deref(), Some("in_progress"));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        let tool_call_update = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "title": "Read Cargo.toml"
+            }
+        }));
+        match tool_call_update {
+            Some(SessionUpdateEvent::ToolCallUpdate { session_id, info }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(info.tool_call_id, "tc-1");
+                assert_eq!(info.status.as_deref(), Some("completed"));
+                assert_eq!(info.title.as_deref(), Some("Read Cargo.toml"));
+            }
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        }
+
+        let usage_update = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 100000,
+                "_meta": {
+                    "antigravity": {
+                        "turnUsage": {
+                            "inputTokens": 1000,
+                            "outputTokens": 200,
+                            "cachedReadTokens": 500,
+                            "thoughtTokens": 50,
+                            "totalTokens": 1700
+                        }
+                    }
+                }
+            }
+        }));
+        match usage_update {
+            Some(SessionUpdateEvent::UsageUpdate {
+                session_id,
+                used,
+                size,
+                turn_usage,
+            }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(used, 1200);
+                assert_eq!(size, 100000);
+                let u = turn_usage.expect("expected turn_usage");
+                assert_eq!(u.input_tokens, 1000);
+                assert_eq!(u.output_tokens, 200);
+                assert_eq!(u.cached_read_tokens, 500);
+                assert_eq!(u.thought_tokens, 50);
+                assert_eq!(u.total_tokens, 1700);
+            }
+            other => panic!("expected UsageUpdate, got {other:?}"),
+        }
+
+        let config_update = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                        ]
+                    }
+                ]
+            }
+        }));
+        match config_update {
+            Some(SessionUpdateEvent::ConfigOptionUpdate {
+                session_id,
+                config_options,
+            }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(config_options.len(), 1);
+                assert_eq!(config_options[0].id, "model");
+                assert_eq!(
+                    config_options[0].current_value.as_deref(),
+                    Some("gemini-4-neon")
+                );
+            }
+            other => panic!("expected ConfigOptionUpdate, got {other:?}"),
+        }
+
+        let other_ev = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "plan_update",
+                "steps": [1, 2, 3]
+            }
+        }));
+        match other_ev {
+            Some(SessionUpdateEvent::Other { session_id, kind }) => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(kind, "plan_update");
+            }
+            other => panic!("expected Other, got {other:?}"),
+        }
     }
 }

@@ -1,4 +1,5 @@
-use crate::config::{PluginConfig, create_private_dir_all, remove_dir_all_resilient, state_dir};
+use crate::config::{PluginConfig, state_dir};
+use crate::fs_util::{create_private_dir_all, remove_dir_all_resilient};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

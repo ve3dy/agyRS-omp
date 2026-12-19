@@ -1,5 +1,6 @@
 use crate::acp::protocol::JsonRpcError;
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -24,7 +25,7 @@ pub type IncomingRequestHandler = Arc<
 #[derive(Debug, Clone)]
 pub struct IncomingNotification {
     pub method: String,
-    pub params: Value,
+    pub params: Arc<Value>,
 }
 
 type PendingMap =
@@ -154,7 +155,7 @@ impl RpcConnection {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: Value = match serde_json::from_str(trimmed) {
+                let mut msg: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(err) => {
                         warn!("ignoring non-JSON line from agy acp stdout: {err}");
@@ -162,51 +163,61 @@ impl RpcConnection {
                     }
                 };
 
-                let has_method = msg.get("method").and_then(|v| v.as_str()).is_some();
-                let id_val = msg.get("id").cloned();
+                let method = match msg.get_mut("method").map(Value::take) {
+                    Some(Value::String(s)) => Some(s),
+                    _ => None,
+                };
+                let id_val = msg.get_mut("id").map(Value::take);
 
-                if has_method && let Some(req_id) = id_val {
-                    let method = msg["method"].as_str().unwrap_or_default().to_string();
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    debug!(method = %method, id = %req_id, "ACP <- server request");
-                    let handler_opt = handler_reader.lock().await.clone();
-                    let wtx = write_tx_reader.clone();
-                    tokio::spawn(async move {
-                        let response = match handler_opt {
-                            Some(handler) => match handler(method.clone(), params).await {
-                                Ok(result) => json!({
+                if let Some(method) = method {
+                    if let Some(req_id) = id_val {
+                        let params = msg
+                            .get_mut("params")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null);
+                        debug!(method = %method, id = %req_id, "ACP <- server request");
+                        let handler_opt = handler_reader.lock().await.clone();
+                        let wtx = write_tx_reader.clone();
+                        tokio::spawn(async move {
+                            let response = match handler_opt {
+                                Some(handler) => match handler(method.clone(), params).await {
+                                    Ok(result) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": result
+                                    }),
+                                    Err(err) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": err
+                                    }),
+                                },
+                                None => json!({
                                     "jsonrpc": "2.0",
                                     "id": req_id,
-                                    "result": result
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("No client handler registered for {method}")
+                                    }
                                 }),
-                                Err(err) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "error": err
-                                }),
-                            },
-                            None => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": format!("No client handler registered for {method}")
-                                }
-                            }),
-                        };
-                        if let Ok(serialized) = serde_json::to_string(&response) {
-                            let _ = wtx.send(serialized);
-                        }
-                    });
-                } else if has_method {
-                    let method = msg["method"].as_str().unwrap_or_default().to_string();
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    debug!(
-                        method = %method,
-                        update = %params.pointer("/update/sessionUpdate").and_then(|v| v.as_str()).unwrap_or(""),
-                        "ACP <- notification"
-                    );
-                    let _ = notif_tx_reader.send(IncomingNotification { method, params });
+                            };
+                            if let Ok(serialized) = serde_json::to_string(&response) {
+                                let _ = wtx.send(serialized);
+                            }
+                        });
+                    } else {
+                        let params = Arc::new(
+                            msg.get_mut("params")
+                                .map(Value::take)
+                                .unwrap_or(Value::Null),
+                        );
+                        debug!(
+                            method = %method,
+                            update = %params.pointer("/update/sessionUpdate").and_then(|v| v.as_str()).unwrap_or(""),
+                            "ACP <- notification"
+                        );
+                        let _ = notif_tx_reader.send(IncomingNotification { method, params });
+                    }
                 } else if let Some(id_num) = id_val.and_then(|v| v.as_u64()) {
                     debug!(
                         id = id_num,
@@ -218,16 +229,20 @@ impl RpcConnection {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id_num);
                     if let Some(tx) = tx {
-                        if let Some(err_val) = msg.get("error") {
-                            let err = serde_json::from_value::<JsonRpcError>(err_val.clone())
-                                .unwrap_or_else(|_| JsonRpcError {
+                        if let Some(err_val) = msg.get_mut("error").map(Value::take) {
+                            let err = JsonRpcError::deserialize(&err_val).unwrap_or_else(|_| {
+                                JsonRpcError {
                                     code: -32000,
                                     message: err_val.to_string(),
                                     data: None,
-                                });
+                                }
+                            });
                             let _ = tx.send(Err(err));
                         } else {
-                            let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                            let res = msg
+                                .get_mut("result")
+                                .map(Value::take)
+                                .unwrap_or(Value::Null);
                             let _ = tx.send(Ok(res));
                         }
                     }
@@ -475,5 +490,41 @@ mod tests {
 
         let clean = "INFO agy acp started on stdio";
         assert_eq!(redact_secrets(clean), clean);
+    }
+
+    #[test]
+    fn pending_guard_removes_entry_on_drop() {
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        {
+            let mut map = pending.lock().unwrap();
+            map.insert(1, tx1);
+            map.insert(2, tx2);
+        }
+        {
+            let _guard = PendingGuard {
+                pending: Arc::clone(&pending),
+                id: 1,
+            };
+            assert!(pending.lock().unwrap().contains_key(&1));
+        }
+        let map = pending.lock().unwrap();
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn incoming_notification_shares_arc_payload_across_clones() {
+        let notif = IncomingNotification {
+            method: "session/update".to_string(),
+            params: Arc::new(json!({
+                "sessionId": "s1",
+                "update": { "sessionUpdate": "agent_message_chunk", "content": "hi" }
+            })),
+        };
+        let cloned = notif.clone();
+        assert!(Arc::ptr_eq(&notif.params, &cloned.params));
+        assert_eq!(Arc::strong_count(&notif.params), 2);
     }
 }

@@ -1,11 +1,15 @@
+mod account_pool;
 mod accounts;
 mod acp;
 mod config;
+mod fs_util;
 mod ipc;
 mod mcp;
+mod models;
 mod nano_banana;
 mod permissions;
 mod runtime;
+mod session_driver;
 mod sync;
 mod updater;
 
@@ -14,9 +18,9 @@ use crate::accounts::{
     run_cli_login, run_cli_logout, validate_account_id,
 };
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
-use crate::config::{
-    PluginConfig, purge_isolated_account_tokens, remove_dir_all_resilient, to_omp_model_json,
-};
+use crate::config::{PluginConfig, purge_isolated_account_tokens};
+use crate::fs_util::remove_dir_all_resilient;
+use crate::models::to_omp_model_json;
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
 use crate::permissions::{HookGuardMode, evaluate_hook_guard};
 use crate::runtime::build_doctor_report_json;

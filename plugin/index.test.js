@@ -10,11 +10,13 @@ import agyrsOmpExtension, {
   buildToolsSignature,
   createSessionLifecycleHandlers,
   emptyUsage,
+  ExtensionSessionStore,
   formatAccountList,
   formatAccountSwitchNotice,
   buildPulsingStatusSpans,
   buildTurnActivitySpans,
   formatAccountUsage,
+  formatElapsedDuration,
   formatImageToolResult,
   formatTurnActivityWorkingMessage,
   getAgyrsArgumentCompletions,
@@ -27,6 +29,7 @@ import agyrsOmpExtension, {
   IMAGE_MESSAGE_TYPE,
   IMAGE_PULSE_FRAMES,
   isSubagentContext,
+  LiveStreamPacer,
   loadCachedModelsSync,
   loadConfiguredAccountsSync,
   mapUsage,
@@ -39,6 +42,7 @@ import agyrsOmpExtension, {
   startImageLoadingIndicator,
   startTurnActivityMonitor,
   suggestNextAccountName,
+  TURN_ACTIVITY_CONNECTING_DELAY_MS,
   TURN_ACTIVITY_WIDGET_KEY,
 } from "./index.js";
 
@@ -1793,8 +1797,9 @@ rl.on("line", (line) => {
   }
 );
 
-test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connecting, post-stream, and long-wait states", () => {
+test("buildTurnActivitySpans and formatTurnActivityWorkingMessage keep calm phase copy with human-readable elapsed durations", () => {
   const baseNow = 100_000;
+  assert.equal(TURN_ACTIVITY_CONNECTING_DELAY_MS, 4000);
 
   // Before elapsedAfterMs (15s): calm copy with no stopwatch.
   const connecting = buildTurnActivitySpans({
@@ -1817,19 +1822,21 @@ test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connec
   assert.equal(postStream[1].s, "muted");
   assert.equal(
     postStream.map((s) => s.t).join(""),
-    `${IMAGE_PULSE_FRAMES[3].glyph} Preparing tool call… (19s)`
+    `${IMAGE_PULSE_FRAMES[3].glyph} Preparing tool call (19s)…`
   );
 
-  // Long stall (>= 90s): escalates to warning with Esc hint.
+  // Long wait (>= 90s): stays calm (never "Still working", never "Esc to cancel") with human-readable duration.
   const longWait = buildTurnActivitySpans({
     frameIndex: 1,
     phase: "post_stream",
     silentSinceMs: baseNow - 95_000,
     now: baseNow,
   });
-  assert.equal(longWait[0].s, "warning");
-  assert.equal(longWait[1].s, "warning");
-  assert.match(longWait.map((s) => s.t).join(""), /Still working \(95s\) · Esc to cancel/);
+  assert.equal(longWait[0].s, "dim");
+  assert.equal(longWait[1].s, "muted");
+  const longWaitText = longWait.map((s) => s.t).join("");
+  assert.equal(longWaitText, `${IMAGE_PULSE_FRAMES[1].glyph} Preparing tool call (1m 35s)…`);
+  assert.doesNotMatch(longWaitText, /Still working|Esc to cancel/);
 
   assert.equal(
     formatTurnActivityWorkingMessage({ phase: "connecting", silentSinceMs: baseNow - 12_000, now: baseNow }),
@@ -1840,12 +1847,28 @@ test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connec
     "Preparing tool call…"
   );
   assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "post_stream", toolName: "write", silentSinceMs: baseNow - 8_000, now: baseNow }),
+    "Preparing write…"
+  );
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "post_stream", toolName: "write", silentSinceMs: baseNow - 95_000, now: baseNow }),
+    "Preparing write (1m 35s)…"
+  );
+  assert.equal(
     formatTurnActivityWorkingMessage({ phase: "post_stream", silentSinceMs: baseNow - 19_000, now: baseNow }),
     "Preparing tool call (19s)…"
   );
   assert.equal(
     formatTurnActivityWorkingMessage({ phase: "connecting", silentSinceMs: baseNow - 95_000, now: baseNow }),
-    "Still working (95s) — Esc to cancel"
+    "Thinking (1m 35s)…"
+  );
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "retrying", silentSinceMs: baseNow - 8_000, now: baseNow }),
+    "Reconnecting…"
+  );
+  assert.equal(
+    formatTurnActivityWorkingMessage({ phase: "retrying", silentSinceMs: baseNow - 95_000, now: baseNow }),
+    "Reconnecting (1m 35s)…"
   );
 });
 
@@ -2112,6 +2135,240 @@ rl.on("line", (line) => {
 
       await handlers.get("session_shutdown")({ type: "session_shutdown" }, mainCtx);
     } finally {
+      if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
+      else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
+      if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+      else process.env.AGYRS_OMP_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test("formatElapsedDuration formats seconds, minutes, and hours cleanly", () => {
+  assert.equal(formatElapsedDuration(0), "0s");
+  assert.equal(formatElapsedDuration(-500), "0s");
+  assert.equal(formatElapsedDuration(45_200), "45s");
+  assert.equal(formatElapsedDuration(60_000), "1m");
+  assert.equal(formatElapsedDuration(95_000), "1m 35s");
+  assert.equal(formatElapsedDuration(3_600_000), "1h");
+  assert.equal(formatElapsedDuration(3_720_000), "1h 2m");
+});
+
+test("buildToolsSignature detects parameter schema changes even when name and description match", () => {
+  const toolV1 = [
+    {
+      name: "read",
+      description: "Read file",
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+    },
+  ];
+  const toolV2 = [
+    {
+      name: "read",
+      description: "Read file",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, encoding: { type: "string" } },
+      },
+    },
+  ];
+  const toolReordered = [
+    {
+      name: "read",
+      description: "Read file",
+      parameters: { properties: { path: { type: "string" } }, type: "object" },
+    },
+  ];
+  assert.notEqual(buildToolsSignature(toolV1), buildToolsSignature(toolV2));
+  assert.equal(buildToolsSignature(toolV1), buildToolsSignature(toolReordered));
+});
+
+test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, and flushes cleanly", async () => {
+  const emitted = [];
+  const pacer = new LiveStreamPacer({
+    onEmit(kind, chunk) {
+      emitted.push({ kind, chunk });
+    },
+    paceIntervalMs: 5,
+    minChunkChars: 4,
+    targetDrainTicks: 4,
+  });
+
+  // Large burst with emoji surrogate pairs
+  const payload = "Hello world! 🚀✨ This is a paced streaming burst.";
+  pacer.push("text", payload);
+  // First slice emitted synchronously for zero TTFT delay
+  assert.ok(emitted.length >= 1);
+  assert.ok(pacer.pendingLength > 0);
+
+  // Kind switch flushes pending text before emitting thinking
+  pacer.push("thinking", "Switching to thinking");
+  pacer.flush();
+  assert.equal(pacer.pendingLength, 0);
+
+  const joinedText = emitted
+    .filter((e) => e.kind === "text")
+    .map((e) => e.chunk)
+    .join("");
+  const joinedThinking = emitted
+    .filter((e) => e.kind === "thinking")
+    .map((e) => e.chunk)
+    .join("");
+  assert.equal(joinedText, payload);
+  assert.equal(joinedThinking, "Switching to thinking");
+
+  // Verify no emitted chunk ends with an unpaired high surrogate
+  for (const { chunk } of emitted) {
+    const last = chunk.charCodeAt(chunk.length - 1);
+    assert.ok(last < 0xd800 || last > 0xdbff, `unpaired high surrogate in chunk: ${JSON.stringify(chunk)}`);
+  }
+});
+
+test("ExtensionSessionStore isolates state between instances and bounds blob cache", () => {
+  const storeA = new ExtensionSessionStore();
+  const storeB = new ExtensionSessionStore();
+  storeA.trackedSessionIds.add("sess_a");
+  storeA.setBoundedBlobCache("k1", { data: "1" }, 2);
+  storeA.setBoundedBlobCache("k2", { data: "2" }, 2);
+  storeA.setBoundedBlobCache("k3", { data: "3" }, 2);
+
+  assert.equal(storeB.trackedSessionIds.size, 0);
+  assert.equal(storeA.getBlobCache("k1"), undefined);
+  assert.deepEqual(storeA.getBlobCache("k2"), { data: "2" });
+  assert.deepEqual(storeA.getBlobCache("k3"), { data: "3" });
+  assert.notEqual(storeA.nextTurnId("t"), storeA.nextTurnId("t"));
+});
+
+test(
+  "streamSimple updates turn activity working message on turn_progress events",
+  { skip: process.platform === "win32" },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-progress-"));
+    const fakeBin = path.join(tmpDir, "fake-agyrs-omp");
+    const fakeScript = `#!${process.execPath}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.cmd === "start_turn") {
+    const turnId = req.params.turnId;
+    process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: { turnId, started: true } }) + "\\n");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        event: "turn_event",
+        payload: {
+          kind: "turn_progress",
+          turn_id: turnId,
+          phase: "tool_call",
+          tool_name: "write",
+          title: "Writing file",
+          status: "in_progress",
+        },
+      }) + "\\n");
+    }, 10);
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        event: "turn_event",
+        payload: {
+          kind: "turn_progress",
+          turn_id: turnId,
+          phase: "retrying",
+        },
+      }) + "\\n");
+    }, 25);
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        event: "turn_event",
+        payload: {
+          kind: "text_delta",
+          turn_id: turnId,
+          delta: "Done.",
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        event: "turn_event",
+        payload: {
+          kind: "done",
+          turn_id: turnId,
+          stop_reason: "stop",
+          usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 12 },
+        },
+      }) + "\\n");
+    }, 40);
+  } else if (req.cmd === "shutdown") {
+    process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: {} }) + "\\n");
+    process.exit(0);
+  } else {
+    process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: {} }) + "\\n");
+  }
+});
+`;
+    fs.writeFileSync(fakeBin, fakeScript, { mode: 0o755 });
+    const prevStateDir = process.env.AGYRS_OMP_STATE_DIR;
+    const prevBin = process.env.AGYRS_OMP_BIN;
+    process.env.AGYRS_OMP_STATE_DIR = tmpDir;
+    process.env.AGYRS_OMP_BIN = fakeBin;
+    const handlers = new Map();
+
+    try {
+      let providerConfig = null;
+      const workingMessages = [];
+      const pi = {
+        cwd: tmpDir,
+        registerProvider(_id, cfg) {
+          providerConfig = cfg;
+        },
+        registerTool() {},
+        registerCommand() {},
+        registerMessageRenderer() {},
+        on(name, fn) {
+          handlers.set(name, fn);
+        },
+      };
+
+      await agyrsOmpExtension(pi);
+      const mainCtx = {
+        cwd: tmpDir,
+        hasUI: true,
+        sessionManager: { getSessionId: () => "sess_progress_1" },
+        ui: {
+          setWorkingMessage(msg) {
+            workingMessages.push(msg);
+          },
+          notify() {},
+        },
+      };
+      await handlers.get("session_start")({ type: "session_start" }, mainCtx);
+
+      const stream = providerConfig.streamSimple(
+        { id: "gemini-4-neon", provider: "antigravity-acp", api: "antigravity-acp-v1" },
+        { messages: [{ role: "user", content: "hello" }] },
+        { sessionId: "sess_progress_1" }
+      );
+      for await (const _ev of stream) {
+        // drain
+      }
+      const res = await stream.result();
+      assert.equal(res.stopReason, "stop");
+      assert.ok(
+        workingMessages.some((m) => m === "Preparing write…"),
+        `expected 'Preparing write…' in ${JSON.stringify(workingMessages)}`
+      );
+      assert.ok(
+        workingMessages.some((m) => m === "Reconnecting…"),
+        `expected 'Reconnecting…' in ${JSON.stringify(workingMessages)}`
+      );
+      assert.equal(workingMessages[workingMessages.length - 1], undefined);
+    } finally {
+      if (handlers.has("session_shutdown")) {
+        await handlers.get("session_shutdown")({ type: "session_shutdown" }, {
+          cwd: tmpDir,
+          hasUI: true,
+          sessionManager: { getSessionId: () => "sess_progress_1" },
+          ui: { setWorkingMessage() {}, notify() {} },
+        });
+      }
       if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
       else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
       if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;

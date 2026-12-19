@@ -77,9 +77,17 @@ jobs:
 
       - name: Package plugin files and SHA256SUMS
         run: |
-          cp plugin/index.js artifacts/plugin-index.js
+          plugin_files=()
+          for f in plugin/*.js; do
+            base="$(basename "$f")"
+            [[ "$base" == *.test.js ]] && continue
+            cp "$f" "artifacts/plugin-${base}"
+            plugin_files+=("$base")
+          done
+          printf '{"files":[%s]}\n' "$(printf '"%s",' "${plugin_files[@]}" | sed 's/,$//')" > artifacts/plugin-manifest.json
           cp package.json artifacts/package.json
-          (cd artifacts && sha256sum agyrs-omp-* plugin-index.js package.json > SHA256SUMS.txt)
+          (cd artifacts && sha256sum agyrs-omp-* plugin-*.js plugin-manifest.json package.json > SHA256SUMS.txt)
+          cat artifacts/plugin-manifest.json
           cat artifacts/SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -111,6 +119,7 @@ jobs:
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: |
             artifacts/agyrs-omp-*
-            artifacts/plugin-index.js
+            artifacts/plugin-*.js
+            artifacts/plugin-manifest.json
             artifacts/package.json
             artifacts/SHA256SUMS.txt

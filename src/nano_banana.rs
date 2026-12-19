@@ -1,5 +1,5 @@
+use crate::accounts::{AccountHealthTracker, AccountProfile, classify_failover_error};
 use crate::acp::client::{AcpBackend, PermissionHandler, StdioAcpBackend};
-use crate::accounts::classify_failover_error;
 use crate::acp::protocol::SessionUpdateEvent;
 use crate::config::{GuardProfile, PluginConfig};
 use crate::permissions::{PermissionPolicy, decision_to_outcome_no_prompt};
@@ -10,7 +10,8 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::Instant;
+use tokio::sync::{Mutex, watch};
 
 const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -51,6 +52,39 @@ pub async fn run_nano_banana(
     req: &ImageGenRequest,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<ImageGenResponse> {
+    run_nano_banana_with_health(config, req, cancel_rx, None).await
+}
+
+pub async fn run_nano_banana_with_health(
+    config: &PluginConfig,
+    req: &ImageGenRequest,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    health: Option<&Mutex<AccountHealthTracker>>,
+) -> Result<ImageGenResponse> {
+    run_nano_banana_with_connector(config, req, cancel_rx, health, |cfg, account, perm| async move {
+        let backend = StdioAcpBackend::connect_for_account(
+            &cfg,
+            &account,
+            GuardProfile::ImageRunner,
+            Some(perm),
+        )
+        .await?;
+        Ok(backend as Arc<dyn AcpBackend>)
+    })
+    .await
+}
+
+async fn run_nano_banana_with_connector<F, Fut>(
+    config: &PluginConfig,
+    req: &ImageGenRequest,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    health: Option<&Mutex<AccountHealthTracker>>,
+    connector: F,
+) -> Result<ImageGenResponse>
+where
+    F: Fn(PluginConfig, AccountProfile, PermissionHandler) -> Fut,
+    Fut: Future<Output = Result<Arc<dyn AcpBackend>>>,
+{
     let cwd = req
         .cwd
         .as_deref()
@@ -69,93 +103,63 @@ pub async fn run_nano_banana(
         Box::pin(async move { decision_to_outcome_no_prompt(policy.evaluate(&params)) })
     });
 
-    // Build ordered candidate accounts starting with the active account.
     let mut cfg_norm = config.clone();
     cfg_norm.normalize_accounts();
-    let enabled: Vec<_> = cfg_norm
-        .accounts
-        .iter()
-        .filter(|a| !a.disabled)
-        .cloned()
-        .collect();
-    let start_idx = enabled
-        .iter()
-        .position(|a| a.id == cfg_norm.active_account)
-        .unwrap_or(0);
-    let ordered: Vec<_> = if cfg_norm.auto_failover && enabled.len() > 1 {
-        (0..enabled.len())
-            .map(|offset| enabled[(start_idx + offset) % enabled.len()].clone())
-            .collect()
-    } else {
-        vec![cfg_norm.active_account_profile()]
-    };
 
+    let mut tried: HashSet<String> = HashSet::new();
     let mut errors: Vec<String> = Vec::new();
-    for (idx, account) in ordered.iter().enumerate() {
-        let mut connect_cancel_rx = cancel_rx.clone();
-        let connect_res = tokio::select! {
-            biased;
+    let mut current = pick_initial_candidate(&cfg_norm, health).await;
 
-            _ = wait_for_cancel(&mut connect_cancel_rx) => {
-                return Err(anyhow::anyhow!("Image generation aborted"));
-            }
+    loop {
+        tried.insert(current.id.clone());
 
-            res = StdioAcpBackend::connect_for_account(
-                &cfg_norm,
-                account,
-                GuardProfile::ImageRunner,
-                Some(Arc::clone(&perm_handler)),
-            ) => res,
-        };
-
-        let backend = match connect_res {
-            Ok(b) => b,
-            Err(err) => {
-                let cancelled = cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
-                let msg = format!("{err:#}");
-                if !cancelled
-                    && idx + 1 < ordered.len()
-                    && classify_failover_error(&msg).is_some()
-                {
-                    errors.push(format!("{}: {msg}", account.id));
-                    continue;
-                }
-                if !cancelled && !errors.is_empty() {
-                    errors.push(format!("{}: {msg}", account.id));
-                    anyhow::bail!(
-                        "All {} Antigravity accounts failed image generation: {}",
-                        errors.len(),
-                        errors.join(" | ")
-                    );
-                }
-                return Err(err);
-            }
-        };
-
-        let res = execute_image_session(
-            backend.as_ref(),
+        let attempt_res = attempt_image_on_account(
+            &connector,
             &cfg_norm,
+            &current,
+            Arc::clone(&perm_handler),
             req,
             &cwd,
             cancel_rx.clone(),
         )
         .await;
-        backend.shutdown().await;
 
-        match res {
-            Ok(ok) => return Ok(ok),
+        match attempt_res {
+            Ok(ok) => {
+                if let Some(h) = health {
+                    h.lock().await.record_success(&current.id);
+                }
+                return Ok(ok);
+            }
             Err(err) => {
                 let cancelled = cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
-                let msg = format!("{err:#}");
-                if !cancelled
-                    && idx + 1 < ordered.len()
-                    && classify_failover_error(&msg).is_some()
-                {
-                    errors.push(format!("{}: {msg}", account.id));
-                    continue;
+                if cancelled {
+                    return Err(err);
                 }
-                if !cancelled && !errors.is_empty() {
-                    errors.push(format!("{}: {msg}", account.id));
+
+                let msg = format!("{err:#}");
+                let failover_reason = classify_failover_error(&msg);
+                if let Some(reason) = failover_reason {
+                    if let Some(h) = health {
+                        h.lock().await.record_failure(
+                            &current.id,
+                            reason,
+                            &msg,
+                            cfg_norm.failover_cooldown_secs,
+                            Instant::now(),
+                        );
+                    }
+                    if let Some(next_account) =
+                        pick_next_image_candidate(&cfg_norm, &current.id, &tried, health).await
+                    {
+                        errors.push(format!("{}: {msg}", current.id));
+                        current = next_account;
+                        continue;
+                    }
+                }
+
+                if !errors.is_empty() {
+                    errors.push(format!("{}: {msg}", current.id));
                     anyhow::bail!(
                         "All {} Antigravity accounts failed image generation: {}",
                         errors.len(),
@@ -166,12 +170,90 @@ pub async fn run_nano_banana(
             }
         }
     }
+}
 
-    anyhow::bail!(
-        "All {} Antigravity accounts failed image generation: {}",
-        errors.len(),
-        errors.join(" | ")
-    )
+async fn attempt_image_on_account<F, Fut>(
+    connector: &F,
+    cfg: &PluginConfig,
+    account: &AccountProfile,
+    perm_handler: PermissionHandler,
+    req: &ImageGenRequest,
+    cwd: &Path,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<ImageGenResponse>
+where
+    F: Fn(PluginConfig, AccountProfile, PermissionHandler) -> Fut,
+    Fut: Future<Output = Result<Arc<dyn AcpBackend>>>,
+{
+    let mut connect_cancel_rx = cancel_rx.clone();
+    let backend = tokio::select! {
+        biased;
+
+        _ = wait_for_cancel(&mut connect_cancel_rx) => {
+            return Err(anyhow::anyhow!("Image generation aborted"));
+        }
+
+        res = connector(cfg.clone(), account.clone(), perm_handler) => res?,
+    };
+
+    let res = execute_image_session(backend.as_ref(), cfg, req, cwd, cancel_rx).await;
+    backend.shutdown().await;
+    res
+}
+
+async fn pick_initial_candidate(
+    cfg: &PluginConfig,
+    health: Option<&Mutex<AccountHealthTracker>>,
+) -> AccountProfile {
+    let active = cfg.active_account_profile();
+    let enabled_count = cfg.accounts.iter().filter(|a| !a.disabled).count();
+    if !cfg.auto_failover || enabled_count <= 1 {
+        return active;
+    }
+
+    if let Some(h) = health {
+        let now = Instant::now();
+        let tracker = h.lock().await;
+        if !active.disabled && tracker.cooldown_remaining_secs(&active.id, now) == 0 {
+            return active;
+        }
+        let empty = HashSet::new();
+        if let Some(next_id) = tracker.pick_next_candidate(&cfg.accounts, &active.id, &empty, now)
+            && let Some(profile) = cfg.find_account(&next_id)
+        {
+            return profile.clone();
+        }
+    }
+
+    active
+}
+
+async fn pick_next_image_candidate(
+    cfg: &PluginConfig,
+    current_id: &str,
+    tried: &HashSet<String>,
+    health: Option<&Mutex<AccountHealthTracker>>,
+) -> Option<AccountProfile> {
+    let enabled: Vec<&AccountProfile> = cfg.accounts.iter().filter(|a| !a.disabled).collect();
+    if !cfg.auto_failover || enabled.len() <= 1 {
+        return None;
+    }
+
+    if let Some(h) = health {
+        let tracker = h.lock().await;
+        let next_id = tracker.pick_next_candidate(&cfg.accounts, current_id, tried, Instant::now())?;
+        return cfg.find_account(&next_id).cloned();
+    }
+
+    let start_idx = enabled
+        .iter()
+        .position(|a| a.id == current_id)
+        .map(|idx| (idx + 1) % enabled.len())
+        .unwrap_or(0);
+    (0..enabled.len())
+        .map(|offset| enabled[(start_idx + offset) % enabled.len()])
+        .find(|a| !tried.contains(&a.id))
+        .cloned()
 }
 
 async fn execute_image_session(
@@ -515,5 +597,272 @@ mod tests {
             .await
             .expect("signalled receiver should resolve")
             .unwrap();
+    }
+
+    struct FakeImageBackend {
+        init: crate::acp::protocol::InitializeResult,
+        reply_text: Result<String, String>,
+    }
+
+    impl FakeImageBackend {
+        fn new(reply_text: Result<String, String>) -> Arc<Self> {
+            Arc::new(Self {
+                init: crate::acp::protocol::InitializeResult {
+                    protocol_version: 1,
+                    agent_info: Some(crate::acp::protocol::AgentInfo {
+                        name: "fake-agy".to_string(),
+                        version: "0.0.1".to_string(),
+                    }),
+                    agent_capabilities: serde_json::Value::Null,
+                    auth_methods: vec![],
+                },
+                reply_text,
+            })
+        }
+    }
+
+    impl AcpBackend for FakeImageBackend {
+        fn init_info(&self) -> &crate::acp::protocol::InitializeResult {
+            &self.init
+        }
+
+        fn is_alive(&self) -> crate::acp::client::BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+
+        fn session_new<'a>(
+            &'a self,
+            _cwd: &'a Path,
+            _mcp_servers: Vec<crate::acp::protocol::McpHttpServer>,
+            _system_prompt_append: Option<&'a str>,
+        ) -> crate::acp::client::BoxFuture<'a, Result<crate::acp::protocol::SessionNewResult>>
+        {
+            Box::pin(async {
+                Ok(crate::acp::protocol::SessionNewResult {
+                    session_id: "img-sess-1".to_string(),
+                    config_options: vec![],
+                    models: None,
+                    modes: None,
+                    meta: None,
+                })
+            })
+        }
+
+        fn session_set_config_option<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _config_id: &'a str,
+            _value: &'a str,
+        ) -> crate::acp::client::BoxFuture<'a, Result<Vec<crate::acp::protocol::ConfigOption>>>
+        {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn start_prompt(
+            &self,
+            session_id: String,
+            _prompt: Vec<serde_json::Value>,
+        ) -> crate::acp::client::PromptStream {
+            let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let reply = self.reply_text.clone();
+            let worker = tokio::spawn(async move {
+                match reply {
+                    Ok(text) => {
+                        let _ = updates_tx.send(SessionUpdateEvent::AgentMessageChunk {
+                            session_id,
+                            text,
+                        });
+                        let _ = done_tx.send(Ok(crate::acp::protocol::PromptResult {
+                            stop_reason: "end_turn".to_string(),
+                            usage: None,
+                            meta: None,
+                        }));
+                    }
+                    Err(msg) => {
+                        let _ = done_tx.send(Err(msg));
+                    }
+                }
+            });
+            crate::acp::client::PromptStream::from_channels(updates_rx, done_rx, Some(worker))
+        }
+
+        fn session_cancel(&self, _session_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn session_close<'a>(
+            &'a self,
+            _session_id: &'a str,
+        ) -> crate::acp::client::BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn authenticate<'a>(
+            &'a self,
+            _method_id: &'a str,
+        ) -> crate::acp::client::BoxFuture<'a, Result<serde_json::Value>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn logout(&self) -> crate::acp::client::BoxFuture<'_, Result<serde_json::Value>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn shutdown(&self) -> crate::acp::client::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn two_account_config() -> PluginConfig {
+        let mut cfg = PluginConfig {
+            auto_failover: true,
+            failover_cooldown_secs: 60,
+            ..PluginConfig::default()
+        };
+        cfg.add_account("backup").unwrap();
+        cfg
+    }
+
+    fn simple_image_req(cwd: &Path) -> ImageGenRequest {
+        ImageGenRequest {
+            prompt: "a red apple".to_string(),
+            output_path: None,
+            reference_images: vec![],
+            aspect_ratio: None,
+            style: None,
+            cwd: Some(cwd.display().to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_health_tracker_skips_cooled_down_account_first() {
+        let dir = std::env::temp_dir().join(format!("agyrs-nb-cd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("out.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let cfg = two_account_config();
+        let health = Mutex::new(AccountHealthTracker::default());
+        health.lock().await.record_failure(
+            "default",
+            crate::accounts::FailoverReason::QuotaOrRateLimit,
+            "429 RESOURCE_EXHAUSTED",
+            60,
+            Instant::now(),
+        );
+
+        let attempted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let attempted_clone = Arc::clone(&attempted);
+        let img_str = img.display().to_string();
+
+        let res = run_nano_banana_with_connector(
+            &cfg,
+            &simple_image_req(&dir),
+            None,
+            Some(&health),
+            move |_cfg, acct, _perm| {
+                let attempted = Arc::clone(&attempted_clone);
+                let img_str = img_str.clone();
+                async move {
+                    attempted.lock().unwrap().push(acct.id.clone());
+                    Ok(FakeImageBackend::new(Ok(img_str)) as Arc<dyn AcpBackend>)
+                }
+            },
+        )
+        .await
+        .expect("should succeed on healthy backup account");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*attempted.lock().unwrap(), vec!["backup".to_string()]);
+        assert_eq!(res.saved_paths, vec![img.display().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn failover_records_cooldown_and_succeeds_on_next_account() {
+        let dir = std::env::temp_dir().join(format!("agyrs-nb-fo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("ok.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let cfg = two_account_config();
+        let health = Mutex::new(AccountHealthTracker::default());
+        let attempted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let attempted_clone = Arc::clone(&attempted);
+        let img_str = img.display().to_string();
+
+        let res = run_nano_banana_with_connector(
+            &cfg,
+            &simple_image_req(&dir),
+            None,
+            Some(&health),
+            move |_cfg, acct, _perm| {
+                let attempted = Arc::clone(&attempted_clone);
+                let img_str = img_str.clone();
+                async move {
+                    attempted.lock().unwrap().push(acct.id.clone());
+                    if acct.id == "default" {
+                        Ok(FakeImageBackend::new(Err(
+                            "429 RESOURCE_EXHAUSTED quota exceeded".to_string(),
+                        )) as Arc<dyn AcpBackend>)
+                    } else {
+                        Ok(FakeImageBackend::new(Ok(img_str)) as Arc<dyn AcpBackend>)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("should fail over to backup account");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            *attempted.lock().unwrap(),
+            vec!["default".to_string(), "backup".to_string()]
+        );
+        assert_eq!(res.saved_paths, vec![img.display().to_string()]);
+
+        let tracker = health.lock().await;
+        assert!(
+            tracker.cooldown_remaining_secs("default", Instant::now()) > 0,
+            "failed default account should be placed in cooldown"
+        );
+        assert_eq!(
+            tracker.cooldown_remaining_secs("backup", Instant::now()),
+            0,
+            "succeeded backup account should be healthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregates_errors_when_all_accounts_fail() {
+        let dir = std::env::temp_dir().join(format!("agyrs-nb-all-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = two_account_config();
+        let health = Mutex::new(AccountHealthTracker::default());
+
+        let err = run_nano_banana_with_connector(
+            &cfg,
+            &simple_image_req(&dir),
+            None,
+            Some(&health),
+            |_cfg, acct, _perm| async move {
+                if acct.id == "default" {
+                    Err(anyhow::anyhow!("429 RESOURCE_EXHAUSTED on default"))
+                } else {
+                    Ok(FakeImageBackend::new(Err(
+                        "429 RESOURCE_EXHAUSTED on backup".to_string(),
+                    )) as Arc<dyn AcpBackend>)
+                }
+            },
+        )
+        .await
+        .expect_err("all accounts failing should return aggregated error");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("All 2 Antigravity accounts failed image generation"), "got: {msg}");
+        assert!(msg.contains("default:"), "got: {msg}");
+        assert!(msg.contains("backup:"), "got: {msg}");
     }
 }

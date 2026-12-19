@@ -227,7 +227,6 @@ impl SessionBridge {
         inner.pending.iter().any(|p| p.call.id == call_id)
     }
 
-    #[cfg(test)]
     pub fn pending_count(&self) -> usize {
         self.inner
             .lock()

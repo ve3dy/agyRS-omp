@@ -6,10 +6,12 @@ use crate::acp::protocol::{
 use crate::acp::rpc::{IncomingRequestHandler, RpcConnection};
 use crate::accounts::{AccountProfile, env_overrides_for_account};
 use crate::config::{
-    GuardProfile, ModelsCache, PluginConfig, build_models_cache,
-    ensure_isolated_gemini_dir_for_account, resolve_safe_app_data_dir, validate_app_data_dir_name,
+    GuardProfile, PluginConfig, ensure_isolated_gemini_dir_for_account, resolve_safe_app_data_dir,
+    validate_app_data_dir_name,
 };
+use crate::models::{ModelsCache, build_models_cache};
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::Path;
@@ -292,7 +294,7 @@ impl AcpBackend for StdioAcpBackend {
                 .await?;
             let opts = val
                 .get("configOptions")
-                .and_then(|v| serde_json::from_value::<Vec<ConfigOption>>(v.clone()).ok())
+                .and_then(|v| Vec::<ConfigOption>::deserialize(v).ok())
                 .unwrap_or_default();
             Ok(opts)
         })

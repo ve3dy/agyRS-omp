@@ -18,6 +18,13 @@
   },
   "files": [
     "plugin/index.js",
+    "plugin/activity.js",
+    "plugin/bridge.js",
+    "plugin/commands.js",
+    "plugin/images.js",
+    "plugin/lifecycle.js",
+    "plugin/stream.js",
+    "plugin/usage.js",
     "install.sh",
     "install.ps1",
     "README.md",
