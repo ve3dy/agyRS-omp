@@ -5,6 +5,7 @@ use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +13,9 @@ pub const GITHUB_REPO: &str = "ve3dy/agyRS-omp";
 const UPDATE_CHECK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_PLUGIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -62,24 +66,25 @@ struct GitHubAsset {
 }
 
 #[derive(Debug, Deserialize)]
-struct PluginManifest {
-    #[serde(default)]
-    files: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct PackageJsonManifest {
     #[serde(default)]
     files: Vec<String>,
 }
 
+#[derive(Debug)]
+pub struct ExtractedReleaseBundle {
+    pub binary: Vec<u8>,
+    pub package_json: Bytes,
+    pub plugin_files: Vec<(String, Bytes)>,
+}
+
 pub fn platform_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Some("agyrs-omp-darwin-arm64"),
-        ("macos", "x86_64") => Some("agyrs-omp-darwin-x64"),
-        ("linux", "x86_64") => Some("agyrs-omp-linux-x64"),
-        ("linux", "aarch64") => Some("agyrs-omp-linux-arm64"),
-        ("windows", "x86_64") => Some("agyrs-omp-windows-x64.exe"),
+        ("macos", "aarch64") => Some("agyrs-omp-darwin-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("agyrs-omp-darwin-x64.tar.gz"),
+        ("linux", "x86_64") => Some("agyrs-omp-linux-x64.tar.gz"),
+        ("linux", "aarch64") => Some("agyrs-omp-linux-arm64.tar.gz"),
+        ("windows", "x86_64") => Some("agyrs-omp-windows-x64.zip"),
         _ => None,
     }
 }
@@ -325,7 +330,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             .cloned()
     });
 
-    if let Some(bin_asset) = target_asset {
+    if let Some(archive_asset) = target_asset {
         let client = download_client(DOWNLOAD_TIMEOUT)?;
 
         // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
@@ -351,96 +356,48 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
         let current_exe =
             std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
 
-        let bin_bytes =
-            download_verified_asset(&client, &bin_asset, checksums.as_ref(), &bin_asset.name)
-                .await?;
+        let archive_bytes = download_verified_asset(
+            &client,
+            &archive_asset,
+            checksums.as_ref(),
+            &archive_asset.name,
+        )
+        .await?;
 
-        // Download and verify all plugin JS modules and package.json BEFORE committing anything
-        // to disk so a failed download, invalid manifest, or checksum mismatch never leaves
-        // binary and JS out of sync.
-        let mut pending_plugin_files: Vec<(String, Bytes)> = Vec::new();
-        let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
+        // Extract and validate binary, package.json, and all plugin JS modules in memory BEFORE
+        // touching disk so a corrupt archive or manifest mismatch never leaves binary and JS out of sync.
+        let bundle = extract_release_bundle(&archive_asset.name, &archive_bytes)?;
+
         let installed_plugin_dir = detect_installed_plugin_dir(&current_exe);
-
-        if let Some(plugin_dir) = installed_plugin_dir.as_deref() {
-            let pkg_asset_bytes = if let Some(pkg_asset) =
-                check.assets.iter().find(|a| a.name == "package.json")
-            {
-                let bytes = download_verified_asset(
-                    &client,
-                    pkg_asset,
-                    checksums.as_ref(),
-                    "updated package.json",
-                )
-                .await?;
-                if detect_git_repo_root().is_none()
-                    && let Some(install_root) = plugin_dir.parent()
-                {
-                    let pkg_path = install_root.join("package.json");
-                    if pkg_path.is_file() {
-                        pending_package_json = Some((pkg_path, bytes.clone()));
-                    }
-                }
-                Some(bytes)
-            } else {
-                None
-            };
-
-            let manifest_files = if let Some(manifest_asset) = check
-                .assets
-                .iter()
-                .find(|a| a.name == "plugin-manifest.json")
-            {
-                let manifest_bytes = download_verified_asset(
-                    &client,
-                    manifest_asset,
-                    checksums.as_ref(),
-                    "plugin-manifest.json",
-                )
-                .await?;
-                let manifest_str = std::str::from_utf8(&manifest_bytes)
-                    .context("plugin-manifest.json is not valid UTF-8")?;
-                Some(parse_plugin_manifest(manifest_str)?)
-            } else if let Some(pkg_bytes) = pkg_asset_bytes.as_deref() {
-                let pkg_str = std::str::from_utf8(pkg_bytes)
-                    .context("package.json is not valid UTF-8")?;
-                parse_package_json_plugin_files(pkg_str)?
-            } else {
-                None
-            };
-
-            let planned = plan_plugin_assets(&check.assets, manifest_files.as_deref())?;
-            for (dest_name, asset) in planned {
-                let bytes = download_verified_asset(
-                    &client,
-                    &asset,
-                    checksums.as_ref(),
-                    &format!("updated plugin/{dest_name}"),
-                )
-                .await?;
-                pending_plugin_files.push((dest_name, bytes));
+        let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
+        if let Some(plugin_dir) = installed_plugin_dir.as_deref()
+            && detect_git_repo_root().is_none()
+            && let Some(install_root) = plugin_dir.parent()
+        {
+            let pkg_path = install_root.join("package.json");
+            if pkg_path.is_file() {
+                pending_package_json = Some((pkg_path, bundle.package_json.clone()));
             }
         }
 
         let plugin_update = installed_plugin_dir
             .as_deref()
-            .filter(|_| !pending_plugin_files.is_empty())
-            .map(|dir| (dir, pending_plugin_files.as_slice()));
+            .map(|dir| (dir, bundle.plugin_files.as_slice()));
         let pkg_update = pending_package_json
             .as_ref()
             .map(|(path, bytes)| (path.as_path(), bytes.as_ref()));
 
-        commit_staged_update(&current_exe, &bin_bytes, plugin_update, pkg_update)?;
+        commit_staged_update(&current_exe, &bundle.binary, plugin_update, pkg_update)?;
 
         return Ok(UpdateApplyResult {
             updated: true,
             current_version: check.current_version.clone(),
             latest_version: Some(latest.clone()),
-            method: format!("release-binary ({})", bin_asset.name),
+            method: format!("release-archive ({})", archive_asset.name),
             restart_required: true,
             message: format!(
                 "Updated agyrs-omp v{} -> v{} ({}). Restart OMP to load the new binary.",
-                check.current_version, latest, bin_asset.name
+                check.current_version, latest, archive_asset.name
             ),
         });
     }
@@ -733,24 +690,8 @@ pub fn validate_plugin_filename(name: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-pub fn parse_plugin_manifest(raw: &str) -> Result<Vec<String>> {
-    let manifest: PluginManifest =
-        serde_json::from_str(raw).context("failed to parse plugin-manifest.json")?;
-    let mut out = Vec::new();
-    for file in manifest.files {
-        let valid = validate_plugin_filename(&file)?;
-        if !out.iter().any(|existing| existing == valid) {
-            out.push(valid.to_string());
-        }
-    }
-    if !out.iter().any(|f| f == "index.js") {
-        anyhow::bail!("plugin-manifest.json must include 'index.js'");
-    }
-    Ok(out)
-}
-
 /// Extract the plugin module list from `package.json`'s `"files"` field (`"plugin/<name>.js"`).
-/// Returns `Ok(None)` if `package.json` has no `plugin/*.js` entries (legacy format).
+/// Returns `Ok(None)` if `package.json` has no `plugin/*.js` entries.
 pub fn parse_package_json_plugin_files(raw: &str) -> Result<Option<Vec<String>>> {
     let pkg: PackageJsonManifest =
         serde_json::from_str(raw).context("failed to parse package.json")?;
@@ -776,44 +717,224 @@ pub fn parse_package_json_plugin_files(raw: &str) -> Result<Option<Vec<String>>>
     Ok(Some(out))
 }
 
-pub fn plan_plugin_assets(
-    assets: &[ReleaseAssetInfo],
-    manifest_files: Option<&[String]>,
-) -> Result<Vec<(String, ReleaseAssetInfo)>> {
-    let mut planned = Vec::new();
-    if let Some(files) = manifest_files {
-        for file in files {
-            let valid = validate_plugin_filename(file)?;
-            let want_asset = format!("plugin-{valid}");
-            let asset = assets
-                .iter()
-                .find(|a| a.name == want_asset)
-                .cloned()
-                .with_context(|| {
-                    format!(
-                        "release is missing plugin asset '{want_asset}' listed in plugin-manifest.json"
-                    )
-                })?;
-            planned.push((valid.to_string(), asset));
+#[derive(Debug, PartialEq, Eq)]
+enum BundleEntryKind {
+    Binary,
+    PackageJson,
+    PluginFile(String),
+}
+
+fn normalize_safe_archive_path(raw: &str) -> Result<&str> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        anyhow::bail!("unsafe archive entry path '{raw}'");
+    }
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let trimmed = stripped.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains(':') {
+            anyhow::bail!("unsafe archive entry path '{raw}'");
         }
-        return Ok(planned);
+    }
+    Ok(trimmed)
+}
+
+fn validate_archive_dir_path(raw: &str) -> Result<()> {
+    let norm = normalize_safe_archive_path(raw)?;
+    if matches!(norm, "" | "bin" | "plugin") {
+        Ok(())
+    } else {
+        anyhow::bail!("unexpected directory '{raw}' in release archive")
+    }
+}
+
+fn classify_bundle_entry_path(raw: &str, expected_bin_name: &str) -> Result<BundleEntryKind> {
+    let norm = normalize_safe_archive_path(raw)?;
+    if norm == format!("bin/{expected_bin_name}") {
+        return Ok(BundleEntryKind::Binary);
+    }
+    if norm == "package.json" {
+        return Ok(BundleEntryKind::PackageJson);
+    }
+    if let Some(name) = norm.strip_prefix("plugin/") {
+        let valid = validate_plugin_filename(name)?;
+        return Ok(BundleEntryKind::PluginFile(valid.to_string()));
+    }
+    anyhow::bail!("unexpected file '{raw}' in release archive")
+}
+
+fn read_bounded<R: Read>(reader: R, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {label} from release archive"))?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    Ok(buf)
+}
+
+fn finalize_extracted_bundle(
+    binary: Option<Vec<u8>>,
+    package_json: Option<Vec<u8>>,
+    mut plugin_files: Vec<(String, Bytes)>,
+    expected_bin_name: &str,
+) -> Result<ExtractedReleaseBundle> {
+    let binary = binary.with_context(|| {
+        format!("release archive is missing required binary 'bin/{expected_bin_name}'")
+    })?;
+    if binary.is_empty() {
+        anyhow::bail!("release archive binary 'bin/{expected_bin_name}' is empty");
     }
 
-    // Legacy / manifest-less fallback: collect any `plugin-*.js` assets, or bare `index.js`.
-    for asset in assets {
-        if let Some(suffix) = asset.name.strip_prefix("plugin-")
-            && let Ok(valid) = validate_plugin_filename(suffix)
-            && !planned.iter().any(|(name, _)| name == valid)
-        {
-            planned.push((valid.to_string(), asset.clone()));
+    let pkg_bytes = package_json.context("release archive is missing required 'package.json'")?;
+    let pkg_str = std::str::from_utf8(&pkg_bytes)
+        .context("release archive 'package.json' is not valid UTF-8")?;
+    let mut expected_files = parse_package_json_plugin_files(pkg_str)?
+        .context("release archive 'package.json' lists no plugin/*.js modules")?;
+    expected_files.sort();
+
+    plugin_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let actual_files: Vec<String> = plugin_files.iter().map(|(name, _)| name.clone()).collect();
+    if actual_files != expected_files {
+        anyhow::bail!(
+            "release archive plugin files mismatch package.json: archive={actual_files:?}, package.json={expected_files:?}"
+        );
+    }
+
+    Ok(ExtractedReleaseBundle {
+        binary,
+        package_json: Bytes::from(pkg_bytes),
+        plugin_files,
+    })
+}
+
+pub fn extract_tar_gz_bundle(
+    archive_bytes: &[u8],
+    expected_bin_name: &str,
+) -> Result<ExtractedReleaseBundle> {
+    let gz = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .context("failed to read .tar.gz release archive")?;
+
+    let mut binary: Option<Vec<u8>> = None;
+    let mut package_json: Option<Vec<u8>> = None;
+    let mut plugin_files: Vec<(String, Bytes)> = Vec::new();
+
+    for entry_res in entries {
+        let entry = entry_res.context("corrupt entry in .tar.gz release archive")?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .context("invalid path in .tar.gz release archive")?
+            .to_str()
+            .context("non-UTF-8 path in .tar.gz release archive")?
+            .to_string();
+
+        if entry_type.is_dir() {
+            validate_archive_dir_path(&raw_path)?;
+            continue;
+        }
+        if !entry_type.is_file() {
+            anyhow::bail!("refusing non-regular entry '{raw_path}' in release archive");
+        }
+
+        match classify_bundle_entry_path(&raw_path, expected_bin_name)? {
+            BundleEntryKind::Binary => {
+                if binary.is_some() {
+                    anyhow::bail!("duplicate binary entry '{raw_path}' in release archive");
+                }
+                binary = Some(read_bounded(entry, MAX_BINARY_BYTES, &raw_path)?);
+            }
+            BundleEntryKind::PackageJson => {
+                if package_json.is_some() {
+                    anyhow::bail!("duplicate package.json entry in release archive");
+                }
+                package_json = Some(read_bounded(entry, MAX_PACKAGE_JSON_BYTES, &raw_path)?);
+            }
+            BundleEntryKind::PluginFile(name) => {
+                if plugin_files.iter().any(|(existing, _)| existing == &name) {
+                    anyhow::bail!("duplicate plugin/{name} entry in release archive");
+                }
+                let data = read_bounded(entry, MAX_PLUGIN_FILE_BYTES, &raw_path)?;
+                plugin_files.push((name, Bytes::from(data)));
+            }
         }
     }
-    if planned.is_empty()
-        && let Some(index_asset) = assets.iter().find(|a| a.name == "index.js")
-    {
-        planned.push(("index.js".to_string(), index_asset.clone()));
+
+    finalize_extracted_bundle(binary, package_json, plugin_files, expected_bin_name)
+}
+
+pub fn extract_zip_bundle(
+    archive_bytes: &[u8],
+    expected_bin_name: &str,
+) -> Result<ExtractedReleaseBundle> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes))
+        .context("failed to read .zip release archive")?;
+
+    let mut binary: Option<Vec<u8>> = None;
+    let mut package_json: Option<Vec<u8>> = None;
+    let mut plugin_files: Vec<(String, Bytes)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let file = archive
+            .by_index(i)
+            .with_context(|| format!("corrupt entry #{i} in .zip release archive"))?;
+        let raw_path = file
+            .name()
+            .with_context(|| format!("invalid entry name #{i} in .zip release archive"))?
+            .into_owned();
+
+        if file.is_symlink() {
+            anyhow::bail!("refusing symlink entry '{raw_path}' in release archive");
+        }
+        if file.is_dir() {
+            validate_archive_dir_path(&raw_path)?;
+            continue;
+        }
+
+        match classify_bundle_entry_path(&raw_path, expected_bin_name)? {
+            BundleEntryKind::Binary => {
+                if binary.is_some() {
+                    anyhow::bail!("duplicate binary entry '{raw_path}' in release archive");
+                }
+                binary = Some(read_bounded(file, MAX_BINARY_BYTES, &raw_path)?);
+            }
+            BundleEntryKind::PackageJson => {
+                if package_json.is_some() {
+                    anyhow::bail!("duplicate package.json entry in release archive");
+                }
+                package_json = Some(read_bounded(file, MAX_PACKAGE_JSON_BYTES, &raw_path)?);
+            }
+            BundleEntryKind::PluginFile(name) => {
+                if plugin_files.iter().any(|(existing, _)| existing == &name) {
+                    anyhow::bail!("duplicate plugin/{name} entry in release archive");
+                }
+                let data = read_bounded(file, MAX_PLUGIN_FILE_BYTES, &raw_path)?;
+                plugin_files.push((name, Bytes::from(data)));
+            }
+        }
     }
-    Ok(planned)
+
+    finalize_extracted_bundle(binary, package_json, plugin_files, expected_bin_name)
+}
+
+pub fn extract_release_bundle(
+    asset_name: &str,
+    archive_bytes: &[u8],
+) -> Result<ExtractedReleaseBundle> {
+    if asset_name.ends_with(".tar.gz") {
+        extract_tar_gz_bundle(archive_bytes, "agyrs-omp")
+    } else if asset_name.ends_with(".zip") {
+        extract_zip_bundle(archive_bytes, "agyrs-omp.exe")
+    } else {
+        anyhow::bail!("unsupported release archive format '{asset_name}'")
+    }
 }
 
 fn detect_installed_plugin_dir(current_exe: &Path) -> Option<PathBuf> {
@@ -1010,55 +1131,116 @@ mod tests {
         assert!(validate_plugin_filename(" index.js ").is_err());
     }
 
-    #[test]
-    fn parse_plugin_manifest_validates_files_and_requires_index() {
-        let files = parse_plugin_manifest(
-            r#"{"files":["index.js","bridge.js","stream.js","index.js"]}"#,
-        )
-        .unwrap();
-        assert_eq!(files, vec!["index.js", "bridge.js", "stream.js"]);
+    fn build_test_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for (path, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, *path, Cursor::new(data))
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
 
-        assert!(parse_plugin_manifest(r#"{"files":["bridge.js"]}"#).is_err());
-        assert!(parse_plugin_manifest(r#"{"files":["index.js","../evil.js"]}"#).is_err());
-        assert!(parse_plugin_manifest(r#"{"files":[]}"#).is_err());
+    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (path, data) in entries {
+            writer.start_file(*path, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn plan_plugin_assets_uses_manifest_and_falls_back_to_legacy() {
-        let assets = vec![
-            ReleaseAssetInfo {
-                name: "plugin-index.js".to_string(),
-                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/plugin-index.js".to_string(),
-            },
-            ReleaseAssetInfo {
-                name: "plugin-stream.js".to_string(),
-                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/plugin-stream.js".to_string(),
-            },
-            ReleaseAssetInfo {
-                name: "agyrs-omp-darwin-arm64".to_string(),
-                download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.2.0/agyrs-omp-darwin-arm64".to_string(),
-            },
-        ];
+    fn extract_tar_gz_bundle_unpacks_valid_archive_and_rejects_bad_entries() {
+        let pkg = br#"{"name":"agyrs-omp","files":["plugin/index.js","plugin/stream.js"]}"#;
+        let good = build_test_tar_gz(&[
+            ("bin/agyrs-omp", b"elf-or-macho-binary"),
+            ("package.json", pkg),
+            ("plugin/index.js", b"export default {};"),
+            ("plugin/stream.js", b"export const x = 1;"),
+        ]);
 
-        let manifest = vec!["index.js".to_string(), "stream.js".to_string()];
-        let planned = plan_plugin_assets(&assets, Some(&manifest)).unwrap();
-        assert_eq!(planned.len(), 2);
-        assert_eq!(planned[0].0, "index.js");
-        assert_eq!(planned[1].0, "stream.js");
+        let bundle = extract_release_bundle("agyrs-omp-darwin-arm64.tar.gz", &good).unwrap();
+        assert_eq!(bundle.binary, b"elf-or-macho-binary");
+        assert_eq!(bundle.package_json.as_ref(), pkg);
+        assert_eq!(bundle.plugin_files.len(), 2);
+        assert_eq!(bundle.plugin_files[0].0, "index.js");
+        assert_eq!(bundle.plugin_files[1].0, "stream.js");
 
-        let missing = vec!["index.js".to_string(), "activity.js".to_string()];
-        assert!(plan_plugin_assets(&assets, Some(&missing)).is_err());
+        // Missing declared plugin file fails closed.
+        let missing_js = build_test_tar_gz(&[
+            ("bin/agyrs-omp", b"bin"),
+            ("package.json", pkg),
+            ("plugin/index.js", b"export default {};"),
+        ]);
+        assert!(extract_tar_gz_bundle(&missing_js, "agyrs-omp").is_err());
 
-        let legacy = plan_plugin_assets(&assets, None).unwrap();
-        assert_eq!(legacy.len(), 2);
+        // Unexpected extra file fails closed.
+        let extra = build_test_tar_gz(&[
+            ("bin/agyrs-omp", b"bin"),
+            ("package.json", pkg),
+            ("plugin/index.js", b"export default {};"),
+            ("plugin/stream.js", b"export const x = 1;"),
+            ("evil.sh", b"echo pwn"),
+        ]);
+        assert!(extract_tar_gz_bundle(&extra, "agyrs-omp").is_err());
 
-        let bare = vec![ReleaseAssetInfo {
-            name: "index.js".to_string(),
-            download_url: "https://github.com/ve3dy/agyRS-omp/releases/download/v0.1.0/index.js".to_string(),
-        }];
-        let bare_planned = plan_plugin_assets(&bare, None).unwrap();
-        assert_eq!(bare_planned.len(), 1);
-        assert_eq!(bare_planned[0].0, "index.js");
+        // Symlink entry fails closed.
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "plugin/link.js", "/etc/passwd")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let symlink_tar = enc.finish().unwrap();
+        assert!(extract_tar_gz_bundle(&symlink_tar, "agyrs-omp").is_err());
+    }
+
+    #[test]
+    fn extract_zip_bundle_unpacks_valid_archive_and_rejects_traversal() {
+        let pkg = br#"{"name":"agyrs-omp","files":["plugin/index.js","plugin/bridge.js"]}"#;
+        let good = build_test_zip(&[
+            ("bin/agyrs-omp.exe", b"mz-pe-binary"),
+            ("package.json", pkg),
+            ("plugin/index.js", b"export default {};"),
+            ("plugin/bridge.js", b"export const b = 1;"),
+        ]);
+
+        let bundle = extract_release_bundle("agyrs-omp-windows-x64.zip", &good).unwrap();
+        assert_eq!(bundle.binary, b"mz-pe-binary");
+        assert_eq!(bundle.package_json.as_ref(), pkg);
+        assert_eq!(bundle.plugin_files.len(), 2);
+        assert_eq!(bundle.plugin_files[0].0, "bridge.js");
+        assert_eq!(bundle.plugin_files[1].0, "index.js");
+
+        // Traversal entry fails closed.
+        let traversal = build_test_zip(&[
+            ("bin/agyrs-omp.exe", b"bin"),
+            ("package.json", pkg),
+            ("plugin/../evil.js", b"bad"),
+        ]);
+        assert!(extract_zip_bundle(&traversal, "agyrs-omp.exe").is_err());
+
+        // Unsupported extension fails closed.
+        assert!(extract_release_bundle("agyrs-omp-darwin-arm64", &good).is_err());
     }
 
     #[test]

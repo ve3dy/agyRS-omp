@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "ve3dy/agyRS-omp"
-$Asset = "agyrs-omp-windows-x64.exe"
+$Asset = "agyrs-omp-windows-x64.zip"
 
 function Write-Log([string]$Msg) {
   Write-Host "[agyrs-omp] $Msg"
@@ -56,24 +56,22 @@ Write-Log "Fetching release metadata from $ApiUrl..."
 $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ Accept = "application/vnd.github+json"; "User-Agent" = "agyrs-omp-installer" }
 $Tag = $Release.tag_name
 
-$BinAsset = $Release.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
-if (-not $BinAsset) {
+$ArchiveAsset = $Release.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
+if (-not $ArchiveAsset) {
   throw "Release $Tag does not contain $Asset. Install from source with git + cargo."
 }
 
-$ManifestAsset = $Release.assets | Where-Object { $_.name -eq "plugin-manifest.json" } | Select-Object -First 1
-$PkgAsset = $Release.assets | Where-Object { $_.name -eq "package.json" } | Select-Object -First 1
 $SumsAsset = $Release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agyrs-omp-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
-  $TmpBin = Join-Path $TmpDir $Asset
-  $TmpPkg = Join-Path $TmpDir "package.json"
+  $TmpArchive = Join-Path $TmpDir $Asset
+  $TmpExtract = Join-Path $TmpDir "extract"
 
   Write-Log "Downloading agyRS-omp $Tag ($Asset)..."
-  Invoke-WebRequest -Uri $BinAsset.browser_download_url -OutFile $TmpBin
+  Invoke-WebRequest -Uri $ArchiveAsset.browser_download_url -OutFile $TmpArchive
 
   $ExpectedSums = @{}
   $RequireSums = [bool]$SumsAsset
@@ -88,65 +86,55 @@ try {
     }
   }
 
-  Assert-Sha256 $ExpectedSums $RequireSums $TmpBin $Asset
+  Assert-Sha256 $ExpectedSums $RequireSums $TmpArchive $Asset
 
-  if ($PkgAsset) {
-    Invoke-WebRequest -Uri $PkgAsset.browser_download_url -OutFile $TmpPkg
-    Assert-Sha256 $ExpectedSums $RequireSums $TmpPkg "package.json"
-  } else {
-    if ([string]::IsNullOrWhiteSpace($Tag)) {
-      throw "Release metadata is missing tag_name and package.json asset."
-    }
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/package.json" -OutFile $TmpPkg
-  }
-
-  $PluginFiles = @()
-  if ($ManifestAsset) {
-    $TmpManifest = Join-Path $TmpDir "plugin-manifest.json"
-    Invoke-WebRequest -Uri $ManifestAsset.browser_download_url -OutFile $TmpManifest
-    Assert-Sha256 $ExpectedSums $RequireSums $TmpManifest "plugin-manifest.json"
-    $ParsedManifest = Get-Content -Raw $TmpManifest | ConvertFrom-Json
-    if (-not $ParsedManifest.files -or $ParsedManifest.files.Count -eq 0) {
-      throw "plugin-manifest.json is malformed or lists no plugin files."
-    }
-    $PluginFiles = @($ParsedManifest.files | ForEach-Object { [string]$_ } | Select-Object -Unique)
-  } else {
-    $ParsedPkg = Get-Content -Raw $TmpPkg | ConvertFrom-Json
-    if ($ParsedPkg.files) {
-      $PluginFiles = @(
-        $ParsedPkg.files |
-          ForEach-Object { ([string]$_) -replace '^\./', '' } |
-          Where-Object { $_ -like 'plugin/*.js' -and $_ -notlike '*.test.js' } |
-          ForEach-Object { $_.Substring(7) } |
-          Select-Object -Unique
-      )
-    }
-    if ($PluginFiles.Count -eq 0) {
-      $PluginFiles = @("index.js")
-    }
-  }
-
-  if (-not ($PluginFiles -contains "index.js")) {
-    throw "Plugin manifest must include index.js."
-  }
-
-  foreach ($FileName in $PluginFiles) {
-    Assert-ValidPluginFilename $FileName
-    $AssetName = "plugin-$FileName"
-    $TmpPluginFile = Join-Path $TmpDir $AssetName
-    $PluginAsset = $Release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
-    if ($PluginAsset) {
-      Invoke-WebRequest -Uri $PluginAsset.browser_download_url -OutFile $TmpPluginFile
-      Assert-Sha256 $ExpectedSums $RequireSums $TmpPluginFile $AssetName
-    } elseif ($ManifestAsset) {
-      throw "Release $Tag is missing required plugin asset $AssetName listed in plugin-manifest.json"
-    } else {
-      if ([string]::IsNullOrWhiteSpace($Tag)) {
-        throw "Release metadata is missing tag_name and plugin asset $AssetName."
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $Zip = [System.IO.Compression.ZipFile]::OpenRead($TmpArchive)
+  $HasBin = $false
+  $HasPkg = $false
+  $HasIndex = $false
+  try {
+    foreach ($Entry in $Zip.Entries) {
+      $RawName = $Entry.FullName
+      if ([string]::IsNullOrWhiteSpace($RawName) -or $RawName.StartsWith("/") -or $RawName.Contains("..") -or $RawName.Contains("\") -or $RawName.Contains(":")) {
+        throw "Refusing unsafe entry '$RawName' in release archive."
       }
-      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$Tag/plugin/$FileName" -OutFile $TmpPluginFile
+      $Norm = ($RawName -replace '^\./', '').TrimEnd('/')
+      if ([string]::IsNullOrEmpty($Norm)) { continue }
+      if ($RawName.EndsWith("/")) {
+        if ($Norm -notin @("bin", "plugin")) {
+          throw "Unexpected directory '$RawName' in release archive."
+        }
+        continue
+      }
+      if ($Norm -eq "bin/agyrs-omp.exe") {
+        $HasBin = $true
+      } elseif ($Norm -eq "package.json") {
+        $HasPkg = $true
+      } elseif ($Norm.StartsWith("plugin/")) {
+        $JsName = $Norm.Substring(7)
+        Assert-ValidPluginFilename $JsName
+        if ($JsName -eq "index.js") { $HasIndex = $true }
+      } else {
+        throw "Unexpected entry '$RawName' in release archive."
+      }
     }
+  } finally {
+    $Zip.Dispose()
   }
+
+  if (-not $HasBin) { throw "Release archive is missing bin/agyrs-omp.exe." }
+  if (-not $HasPkg) { throw "Release archive is missing package.json." }
+  if (-not $HasIndex) { throw "Release archive is missing plugin/index.js." }
+
+  Expand-Archive -LiteralPath $TmpArchive -DestinationPath $TmpExtract -Force
+
+  $ExtractedBin = Join-Path $TmpExtract "bin\agyrs-omp.exe"
+  $ExtractedPkg = Join-Path $TmpExtract "package.json"
+  $ExtractedPluginDir = Join-Path $TmpExtract "plugin"
+  if (-not (Test-Path -Path $ExtractedBin -PathType Leaf)) { throw "Extracted archive missing bin\agyrs-omp.exe." }
+  if (-not (Test-Path -Path $ExtractedPkg -PathType Leaf)) { throw "Extracted archive missing package.json." }
+  if (-not (Test-Path -Path (Join-Path $ExtractedPluginDir "index.js") -PathType Leaf)) { throw "Extracted archive missing plugin\index.js." }
 
   New-Item -ItemType Directory -Force -Path (Join-Path $Dir "bin") | Out-Null
   $StageToken = [System.Guid]::NewGuid().ToString("N")
@@ -157,8 +145,9 @@ try {
   $DestPkg = Join-Path $Dir "package.json"
 
   New-Item -ItemType Directory -Force -Path $StagePlugin | Out-Null
-  foreach ($FileName in $PluginFiles) {
-    Copy-Item -Force (Join-Path $TmpDir "plugin-$FileName") (Join-Path $StagePlugin $FileName)
+  foreach ($Item in (Get-ChildItem -LiteralPath $ExtractedPluginDir -File)) {
+    Assert-ValidPluginFilename $Item.Name
+    Copy-Item -Force -LiteralPath $Item.FullName -Destination (Join-Path $StagePlugin $Item.Name)
   }
 
   $HadPlugin = Test-Path $DestPlugin
@@ -167,8 +156,8 @@ try {
   }
   try {
     Move-Item -Force $StagePlugin $DestPlugin
-    Move-Item -Force $TmpPkg $DestPkg
-    Move-Item -Force $TmpBin $DestBin
+    Move-Item -Force $ExtractedPkg $DestPkg
+    Move-Item -Force $ExtractedBin $DestBin
   } catch {
     if (Test-Path $DestPlugin) { Remove-Item -Recurse -Force $DestPlugin -ErrorAction SilentlyContinue }
     if ($HadPlugin -and (Test-Path $BackupPlugin)) {

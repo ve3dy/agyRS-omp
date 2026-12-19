@@ -1932,6 +1932,12 @@ test("startTurnActivityMonitor prefers single native working line, falls back to
   assert.equal(widgetCalls.length, 0);
   assert.equal(workingCalls[workingCalls.length - 1], "Preparing tool call…");
 
+  // Immediate tool_call progress displays tool name, and nameless follow-up updates preserve it.
+  monitor.noteActivity("post_stream", { toolName: "bash", immediate: true });
+  assert.equal(workingCalls[workingCalls.length - 1], "Preparing bash…");
+  monitor.noteActivity("post_stream", { toolName: null, immediate: true });
+  assert.equal(workingCalls[workingCalls.length - 1], "Preparing bash…");
+
   // Newer monitor takes ownership; stopping the older monitor must NOT clear the newer working message.
   const newer = startTurnActivityMonitor(ctx, {
     hostTui: mockHostTui,

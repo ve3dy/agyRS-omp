@@ -96,7 +96,7 @@ detect_asset() {
     x86_64|amd64) arch="x64" ;;
     *) echo ""; return ;;
   esac
-  echo "agyrs-omp-${os}-${arch}"
+  echo "agyrs-omp-${os}-${arch}.tar.gz"
 }
 
 verify_sha256() {
@@ -159,8 +159,30 @@ validate_plugin_filename() {
   return 1
 }
 
-dedup_lines() {
-  awk 'NF && !seen[$0]++'
+validate_archive_entries() {
+  local archive="$1"
+  local entry norm
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    if [[ "$entry" == /* || "$entry" == *".."* || "$entry" == *"\\"* ]]; then
+      die "Refusing unsafe entry '${entry}' in release archive."
+    fi
+    norm="${entry#./}"
+    norm="${norm%/}"
+    [[ -z "$norm" ]] && continue
+    case "$norm" in
+      bin|bin/agyrs-omp|package.json|plugin)
+        ;;
+      plugin/*)
+        validate_plugin_filename "${norm#plugin/}" || die "Unexpected plugin entry '${entry}' in release archive."
+        ;;
+      *)
+        die "Unexpected entry '${entry}' in release archive."
+        ;;
+    esac
+  done <<EOF
+$(tar -tzf "$archive")
+EOF
 }
 
 install_from_release() {
@@ -173,20 +195,20 @@ install_from_release() {
   fi
 
   command -v curl >/dev/null 2>&1 || die "curl is required."
+  command -v tar >/dev/null 2>&1 || die "tar is required."
 
   local release_json
   if ! release_json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null)"; then
     return 1
   fi
 
-  local tag bin_url manifest_url pkg_url sums_url
+  local tag escaped_asset archive_url sums_url
   tag="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-  bin_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/${asset}\"" | tr -d '"' | head -n1 || true)"
-  manifest_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/plugin-manifest\.json\"" | tr -d '"' | head -n1 || true)"
-  pkg_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/package\.json\"" | tr -d '"' | head -n1 || true)"
+  escaped_asset="$(printf '%s' "$asset" | sed 's/\./\\./g')"
+  archive_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/${escaped_asset}\"" | tr -d '"' | head -n1 || true)"
   sums_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/SHA256SUMS\.txt\"" | tr -d '"' | head -n1 || true)"
 
-  if [[ -z "$bin_url" ]]; then
+  if [[ -z "$archive_url" ]]; then
     return 1
   fi
 
@@ -196,70 +218,23 @@ install_from_release() {
   trap 'if [[ -n "${TMP_CLEANUP_DIR:-}" ]]; then rm -rf "$TMP_CLEANUP_DIR"; fi' EXIT
 
   log "Downloading agyRS-omp ${tag:-latest} (${asset})..."
-  curl -fsSL "$bin_url" -o "$tmpdir/$asset"
+  curl -fsSL "$archive_url" -o "$tmpdir/$asset"
 
   if [[ -n "$sums_url" ]]; then
     curl -fsSL "$sums_url" -o "$tmpdir/SHA256SUMS.txt"
     verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset" "$asset"
   fi
 
-  if [[ -n "$pkg_url" ]]; then
-    curl -fsSL "$pkg_url" -o "$tmpdir/package.json"
-    verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/package.json" "package.json"
-  else
-    [[ -n "$tag" ]] || die "Release metadata is missing tag_name and package.json asset."
-    curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/package.json" -o "$tmpdir/package.json"
-  fi
+  validate_archive_entries "$tmpdir/$asset"
 
-  local manifest_files=""
-  local has_manifest=0
-  if [[ -n "$manifest_url" ]]; then
-    has_manifest=1
-    curl -fsSL "$manifest_url" -o "$tmpdir/plugin-manifest.json"
-    verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/plugin-manifest.json" "plugin-manifest.json"
-    local files_section
-    files_section="$(tr -d '\r\n' < "$tmpdir/plugin-manifest.json" | sed -n 's/.*"files"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p')"
-    if [[ -n "$files_section" ]]; then
-      manifest_files="$(printf '%s' "$files_section" | grep -oE '"[^"]*"' | tr -d '"' | dedup_lines || true)"
-    fi
-    [[ -n "$manifest_files" ]] || die "plugin-manifest.json is malformed or lists no plugin files."
-  else
-    # Derive plugin module list from package.json `"files"` (`plugin/*.js`) when no manifest asset exists.
-    local pkg_files_section
-    pkg_files_section="$(tr -d '\r\n' < "$tmpdir/package.json" | sed -n 's/.*"files"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p')"
-    if [[ -n "$pkg_files_section" ]]; then
-      manifest_files="$(printf '%s' "$pkg_files_section" | grep -oE '"(\./)?plugin/[^"]+\.js"' | tr -d '"' | sed 's|^\./||; s|^plugin/||' | grep -v '\.test\.js$' | dedup_lines || true)"
-    fi
-    if [[ -z "$manifest_files" ]]; then
-      manifest_files="index.js"
-    fi
-  fi
+  local extract_dir="$tmpdir/extract"
+  mkdir -p "$extract_dir"
+  tar -xzf "$tmpdir/$asset" -C "$extract_dir"
 
-  local has_index=0
-  local plugin_file asset_name escaped_asset file_url
-  while IFS= read -r plugin_file; do
-    [[ -z "$plugin_file" ]] && continue
-    validate_plugin_filename "$plugin_file" || die "Invalid plugin filename in manifest: $plugin_file"
-    if [[ "$plugin_file" == "index.js" ]]; then
-      has_index=1
-    fi
-    asset_name="plugin-${plugin_file}"
-    escaped_asset="$(printf '%s' "$asset_name" | sed 's/\./\\./g')"
-    file_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/${escaped_asset}\"" | tr -d '"' | head -n1 || true)"
-    if [[ -n "$file_url" ]]; then
-      curl -fsSL "$file_url" -o "$tmpdir/$asset_name"
-      verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset_name" "$asset_name"
-    elif [[ "$has_manifest" -eq 1 ]]; then
-      die "Release ${tag:-unknown} is missing required plugin asset ${asset_name} listed in plugin-manifest.json"
-    else
-      [[ -n "$tag" ]] || die "Release metadata is missing tag_name and plugin asset ${asset_name}."
-      curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/plugin/${plugin_file}" -o "$tmpdir/$asset_name"
-    fi
-  done <<EOF
-$manifest_files
-EOF
-
-  [[ "$has_index" -eq 1 ]] || die "Plugin manifest must include index.js."
+  [[ -f "$extract_dir/bin/agyrs-omp" && ! -L "$extract_dir/bin/agyrs-omp" ]] || die "Release archive is missing bin/agyrs-omp."
+  [[ -f "$extract_dir/package.json" && ! -L "$extract_dir/package.json" ]] || die "Release archive is missing package.json."
+  [[ -d "$extract_dir/plugin" && ! -L "$extract_dir/plugin" ]] || die "Release archive is missing plugin/ directory."
+  [[ -f "$extract_dir/plugin/index.js" && ! -L "$extract_dir/plugin/index.js" ]] || die "Release archive is missing plugin/index.js."
 
   mkdir -p "$INSTALL_DIR/bin"
   local stage_plugin="$INSTALL_DIR/.plugin-stage-$$"
@@ -269,15 +244,18 @@ EOF
   rm -rf "$stage_plugin" "$backup_plugin" "$stage_bin" "$stage_pkg"
   mkdir -p "$stage_plugin"
 
-  cp "$tmpdir/$asset" "$stage_bin"
+  cp "$extract_dir/bin/agyrs-omp" "$stage_bin"
   chmod +x "$stage_bin"
-  cp "$tmpdir/package.json" "$stage_pkg"
-  while IFS= read -r plugin_file; do
-    [[ -z "$plugin_file" ]] && continue
-    cp "$tmpdir/plugin-${plugin_file}" "$stage_plugin/${plugin_file}"
-  done <<EOF
-$manifest_files
-EOF
+  cp "$extract_dir/package.json" "$stage_pkg"
+
+  local entry fname
+  for entry in "$extract_dir/plugin"/*; do
+    [[ -e "$entry" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || die "Refusing non-regular file in extracted plugin directory."
+    fname="$(basename "$entry")"
+    validate_plugin_filename "$fname" || die "Invalid plugin filename in archive: $fname"
+    cp "$entry" "$stage_plugin/$fname"
+  done
 
   local had_plugin=0
   if [[ -d "$INSTALL_DIR/plugin" ]]; then

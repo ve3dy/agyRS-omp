@@ -320,10 +320,16 @@ export function startTurnActivityMonitor(
   return {
     noteActivity(nextPhase, meta = null) {
       if (stopped) return;
+      const prevPhase = phase;
       if (nextPhase) phase = nextPhase;
-      toolName = normalizeToolName(meta?.toolName);
+      const nextTool = normalizeToolName(meta?.toolName);
       silentSinceMs = Date.now();
       if (meta?.immediate) {
+        if (nextTool) {
+          toolName = nextTool;
+        } else if (phase !== "post_stream" || prevPhase !== "post_stream") {
+          toolName = null;
+        }
         clearTimeout(delayTimer);
         delayTimer = null;
         if (visible) {
@@ -334,6 +340,7 @@ export function startTurnActivityMonitor(
         }
         return;
       }
+      toolName = nextTool;
       hide();
       armDelay();
     },

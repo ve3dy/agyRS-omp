@@ -72,44 +72,85 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: raw-bins
           merge-multiple: true
 
-      - name: Package plugin files and SHA256SUMS
+      - name: Package platform archives and SHA256SUMS
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const declared = [...new Set(
-              (pkg.files || [])
-                .map((f) => String(f).replace(/^\.\//, ""))
-                .filter((f) => f.startsWith("plugin/") && f.endsWith(".js") && !f.endsWith(".test.js"))
-                .map((f) => f.slice("plugin/".length))
-            )];
-            const onDisk = fs.readdirSync("plugin")
-              .filter((f) => f.endsWith(".js") && !f.endsWith(".test.js"))
-              .sort();
-            const declaredSorted = [...declared].sort();
-            if (JSON.stringify(declaredSorted) !== JSON.stringify(onDisk)) {
-              console.error("package.json plugin files mismatch disk:", { declared: declaredSorted, onDisk });
-              process.exit(1);
-            }
-            if (!declared.includes("index.js")) {
-              console.error("package.json must list plugin/index.js");
-              process.exit(1);
-            }
-            for (const file of declared) {
-              fs.copyFileSync(path.join("plugin", file), path.join("artifacts", `plugin-${file}`));
-            }
-            fs.writeFileSync(
-              path.join("artifacts", "plugin-manifest.json"),
-              JSON.stringify({ files: declared }) + "\n"
-            );
-          '
-          cp package.json artifacts/package.json
-          (cd artifacts && sha256sum agyrs-omp-* plugin-*.js plugin-manifest.json package.json > SHA256SUMS.txt)
-          cat artifacts/plugin-manifest.json
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import tarfile
+          import zipfile
+
+          root = pathlib.Path(".")
+          raw_bins = root / "raw-bins"
+          artifacts = root / "artifacts"
+          artifacts.mkdir(exist_ok=True)
+
+          pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
+          declared = []
+          seen = set()
+          for entry in pkg.get("files", []):
+              norm = str(entry).removeprefix("./")
+              if norm.startswith("plugin/") and norm.endswith(".js") and not norm.endswith(".test.js"):
+                  name = norm[len("plugin/"):]
+                  if name not in seen:
+                      seen.add(name)
+                      declared.append(name)
+
+          on_disk = sorted(
+              p.name
+              for p in (root / "plugin").iterdir()
+              if p.is_file() and p.name.endswith(".js") and not p.name.endswith(".test.js")
+          )
+          if sorted(declared) != on_disk:
+              raise SystemExit(
+                  f"package.json plugin files mismatch disk: declared={sorted(declared)} on_disk={on_disk}"
+              )
+          if "index.js" not in declared:
+              raise SystemExit("package.json must list plugin/index.js")
+
+          unix_targets = [
+              "agyrs-omp-darwin-arm64",
+              "agyrs-omp-darwin-x64",
+              "agyrs-omp-linux-x64",
+              "agyrs-omp-linux-arm64",
+          ]
+
+          def add_tar_file(tf, src, arcname, mode):
+              info = tf.gettarinfo(str(src), arcname=arcname)
+              info.mode = mode
+              info.uid = 0
+              info.gid = 0
+              info.uname = ""
+              info.gname = ""
+              with src.open("rb") as fh:
+                  tf.addfile(info, fh)
+
+          for name in unix_targets:
+              bin_path = raw_bins / name
+              if not bin_path.is_file():
+                  raise SystemExit(f"missing built binary: {bin_path}")
+              archive_path = artifacts / f"{name}.tar.gz"
+              with tarfile.open(archive_path, "w:gz") as tf:
+                  add_tar_file(tf, bin_path, "bin/agyrs-omp", 0o755)
+                  add_tar_file(tf, root / "package.json", "package.json", 0o644)
+                  for js in sorted(declared):
+                      add_tar_file(tf, root / "plugin" / js, f"plugin/{js}", 0o644)
+
+          win_bin = raw_bins / "agyrs-omp-windows-x64.exe"
+          if not win_bin.is_file():
+              raise SystemExit(f"missing built binary: {win_bin}")
+          win_archive = artifacts / "agyrs-omp-windows-x64.zip"
+          with zipfile.ZipFile(win_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zf.write(win_bin, arcname="bin/agyrs-omp.exe")
+              zf.write(root / "package.json", arcname="package.json")
+              for js in sorted(declared):
+                  zf.write(root / "plugin" / js, arcname=f"plugin/{js}")
+          PY
+          (cd artifacts && sha256sum agyrs-omp-*.tar.gz agyrs-omp-*.zip > SHA256SUMS.txt)
+          ls -lh artifacts
           cat artifacts/SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
@@ -140,8 +181,6 @@ jobs:
           body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'artifacts/RELEASE_NOTES.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: |
-            artifacts/agyrs-omp-*
-            artifacts/plugin-*.js
-            artifacts/plugin-manifest.json
-            artifacts/package.json
+            artifacts/agyrs-omp-*.tar.gz
+            artifacts/agyrs-omp-*.zip
             artifacts/SHA256SUMS.txt

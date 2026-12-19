@@ -412,30 +412,62 @@ fn handle_prompt_update(
     }
 }
 
-/// Extract a clean tool name for `TurnProgress { phase: "tool_call" }` by stripping bridged
-/// `mcp__omp__`, `omp__`, or suffixed `omp_<hex>__` / `omp-<id>__` prefixes.
+fn is_mcp_wrapper_name(raw: &str) -> bool {
+    raw == "call_mcp_tool"
+        || raw.strip_prefix("call_mcp_tool").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ':' | '-'))
+        })
+}
+
+fn extract_mcp_wrapper_tool_name(args: &Value, raw_input: &Value) -> Option<String> {
+    for container in [args, raw_input] {
+        if let Some(name) = container
+            .get("ToolName")
+            .or_else(|| container.get("toolName"))
+            .or_else(|| container.get("tool_name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn strip_bridged_tool_prefix(raw: &str) -> &str {
+    let candidate = raw.strip_prefix("mcp__").unwrap_or(raw);
+    if let Some((server, tool)) = candidate.split_once("__")
+        && is_bridged_omp_server_name(server)
+    {
+        return tool;
+    }
+    if let Some(tool) = raw.strip_prefix("mcp_omp_")
+        && !tool.is_empty()
+    {
+        return tool;
+    }
+    raw
+}
+
+/// Extract a clean tool name for `TurnProgress { phase: "tool_call" }` by unwrapping
+/// `call_mcp_tool` (`ToolName` from `args`/`raw_input`) and stripping bridged
+/// `mcp__omp__`, `omp__`, `omp_<hex>__` / `omp-<id>__`, and `mcp_omp_` prefixes.
 pub(crate) fn extract_progress_tool_name(info: &AcpToolCallInfo) -> Option<String> {
     let raw = if !info.name.trim().is_empty() {
         info.name.trim()
     } else {
         info.title.as_deref().map(str::trim).unwrap_or("")
     };
-    if raw.is_empty() {
-        return None;
+    let stripped = strip_bridged_tool_prefix(raw).trim();
+
+    if stripped.is_empty() || is_mcp_wrapper_name(stripped) {
+        let inner = extract_mcp_wrapper_tool_name(&info.args, &info.raw_input)?;
+        let clean = strip_bridged_tool_prefix(&inner).trim();
+        return (!clean.is_empty() && !is_mcp_wrapper_name(clean)).then(|| clean.to_string());
     }
 
-    let candidate = raw.strip_prefix("mcp__").unwrap_or(raw);
-    let stripped = match candidate.split_once("__") {
-        Some((server, tool)) if is_bridged_omp_server_name(server) => tool,
-        _ => raw,
-    };
-
-    let clean = stripped.trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
-    }
+    Some(stripped.to_string())
 }
 
 pub(crate) fn extract_current_model_and_effort(
@@ -716,4 +748,79 @@ pub(crate) fn format_turn_errors(errors: &[(String, String)]) -> anyhow::Error {
         errors.len(),
         summary.join(" | ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tc(name: &str, title: Option<&str>, args: Value, raw_input: Value) -> AcpToolCallInfo {
+        AcpToolCallInfo {
+            tool_call_id: "tc-1".to_string(),
+            name: name.to_string(),
+            args,
+            raw_input,
+            status: None,
+            kind: None,
+            title: title.map(str::to_string),
+            raw_output: None,
+            content: None,
+        }
+    }
+
+    #[test]
+    fn extract_progress_tool_name_unwraps_call_mcp_tool_and_strips_prefixes() {
+        assert_eq!(
+            extract_progress_tool_name(&tc(
+                "call_mcp_tool",
+                None,
+                Value::Null,
+                json!({ "ServerName": "omp", "ToolName": "bash" }),
+            )),
+            Some("bash".to_string())
+        );
+        assert_eq!(
+            extract_progress_tool_name(&tc(
+                "",
+                Some("call_mcp_tool"),
+                json!({ "serverName": "omp_b87e64e5", "toolName": "edit" }),
+                Value::Null,
+            )),
+            Some("edit".to_string())
+        );
+        // Never leak the internal `call_mcp_tool` wrapper name before ToolName arrives.
+        assert_eq!(
+            extract_progress_tool_name(&tc("call_mcp_tool", None, json!({}), Value::Null)),
+            None
+        );
+        assert_eq!(
+            extract_progress_tool_name(&tc("", Some("call_mcp_tool"), Value::Null, Value::Null)),
+            None
+        );
+        // Eager and suffixed bridged prefixes strip cleanly.
+        assert_eq!(
+            extract_progress_tool_name(&tc("mcp_omp_read", None, Value::Null, Value::Null)),
+            Some("read".to_string())
+        );
+        assert_eq!(
+            extract_progress_tool_name(&tc(
+                "mcp__omp_b87e64e5__grep",
+                None,
+                Value::Null,
+                Value::Null
+            )),
+            Some("grep".to_string())
+        );
+        // Nameless follow-up update with rawInput.ToolName still resolves.
+        assert_eq!(
+            extract_progress_tool_name(&tc(
+                "",
+                None,
+                Value::Null,
+                json!({ "ToolName": "todo" }),
+            )),
+            Some("todo".to_string())
+        );
+    }
 }
