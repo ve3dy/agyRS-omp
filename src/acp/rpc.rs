@@ -45,6 +45,30 @@ impl Drop for PendingGuard {
     }
 }
 
+fn drain_pending(pending: &PendingMap, code: i64, message: &str) {
+    let drained: Vec<_> = {
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().collect()
+    };
+    for (_, tx) in drained {
+        let _ = tx.send(Err(JsonRpcError {
+            code,
+            message: message.to_string(),
+            data: None,
+        }));
+    }
+}
+
+fn format_timeout(dur: Duration) -> String {
+    if dur.as_secs() == 0 {
+        format!("{}ms", dur.as_millis())
+    } else if dur.subsec_millis() == 0 {
+        format!("{}s", dur.as_secs())
+    } else {
+        format!("{:.3}s", dur.as_secs_f64())
+    }
+}
+
 pub struct RpcConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<String>,
@@ -155,26 +179,26 @@ impl RpcConnection {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let mut msg: Value = match serde_json::from_str(trimmed) {
+                let msg: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(err) => {
                         warn!("ignoring non-JSON line from agy acp stdout: {err}");
                         continue;
                     }
                 };
+                let Value::Object(mut map) = msg else {
+                    continue;
+                };
 
-                let method = match msg.get_mut("method").map(Value::take) {
+                let method = match map.remove("method") {
                     Some(Value::String(s)) => Some(s),
                     _ => None,
                 };
-                let id_val = msg.get_mut("id").map(Value::take);
+                let id_val = map.remove("id");
 
                 match (method, id_val) {
                     (Some(method), Some(req_id)) => {
-                        let params = msg
-                            .get_mut("params")
-                            .map(Value::take)
-                            .unwrap_or(Value::Null);
+                        let params = map.remove("params").unwrap_or(Value::Null);
                         debug!(method = %method, id = %req_id, "ACP <- server request");
                         let handler_opt = handler_reader.lock().await.clone();
                         let wtx = write_tx_reader.clone();
@@ -207,11 +231,7 @@ impl RpcConnection {
                         });
                     }
                     (Some(method), None) => {
-                        let params = Arc::new(
-                            msg.get_mut("params")
-                                .map(Value::take)
-                                .unwrap_or(Value::Null),
-                        );
+                        let params = Arc::new(map.remove("params").unwrap_or(Value::Null));
                         debug!(
                             method = %method,
                             update = %params.pointer("/update/sessionUpdate").and_then(|v| v.as_str()).unwrap_or(""),
@@ -223,9 +243,10 @@ impl RpcConnection {
                         let Some(id_num) = id.as_u64() else {
                             continue;
                         };
+                        let err_val = map.remove("error");
                         debug!(
                             id = id_num,
-                            has_error = msg.get("error").is_some(),
+                            has_error = err_val.is_some(),
                             "ACP <- response"
                         );
                         let tx = pending_reader
@@ -233,7 +254,7 @@ impl RpcConnection {
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&id_num);
                         if let Some(tx) = tx {
-                            if let Some(err_val) = msg.get_mut("error").map(Value::take) {
+                            if let Some(err_val) = err_val {
                                 let err = JsonRpcError::deserialize(&err_val).unwrap_or_else(|_| {
                                     JsonRpcError {
                                         code: -32000,
@@ -243,10 +264,7 @@ impl RpcConnection {
                                 });
                                 let _ = tx.send(Err(err));
                             } else {
-                                let res = msg
-                                    .get_mut("result")
-                                    .map(Value::take)
-                                    .unwrap_or(Value::Null);
+                                let res = map.remove("result").unwrap_or(Value::Null);
                                 let _ = tx.send(Ok(res));
                             }
                         }
@@ -255,17 +273,11 @@ impl RpcConnection {
                 }
             }
 
-            let drained: Vec<_> = {
-                let mut map = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
-                map.drain().collect()
-            };
-            for (_, tx) in drained {
-                let _ = tx.send(Err(JsonRpcError {
-                    code: -32099,
-                    message: "agy acp process exited unexpectedly".to_string(),
-                    data: None,
-                }));
-            }
+            drain_pending(
+                &pending_reader,
+                -32099,
+                "agy acp process exited unexpectedly",
+            );
         });
 
         Ok(Arc::new(Self {
@@ -327,10 +339,14 @@ impl RpcConnection {
                 Ok(res) => res,
                 Err(_) => {
                     let stderr = self.recent_stderr().await;
-                    anyhow::bail!(
-                        "ACP RPC timed out after {}s on {method}. Recent stderr:\n{stderr}",
-                        dur.as_secs()
-                    );
+                    let timeout_label = format_timeout(dur);
+                    if stderr.is_empty() {
+                        anyhow::bail!("ACP RPC timed out after {timeout_label} on {method}");
+                    } else {
+                        anyhow::bail!(
+                            "ACP RPC timed out after {timeout_label} on {method}. Recent stderr:\n{stderr}"
+                        );
+                    }
                 }
             },
             None => rx.await,
@@ -357,9 +373,13 @@ impl RpcConnection {
             }
             Err(_) => {
                 let stderr = self.recent_stderr().await;
-                anyhow::bail!(
-                    "ACP RPC channel dropped while awaiting {method}. Recent stderr:\n{stderr}"
-                )
+                if stderr.is_empty() {
+                    anyhow::bail!("ACP RPC channel dropped while awaiting {method}")
+                } else {
+                    anyhow::bail!(
+                        "ACP RPC channel dropped while awaiting {method}. Recent stderr:\n{stderr}"
+                    )
+                }
             }
         }
     }
@@ -399,17 +419,7 @@ impl RpcConnection {
         for handle in tasks.drain(..) {
             handle.abort();
         }
-        let drained: Vec<_> = {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().collect()
-        };
-        for (_, tx) in drained {
-            let _ = tx.send(Err(JsonRpcError {
-                code: -32000,
-                message: "ACP connection shut down".to_string(),
-                data: None,
-            }));
-        }
+        drain_pending(&self.pending, -32000, "ACP connection shut down");
     }
 }
 

@@ -102,6 +102,16 @@ pub fn infer_context_and_max_tokens(model_id: &str) -> (u64, u64) {
     }
 }
 
+fn default_effort_fallback(efforts: &[String]) -> Option<String> {
+    if efforts.iter().any(|e| e == "high") {
+        Some("high".to_string())
+    } else if efforts.iter().any(|e| e == "medium") {
+        Some("medium".to_string())
+    } else {
+        efforts.last().cloned()
+    }
+}
+
 /// Build a `ModelsCache` from a live `session/new` probe response.
 pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String>) -> ModelsCache {
     let effort_order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -112,8 +122,10 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
     if let Some(models_info) = &session.models {
         if let Some(current_id) = &models_info.current_model_id {
             for eff in effort_order {
-                let suffix = format!("-{eff}");
-                if let Some(base) = current_id.strip_suffix(&suffix) {
+                if let Some(base) = current_id
+                    .strip_suffix(eff)
+                    .and_then(|s| s.strip_suffix('-'))
+                {
                     current_default_by_base.insert(base.to_string(), eff.to_string());
                     break;
                 }
@@ -121,8 +133,11 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
         }
         for m in &models_info.available_models {
             for eff in effort_order {
-                let suffix = format!("-{eff}");
-                if let Some(base) = m.model_id.strip_suffix(&suffix) {
+                if let Some(base) = m
+                    .model_id
+                    .strip_suffix(eff)
+                    .and_then(|s| s.strip_suffix('-'))
+                {
                     let entry = efforts_by_base.entry(base.to_string()).or_default();
                     if !entry.iter().any(|e| e == eff) {
                         entry.push(eff.to_string());
@@ -187,15 +202,7 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
             let default_effort = current_default_by_base
                 .remove(&opt.value)
                 .filter(|eff| efforts.iter().any(|e| e == eff))
-                .or_else(|| {
-                    if efforts.iter().any(|e| e == "high") {
-                        Some("high".to_string())
-                    } else if efforts.iter().any(|e| e == "medium") {
-                        Some("medium".to_string())
-                    } else {
-                        efforts.last().cloned()
-                    }
-                });
+                .or_else(|| default_effort_fallback(&efforts));
             discovered.push(DiscoveredModel {
                 id: opt.value.clone(),
                 name: opt.name.clone(),
@@ -211,13 +218,7 @@ pub fn build_models_cache(session: &SessionNewResult, agy_version: Option<String
         for m in &models_info.available_models {
             let (ctx_win, max_tok) = infer_context_and_max_tokens(&m.model_id);
             let efforts = fallback_thought_efforts.clone();
-            let default_effort = if efforts.iter().any(|e| e == "high") {
-                Some("high".to_string())
-            } else if efforts.iter().any(|e| e == "medium") {
-                Some("medium".to_string())
-            } else {
-                efforts.last().cloned()
-            };
+            let default_effort = default_effort_fallback(&efforts);
             discovered.push(DiscoveredModel {
                 id: m.model_id.clone(),
                 name: m.name.clone(),

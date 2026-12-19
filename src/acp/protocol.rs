@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
@@ -269,7 +270,6 @@ pub struct PromptResult {
 
 /// Parsed ACP `session/update` payload variants.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum SessionUpdateEvent {
     AgentMessageChunk {
         session_id: String,
@@ -289,17 +289,7 @@ pub enum SessionUpdateEvent {
     },
     UsageUpdate {
         session_id: String,
-        used: u64,
-        size: u64,
         turn_usage: Option<AcpUsage>,
-    },
-    ConfigOptionUpdate {
-        session_id: String,
-        config_options: Vec<ConfigOption>,
-    },
-    Other {
-        session_id: String,
-        kind: String,
     },
 }
 
@@ -310,9 +300,7 @@ impl SessionUpdateEvent {
             | Self::AgentThoughtChunk { session_id, .. }
             | Self::ToolCall { session_id, .. }
             | Self::ToolCallUpdate { session_id, .. }
-            | Self::UsageUpdate { session_id, .. }
-            | Self::ConfigOptionUpdate { session_id, .. }
-            | Self::Other { session_id, .. } => session_id,
+            | Self::UsageUpdate { session_id, .. } => session_id,
         }
     }
 }
@@ -331,41 +319,47 @@ pub fn parse_session_update(params: &Value) -> Option<SessionUpdateEvent> {
             let text = extract_chunk_text(update).unwrap_or_default();
             Some(SessionUpdateEvent::AgentThoughtChunk { session_id, text })
         }
-        "tool_call" => {
-            let info = AcpToolCallInfo::deserialize(update).ok()?;
-            Some(SessionUpdateEvent::ToolCall { session_id, info })
-        }
-        "tool_call_update" => {
-            let info = AcpToolCallInfo::deserialize(update).ok()?;
-            Some(SessionUpdateEvent::ToolCallUpdate { session_id, info })
-        }
+        "tool_call" => match AcpToolCallInfo::deserialize(update) {
+            Ok(info) => Some(SessionUpdateEvent::ToolCall { session_id, info }),
+            Err(err) => {
+                warn!(session_id = %session_id, "failed to deserialize ACP tool_call update: {err}");
+                None
+            }
+        },
+        "tool_call_update" => match AcpToolCallInfo::deserialize(update) {
+            Ok(info) => Some(SessionUpdateEvent::ToolCallUpdate { session_id, info }),
+            Err(err) => {
+                warn!(session_id = %session_id, "failed to deserialize ACP tool_call_update: {err}");
+                None
+            }
+        },
         "usage_update" => {
-            let used = update.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
-            let size = update.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
             let turn_usage = update
                 .pointer("/_meta/antigravity/turnUsage")
-                .and_then(|v| AcpUsage::deserialize(v).ok());
+                .and_then(|v| match AcpUsage::deserialize(v) {
+                    Ok(u) => Some(u),
+                    Err(err) => {
+                        warn!(session_id = %session_id, "failed to deserialize ACP turnUsage: {err}");
+                        None
+                    }
+                });
             Some(SessionUpdateEvent::UsageUpdate {
                 session_id,
-                used,
-                size,
                 turn_usage,
             })
         }
         "config_option_update" => {
-            let config_options = update
-                .get("configOptions")
-                .and_then(|v| Vec::<ConfigOption>::deserialize(v).ok())
-                .unwrap_or_default();
-            Some(SessionUpdateEvent::ConfigOptionUpdate {
-                session_id,
-                config_options,
-            })
+            if let Some(opts) = update.get("configOptions")
+                && let Err(err) = Vec::<ConfigOption>::deserialize(opts)
+            {
+                warn!(
+                    session_id = %session_id,
+                    "failed to deserialize ACP config_option_update configOptions: {err}"
+                );
+            }
+            None
         }
-        _ => Some(SessionUpdateEvent::Other {
-            session_id,
-            kind: kind.to_string(),
-        }),
+        _ => None,
     }
 }
 
@@ -481,13 +475,9 @@ mod tests {
         match usage_update {
             Some(SessionUpdateEvent::UsageUpdate {
                 session_id,
-                used,
-                size,
                 turn_usage,
             }) => {
                 assert_eq!(session_id, "s1");
-                assert_eq!(used, 1200);
-                assert_eq!(size, 100000);
                 let u = turn_usage.expect("expected turn_usage");
                 assert_eq!(u.input_tokens, 1000);
                 assert_eq!(u.output_tokens, 200);
@@ -514,21 +504,7 @@ mod tests {
                 ]
             }
         }));
-        match config_update {
-            Some(SessionUpdateEvent::ConfigOptionUpdate {
-                session_id,
-                config_options,
-            }) => {
-                assert_eq!(session_id, "s1");
-                assert_eq!(config_options.len(), 1);
-                assert_eq!(config_options[0].id, "model");
-                assert_eq!(
-                    config_options[0].current_value.as_deref(),
-                    Some("gemini-4-neon")
-                );
-            }
-            other => panic!("expected ConfigOptionUpdate, got {other:?}"),
-        }
+        assert!(config_update.is_none());
 
         let other_ev = parse_session_update(&json!({
             "sessionId": "s1",
@@ -537,12 +513,39 @@ mod tests {
                 "steps": [1, 2, 3]
             }
         }));
-        match other_ev {
-            Some(SessionUpdateEvent::Other { session_id, kind }) => {
-                assert_eq!(session_id, "s1");
-                assert_eq!(kind, "plan_update");
+        assert!(other_ev.is_none());
+    }
+
+    #[test]
+    fn parse_session_update_rejects_malformed_and_missing_fields() {
+        // Malformed tool_call (toolCallId should be a string, not an integer).
+        let bad_tool_call = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": 42,
+                "name": ["invalid"]
             }
-            other => panic!("expected Other, got {other:?}"),
-        }
+        }));
+        assert!(bad_tool_call.is_none());
+
+        // Malformed configOptions payload in config_option_update.
+        let bad_config = parse_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": "not-an-array"
+            }
+        }));
+        assert!(bad_config.is_none());
+
+        // Missing sessionId.
+        let missing_sid = parse_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": "hello"
+            }
+        }));
+        assert!(missing_sid.is_none());
     }
 }

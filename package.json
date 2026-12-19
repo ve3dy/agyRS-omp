@@ -21,6 +21,8 @@
     "plugin/activity.js",
     "plugin/bridge.js",
     "plugin/commands.js",
+    "plugin/commands-account.js",
+    "plugin/commands-completions.js",
     "plugin/images.js",
     "plugin/lifecycle.js",
     "plugin/stream.js",

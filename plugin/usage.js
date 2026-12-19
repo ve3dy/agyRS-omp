@@ -175,6 +175,132 @@ function formatCompactPercent(remaining) {
   return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
 }
 
+function computePercentAmount(remaining) {
+  const clampedRemaining = Math.round(Math.min(100, Math.max(0, remaining)) * 100) / 100;
+  const used = Math.round(Math.max(0, 100 - clampedRemaining) * 100) / 100;
+  const usedFraction = Math.min(1, Math.max(0, used / 100));
+  const remainingFraction = Math.min(1, Math.max(0, clampedRemaining / 100));
+  return {
+    used,
+    limit: 100,
+    remaining: clampedRemaining,
+    usedFraction,
+    remainingFraction,
+    unit: "percent",
+  };
+}
+
+function poolUsageBuckets(pooledAccounts) {
+  const buckets = new Map();
+  for (const acct of pooledAccounts) {
+    for (const row of acct.usage) {
+      const remaining = parseRemainingPercent(row.remaining);
+      if (remaining === null) continue;
+      const amount = computePercentAmount(remaining);
+      const groupLabel = normalizeUsageGroupLabel(row.modelGroup);
+      const win = normalizeUsageWindow(row.window);
+      const parsedReset = row.resetsAt ? Date.parse(row.resetsAt) : Number.NaN;
+      const resetsAt = Number.isFinite(parsedReset) && parsedReset > 0 ? parsedReset : undefined;
+      const groupSlug = slugifyUsageKey(groupLabel) || "quota";
+      const key = `${groupSlug}:${win.id}`;
+
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { key, groupSlug, groupLabel, win, entries: [] };
+        buckets.set(key, bucket);
+      }
+      bucket.entries.push({
+        acct,
+        amount,
+        resetsAt,
+        status: usageLimitStatus(amount.usedFraction),
+      });
+    }
+  }
+  return [...buckets.values()].sort(compareUsageBuckets);
+}
+
+function buildPooledLimit(bucket, { multiAccount, activeAcct, now }) {
+  const { entries, groupSlug, groupLabel, win } = bucket;
+  const label = `${groupLabel} ${win.label}`;
+  const windowSlug = `${groupSlug}-${win.id}`;
+
+  if (!multiAccount) {
+    const entry = entries[0];
+    const windowId = `${entry.acct.id}:${groupSlug}:${win.id}`;
+    return {
+      id: `${PROVIDER_ID}:${windowId}`,
+      label,
+      scope: {
+        provider: PROVIDER_ID,
+        accountId: entry.acct.id,
+        windowId,
+        shared: Boolean(entry.acct.active),
+      },
+      window: {
+        id: windowSlug,
+        label,
+        ...(win.durationMs ? { durationMs: win.durationMs } : {}),
+        ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+      },
+      amount: entry.amount,
+      status: entry.status,
+    };
+  }
+
+  const avgRemaining =
+    entries.reduce((sum, e) => sum + e.amount.remaining, 0) / entries.length;
+  const amount = computePercentAmount(avgRemaining);
+  const status = aggregateLimitStatus(entries.map((e) => e.status));
+
+  const futureResets = entries.map((e) => e.resetsAt).filter((r) => r !== undefined && r > now);
+  let resetsAt;
+  if (status === "exhausted") {
+    resetsAt = futureResets.length > 0 ? Math.min(...futureResets) : undefined;
+  } else {
+    let heaviest = entries[0];
+    for (const e of entries) {
+      if (e.amount.usedFraction > heaviest.amount.usedFraction) {
+        heaviest = e;
+      }
+    }
+    resetsAt =
+      heaviest.resetsAt !== undefined && heaviest.resetsAt > now
+        ? heaviest.resetsAt
+        : futureResets.length > 0
+          ? Math.min(...futureResets)
+          : heaviest.resetsAt;
+  }
+
+  const perAccountNotes = entries.map((e) => {
+    const tag = e.acct.active ? `${e.acct.id}*` : e.acct.id;
+    const pct = formatCompactPercent(e.amount.remaining);
+    const rel = formatRelativeReset(e.resetsAt, now);
+    return rel ? `${tag}: ${pct} (${rel})` : `${tag}: ${pct}`;
+  });
+
+  const windowId = `pooled:${groupSlug}:${win.id}`;
+  return {
+    id: `${PROVIDER_ID}:${windowId}`,
+    label,
+    scope: {
+      provider: PROVIDER_ID,
+      ...(activeAcct?.id ? { accountId: activeAcct.id } : {}),
+      windowId,
+      shared: true,
+    },
+    window: {
+      id: windowSlug,
+      label,
+      ...(win.durationMs ? { durationMs: win.durationMs } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    },
+    amount,
+    status,
+    notes: perAccountNotes,
+  };
+}
+
 /**
  * Convert Rust `account_usage` IPC output into OMP's native `UsageReport` format
  * for `/usage` and OMP's usage dashboard.
@@ -205,140 +331,13 @@ export function buildOmpUsageReport(data, now = Date.now()) {
   const errorAccounts = orderedAccounts.filter((a) => !a.disabled && (!Array.isArray(a.usage) || a.usage.length === 0) && a.error);
   const multiAccount = pooledAccounts.length > 1;
 
-  const buckets = new Map();
-  for (const acct of pooledAccounts) {
-    for (const row of acct.usage) {
-      const remaining = parseRemainingPercent(row.remaining);
-      if (remaining === null) continue;
-      const used = Math.round(Math.max(0, 100 - remaining) * 100) / 100;
-      const usedFraction = Math.min(1, Math.max(0, used / 100));
-      const remainingFraction = Math.min(1, Math.max(0, remaining / 100));
-      const groupLabel = normalizeUsageGroupLabel(row.modelGroup);
-      const win = normalizeUsageWindow(row.window);
-      const parsedReset = row.resetsAt ? Date.parse(row.resetsAt) : Number.NaN;
-      const resetsAt = Number.isFinite(parsedReset) && parsedReset > 0 ? parsedReset : undefined;
-      const groupSlug = slugifyUsageKey(groupLabel) || "quota";
-      const key = `${groupSlug}:${win.id}`;
-
-      let bucket = buckets.get(key);
-      if (!bucket) {
-        bucket = { key, groupSlug, groupLabel, win, entries: [] };
-        buckets.set(key, bucket);
-      }
-      bucket.entries.push({
-        acct,
-        remaining,
-        used,
-        usedFraction,
-        remainingFraction,
-        resetsAt,
-        status: usageLimitStatus(usedFraction),
-      });
-    }
-  }
-
-  const orderedBuckets = [...buckets.values()].sort(compareUsageBuckets);
+  const orderedBuckets = poolUsageBuckets(pooledAccounts);
   if (orderedBuckets.length === 0) return null;
 
   const activeAcct = pooledAccounts.find((a) => a.active) || pooledAccounts[0];
-  const limits = [];
-
-  for (const bucket of orderedBuckets) {
-    const { entries, groupSlug, groupLabel, win } = bucket;
-    const label = `${groupLabel} ${win.label}`;
-    const windowSlug = `${groupSlug}-${win.id}`;
-
-    if (!multiAccount) {
-      const entry = entries[0];
-      const windowId = `${entry.acct.id}:${groupSlug}:${win.id}`;
-      limits.push({
-        id: `${PROVIDER_ID}:${windowId}`,
-        label,
-        scope: {
-          provider: PROVIDER_ID,
-          accountId: entry.acct.id,
-          windowId,
-          shared: Boolean(entry.acct.active),
-        },
-        window: {
-          id: windowSlug,
-          label,
-          ...(win.durationMs ? { durationMs: win.durationMs } : {}),
-          ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
-        },
-        amount: {
-          used: entry.used,
-          limit: 100,
-          remaining: entry.remaining,
-          usedFraction: entry.usedFraction,
-          remainingFraction: entry.remainingFraction,
-          unit: "percent",
-        },
-        status: entry.status,
-      });
-      continue;
-    }
-
-    const avgRemaining = Math.round((entries.reduce((sum, e) => sum + e.remaining, 0) / entries.length) * 100) / 100;
-    const avgUsed = Math.round(Math.max(0, 100 - avgRemaining) * 100) / 100;
-    const avgUsedFraction = Math.min(1, Math.max(0, avgUsed / 100));
-    const avgRemainingFraction = Math.min(1, Math.max(0, avgRemaining / 100));
-    const status = aggregateLimitStatus(entries.map((e) => e.status));
-
-    const futureResets = entries.map((e) => e.resetsAt).filter((r) => r !== undefined && r > now);
-    let resetsAt;
-    if (status === "exhausted") {
-      resetsAt = futureResets.length > 0 ? Math.min(...futureResets) : undefined;
-    } else {
-      let heaviest = entries[0];
-      for (const e of entries) {
-        if (e.usedFraction > heaviest.usedFraction) {
-          heaviest = e;
-        }
-      }
-      resetsAt =
-        heaviest.resetsAt !== undefined && heaviest.resetsAt > now
-          ? heaviest.resetsAt
-          : futureResets.length > 0
-            ? Math.min(...futureResets)
-            : heaviest.resetsAt;
-    }
-
-    const perAccountNotes = entries.map((e) => {
-      const tag = e.acct.active ? `${e.acct.id}*` : e.acct.id;
-      const pct = formatCompactPercent(e.remaining);
-      const rel = formatRelativeReset(e.resetsAt, now);
-      return rel ? `${tag}: ${pct} (${rel})` : `${tag}: ${pct}`;
-    });
-
-    const windowId = `pooled:${groupSlug}:${win.id}`;
-    limits.push({
-      id: `${PROVIDER_ID}:${windowId}`,
-      label,
-      scope: {
-        provider: PROVIDER_ID,
-        ...(activeAcct?.id ? { accountId: activeAcct.id } : {}),
-        windowId,
-        shared: true,
-      },
-      window: {
-        id: windowSlug,
-        label,
-        ...(win.durationMs ? { durationMs: win.durationMs } : {}),
-        ...(resetsAt !== undefined ? { resetsAt } : {}),
-      },
-      amount: {
-        used: avgUsed,
-        limit: 100,
-        remaining: avgRemaining,
-        usedFraction: avgUsedFraction,
-        remainingFraction: avgRemainingFraction,
-        unit: "percent",
-      },
-      status,
-      notes: perAccountNotes,
-    });
-  }
+  const limits = orderedBuckets.map((bucket) =>
+    buildPooledLimit(bucket, { multiAccount, activeAcct, now })
+  );
 
   const reportNotes = [];
   if (multiAccount) {

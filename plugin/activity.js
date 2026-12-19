@@ -2,17 +2,99 @@ import { defaultSessionStore, NOOP_TURN_ACTIVITY } from "./lifecycle.js";
 
 export const TURN_ACTIVITY_WIDGET_KEY = "agyrs-acp-turn-activity";
 export const TURN_ACTIVITY_SHOW_DELAY_MS = 4000;
-export const TURN_ACTIVITY_CONNECTING_DELAY_MS = 4000;
 export const TURN_ACTIVITY_ELAPSED_AFTER_MS = 15000;
 export const IMAGE_PULSE_FRAMES = [
-  { glyph: "○", tone: "dim" },
-  { glyph: "◎", tone: "muted" },
-  { glyph: "◉", tone: "accent" },
-  { glyph: "●", tone: "accent" },
-  { glyph: "◉", tone: "accent" },
-  { glyph: "◎", tone: "muted" },
+  { glyph: "○" },
+  { glyph: "◎" },
+  { glyph: "◉" },
+  { glyph: "●" },
+  { glyph: "◉" },
+  { glyph: "◎" },
 ];
 export const IMAGE_PULSE_INTERVAL_MS = 140;
+
+export function mountPulsingWidget({
+  ctx,
+  key,
+  hostTui = null,
+  pulseIntervalMs = IMAGE_PULSE_INTERVAL_MS,
+  plainIntervalMs = 0,
+  buildSpans,
+  buildPlainLines,
+  isCurrent = () => true,
+}) {
+  if (!ctx || ctx.hasUI === false || typeof ctx.ui?.setWidget !== "function") {
+    return null;
+  }
+
+  let mounted = true;
+  let timer = null;
+  let tick = null;
+
+  const clearTimer = () => {
+    clearInterval(timer);
+    timer = null;
+  };
+
+  const renderPlain = () => {
+    if (!mounted || !isCurrent()) return;
+    try {
+      ctx.ui.setWidget(key, buildPlainLines(), { placement: "aboveEditor" });
+    } catch {}
+  };
+
+  if (hostTui?.tui?.jsx && hostTui?.tui?.signal) {
+    tick = hostTui.tui.signal(0);
+    timer = setInterval(() => {
+      if (mounted && isCurrent()) tick.set(tick() + 1);
+    }, pulseIntervalMs);
+    timer.unref?.();
+
+    try {
+      ctx.ui.setWidget(
+        key,
+        () => {
+          hostTui.tui.onCleanup?.(clearTimer);
+          return hostTui.tui.jsx("text", {
+            spans: () => buildSpans(tick()),
+          });
+        },
+        { placement: "aboveEditor" }
+      );
+    } catch {
+      mounted = false;
+      clearTimer();
+      return null;
+    }
+  } else {
+    renderPlain();
+    if (plainIntervalMs > 0) {
+      timer = setInterval(renderPlain, plainIntervalMs);
+      timer.unref?.();
+    }
+  }
+
+  return {
+    refresh() {
+      if (!mounted || !isCurrent()) return;
+      if (tick) {
+        tick.set(tick() + 1);
+      } else {
+        renderPlain();
+      }
+    },
+    unmount() {
+      if (!mounted) return;
+      mounted = false;
+      clearTimer();
+      if (isCurrent()) {
+        try {
+          ctx.ui.setWidget(key, undefined);
+        } catch {}
+      }
+    },
+  };
+}
 
 /**
  * Format elapsed milliseconds as a calm, compact human-readable duration:
@@ -111,7 +193,7 @@ export function startTurnActivityMonitor(
     store = defaultSessionStore,
     hostTui = null,
     showDelayMs = TURN_ACTIVITY_SHOW_DELAY_MS,
-    connectingDelayMs = TURN_ACTIVITY_CONNECTING_DELAY_MS,
+    connectingDelayMs = showDelayMs,
     elapsedAfterMs = TURN_ACTIVITY_ELAPSED_AFTER_MS,
     pulseIntervalMs = IMAGE_PULSE_INTERVAL_MS,
   } = {}
@@ -136,17 +218,20 @@ export function startTurnActivityMonitor(
   let toolName = null;
   let silentSinceMs = Date.now();
   let delayTimer = null;
-  let pulseTimer = null;
+  let workingTimer = null;
+  let widgetHandle = null;
+
+  const isCurrentToken = () => store.activeTurnActivityToken === token;
 
   const clearTimers = () => {
     clearTimeout(delayTimer);
     delayTimer = null;
-    clearInterval(pulseTimer);
-    pulseTimer = null;
+    clearInterval(workingTimer);
+    workingTimer = null;
   };
 
   const syncWorkingMessage = (now = Date.now()) => {
-    if (!canSetWorking || store.activeTurnActivityToken !== token) return;
+    if (!canSetWorking || !isCurrentToken()) return;
     const text = formatTurnActivityWorkingMessage({
       phase,
       toolName,
@@ -163,15 +248,12 @@ export function startTurnActivityMonitor(
   };
 
   const hide = () => {
-    clearInterval(pulseTimer);
-    pulseTimer = null;
-    if (visible && canUseWidget && store.activeTurnActivityToken === token) {
-      try {
-        ctx.ui.setWidget(TURN_ACTIVITY_WIDGET_KEY, undefined);
-      } catch {}
-    }
+    clearInterval(workingTimer);
+    workingTimer = null;
+    widgetHandle?.unmount();
+    widgetHandle = null;
     visible = false;
-    if (didSetWorking && canSetWorking && store.activeTurnActivityToken === token) {
+    if (didSetWorking && canSetWorking && isCurrentToken()) {
       try {
         ctx.ui.setWorkingMessage();
       } catch {}
@@ -181,68 +263,42 @@ export function startTurnActivityMonitor(
   };
 
   const show = () => {
-    if (stopped || visible || store.activeTurnActivityToken !== token) return;
+    if (stopped || visible || !isCurrentToken()) return;
     visible = true;
     if (canSetWorking) {
       syncWorkingMessage();
-      pulseTimer = setInterval(() => {
+      workingTimer = setInterval(() => {
         if (stopped || !visible) return;
         syncWorkingMessage();
       }, 1000);
-      pulseTimer.unref?.();
+      workingTimer.unref?.();
     } else if (canUseWidget) {
-      if (hostTui?.tui?.jsx && hostTui?.tui?.signal) {
-        const tick = hostTui.tui.signal(0);
-        pulseTimer = setInterval(() => {
-          if (stopped || !visible) return;
-          tick.set(tick() + 1);
-        }, pulseIntervalMs);
-        pulseTimer.unref?.();
-
-        try {
-          ctx.ui.setWidget(
-            TURN_ACTIVITY_WIDGET_KEY,
-            () => {
-              hostTui.tui.onCleanup?.(() => {
-                clearInterval(pulseTimer);
-                pulseTimer = null;
-              });
-              return hostTui.tui.jsx("text", {
-                spans: () =>
-                  buildTurnActivitySpans({
-                    frameIndex: tick(),
-                    phase,
-                    toolName,
-                    silentSinceMs,
-                    elapsedAfterMs,
-                  }),
-              });
-            },
-            { placement: "aboveEditor" }
-          );
-        } catch {
-          visible = false;
-        }
-      } else {
-        const renderPlain = () => {
-          const text = formatTurnActivityWorkingMessage({
+      widgetHandle = mountPulsingWidget({
+        ctx,
+        key: TURN_ACTIVITY_WIDGET_KEY,
+        hostTui,
+        pulseIntervalMs,
+        plainIntervalMs: 1000,
+        isCurrent: isCurrentToken,
+        buildSpans: (frameIndex) =>
+          buildTurnActivitySpans({
+            frameIndex,
             phase,
             toolName,
             silentSinceMs,
             elapsedAfterMs,
-          });
-          try {
-            ctx.ui.setWidget(TURN_ACTIVITY_WIDGET_KEY, [`◉ ${text}`], {
-              placement: "aboveEditor",
-            });
-          } catch {}
-        };
-        renderPlain();
-        pulseTimer = setInterval(() => {
-          if (stopped || !visible) return;
-          renderPlain();
-        }, 1000);
-        pulseTimer.unref?.();
+          }),
+        buildPlainLines: () => [
+          `◉ ${formatTurnActivityWorkingMessage({
+            phase,
+            toolName,
+            silentSinceMs,
+            elapsedAfterMs,
+          })}`,
+        ],
+      });
+      if (!widgetHandle) {
+        visible = false;
       }
     }
   };
@@ -270,9 +326,10 @@ export function startTurnActivityMonitor(
       if (meta?.immediate) {
         clearTimeout(delayTimer);
         delayTimer = null;
-        if (visible && canSetWorking) {
-          syncWorkingMessage();
-        } else if (!visible) {
+        if (visible) {
+          if (canSetWorking) syncWorkingMessage();
+          else widgetHandle?.refresh();
+        } else {
           show();
         }
         return;

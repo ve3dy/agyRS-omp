@@ -28,7 +28,9 @@ export {
   loadConfiguredAccountsSync,
   normalizeCachedModel,
   PROVIDER_ID,
+  readConfigSync,
   resolveSidecarBinary,
+  resolveStateDir,
   RustBridgeClient,
 } from "./bridge.js";
 export {
@@ -36,20 +38,20 @@ export {
   formatElapsedDuration,
   formatTurnActivityWorkingMessage,
   IMAGE_PULSE_FRAMES,
+  mountPulsingWidget,
   startTurnActivityMonitor,
-  TURN_ACTIVITY_CONNECTING_DELAY_MS,
   TURN_ACTIVITY_ELAPSED_AFTER_MS,
   TURN_ACTIVITY_SHOW_DELAY_MS,
   TURN_ACTIVITY_WIDGET_KEY,
 } from "./activity.js";
+export { handleAgyrsModeCommand, registerAgyrsCommand } from "./commands.js";
 export {
-  getAgyrsArgumentCompletions,
   handleAgyrsAccountCommand,
   handleAgyrsLoginCommand,
   handleAgyrsLogoutCommand,
-  handleAgyrsModeCommand,
   suggestNextAccountName,
-} from "./commands.js";
+} from "./commands-account.js";
+export { getAgyrsArgumentCompletions } from "./commands-completions.js";
 export {
   buildPulsingStatusSpans,
   collectInlineImageSpecs,
@@ -58,6 +60,7 @@ export {
   handleAgyrsImageCommand,
   IMAGE_LOADING_WIDGET_KEY,
   IMAGE_MESSAGE_TYPE,
+  inspectImageHeader,
   readImageDimensions,
   renderNanoBananaImageNode,
   sniffImageMimeFromBytes,

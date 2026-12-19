@@ -67,6 +67,12 @@ struct PluginManifest {
     files: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PackageJsonManifest {
+    #[serde(default)]
+    files: Vec<String>,
+}
+
 pub fn platform_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("agyrs-omp-darwin-arm64"),
@@ -349,12 +355,37 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             download_verified_asset(&client, &bin_asset, checksums.as_ref(), &bin_asset.name)
                 .await?;
 
-        // Download and verify all plugin JS modules BEFORE replacing the binary so a failed
-        // download, invalid manifest, or checksum mismatch never leaves binary and JS out of sync.
-        let mut pending_plugin_files: Vec<(String, PathBuf, Bytes)> = Vec::new();
+        // Download and verify all plugin JS modules and package.json BEFORE committing anything
+        // to disk so a failed download, invalid manifest, or checksum mismatch never leaves
+        // binary and JS out of sync.
+        let mut pending_plugin_files: Vec<(String, Bytes)> = Vec::new();
         let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
+        let installed_plugin_dir = detect_installed_plugin_dir(&current_exe);
 
-        if let Some(plugin_dir) = detect_installed_plugin_dir(&current_exe) {
+        if let Some(plugin_dir) = installed_plugin_dir.as_deref() {
+            let pkg_asset_bytes = if let Some(pkg_asset) =
+                check.assets.iter().find(|a| a.name == "package.json")
+            {
+                let bytes = download_verified_asset(
+                    &client,
+                    pkg_asset,
+                    checksums.as_ref(),
+                    "updated package.json",
+                )
+                .await?;
+                if detect_git_repo_root().is_none()
+                    && let Some(install_root) = plugin_dir.parent()
+                {
+                    let pkg_path = install_root.join("package.json");
+                    if pkg_path.is_file() {
+                        pending_package_json = Some((pkg_path, bytes.clone()));
+                    }
+                }
+                Some(bytes)
+            } else {
+                None
+            };
+
             let manifest_files = if let Some(manifest_asset) = check
                 .assets
                 .iter()
@@ -370,6 +401,10 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
                 let manifest_str = std::str::from_utf8(&manifest_bytes)
                     .context("plugin-manifest.json is not valid UTF-8")?;
                 Some(parse_plugin_manifest(manifest_str)?)
+            } else if let Some(pkg_bytes) = pkg_asset_bytes.as_deref() {
+                let pkg_str = std::str::from_utf8(pkg_bytes)
+                    .context("package.json is not valid UTF-8")?;
+                parse_package_json_plugin_files(pkg_str)?
             } else {
                 None
             };
@@ -383,40 +418,19 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
                     &format!("updated plugin/{dest_name}"),
                 )
                 .await?;
-                let dest_path = plugin_dir.join(&dest_name);
-                pending_plugin_files.push((dest_name, dest_path, bytes));
-            }
-
-            // Keep standalone install's package.json in sync when shipped in the release.
-            if detect_git_repo_root().is_none()
-                && let Some(pkg_asset) = check.assets.iter().find(|a| a.name == "package.json")
-                && let Some(install_root) = plugin_dir.parent()
-            {
-                let pkg_path = install_root.join("package.json");
-                if pkg_path.is_file() {
-                    let pkg_bytes = download_verified_asset(
-                        &client,
-                        pkg_asset,
-                        checksums.as_ref(),
-                        "updated package.json",
-                    )
-                    .await?;
-                    pending_package_json = Some((pkg_path, pkg_bytes));
-                }
+                pending_plugin_files.push((dest_name, bytes));
             }
         }
 
-        // Write helper modules before `index.js` so relative ESM imports resolve even if interrupted.
-        pending_plugin_files
-            .sort_by(|a, b| (a.0 == "index.js", &a.0).cmp(&(b.0 == "index.js", &b.0)));
+        let plugin_update = installed_plugin_dir
+            .as_deref()
+            .filter(|_| !pending_plugin_files.is_empty())
+            .map(|dir| (dir, pending_plugin_files.as_slice()));
+        let pkg_update = pending_package_json
+            .as_ref()
+            .map(|(path, bytes)| (path.as_path(), bytes.as_ref()));
 
-        replace_executable_atomic(&current_exe, &bin_bytes)?;
-        for (_, dest_path, bytes) in pending_plugin_files {
-            write_file_atomic(&dest_path, &bytes)?;
-        }
-        if let Some((pkg_path, pkg_bytes)) = pending_package_json {
-            write_file_atomic(&pkg_path, &pkg_bytes)?;
-        }
+        commit_staged_update(&current_exe, &bin_bytes, plugin_update, pkg_update)?;
 
         return Ok(UpdateApplyResult {
             updated: true,
@@ -474,44 +488,230 @@ async fn download_verified_asset(
     Ok(bytes)
 }
 
-fn replace_executable_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = dest
+fn stage_plugin_directory(plugin_dir: &Path, files: &[(String, Bytes)]) -> Result<PathBuf> {
+    let parent = plugin_dir
+        .parent()
+        .context("plugin directory has no parent directory")?;
+    let stage_dir = parent.join(format!(
+        ".plugin-stage-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&stage_dir).with_context(|| {
+        format!(
+            "failed to create staged plugin directory {}",
+            stage_dir.display()
+        )
+    })?;
+
+    let write_res: Result<()> = (|| {
+        // Preserve any local test files (e.g., `index.test.js`) when updating a checkout layout,
+        // while letting removed/renamed production `.js` modules disappear cleanly on swap.
+        if let Ok(entries) = std::fs::read_dir(plugin_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.ends_with(".test.js") && entry.path().is_file() {
+                    std::fs::copy(entry.path(), stage_dir.join(&name)).with_context(|| {
+                        format!("failed to preserve test file {}", entry.path().display())
+                    })?;
+                }
+            }
+        }
+        for (name, bytes) in files {
+            let valid = validate_plugin_filename(name)?;
+            std::fs::write(stage_dir.join(valid), bytes).with_context(|| {
+                format!("failed to stage plugin/{valid} in {}", stage_dir.display())
+            })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    Ok(stage_dir)
+}
+
+fn rollback_plugin_swap(plugin_dir: &Path, backup_dir: &Path) {
+    if backup_dir.exists() {
+        let _ = std::fs::remove_dir_all(plugin_dir);
+        let _ = std::fs::rename(backup_dir, plugin_dir);
+    }
+}
+
+/// Commit the executable, `plugin/` directory, and optional `package.json` using sibling staging
+/// and rollback on failure so binary and ESM plugin modules never end up half-updated, and
+/// obsolete plugin modules are removed automatically.
+fn commit_staged_update(
+    current_exe: &Path,
+    bin_bytes: &[u8],
+    plugin_update: Option<(&Path, &[(String, Bytes)])>,
+    package_json_update: Option<(&Path, &[u8])>,
+) -> Result<()> {
+    let exe_parent = current_exe
         .parent()
         .context("current executable has no parent directory")?;
-    let tmp_path = parent.join(format!(".agyrs-omp-update-{}.tmp", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp_path, bytes)
-        .with_context(|| format!("failed to write update temp file {}", tmp_path.display()))?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let exe_stage = exe_parent.join(format!(".agyrs-omp-update-{token}.tmp"));
+    std::fs::write(&exe_stage, bin_bytes)
+        .with_context(|| format!("failed to write update temp file {}", exe_stage.display()))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-    }
-
-    #[cfg(windows)]
-    {
-        let backup = dest.with_extension("exe.old");
-        let _ = std::fs::remove_file(&backup);
-        if dest.exists() {
-            std::fs::rename(dest, &backup)
-                .context("failed to move running Windows executable aside")?;
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, dest) {
-            let _ = std::fs::rename(&backup, dest);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err).context("failed to move new binary into place");
+        if let Err(err) =
+            std::fs::set_permissions(&exe_stage, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&exe_stage);
+            return Err(err).context("failed to set executable permissions on staged binary");
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = std::fs::rename(&tmp_path, dest) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| format!("failed to replace {}", dest.display()));
+    let staged_plugin = match plugin_update {
+        Some((plugin_dir, files)) if !files.is_empty() => {
+            match stage_plugin_directory(plugin_dir, files) {
+                Ok(stage_dir) => Some((plugin_dir, stage_dir)),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&exe_stage);
+                    return Err(err);
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let original_pkg_bytes = match package_json_update {
+        Some((pkg_path, _)) if pkg_path.is_file() => match std::fs::read(pkg_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                let _ = std::fs::remove_file(&exe_stage);
+                if let Some((_, ref stage_dir)) = staged_plugin {
+                    let _ = std::fs::remove_dir_all(stage_dir);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to read existing {}", pkg_path.display())
+                });
+            }
+        },
+        _ => None,
+    };
+
+    // Step 1: Swap `plugin/` atomically via sibling backup so all ESM modules update together
+    // and removed helper files do not linger as orphans.
+    let mut plugin_backup: Option<(&Path, PathBuf)> = None;
+    if let Some((plugin_dir, stage_dir)) = staged_plugin {
+        let backup_dir = plugin_dir
+            .parent()
+            .context("plugin directory has no parent directory")?
+            .join(format!(".plugin-backup-{token}"));
+        let had_existing = plugin_dir.exists();
+        if had_existing && let Err(err) = std::fs::rename(plugin_dir, &backup_dir) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = std::fs::remove_file(&exe_stage);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to move existing plugin dir {} aside",
+                    plugin_dir.display()
+                )
+            });
+        }
+        if let Err(err) = std::fs::rename(&stage_dir, plugin_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, plugin_dir);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = std::fs::remove_file(&exe_stage);
+            return Err(err).with_context(|| {
+                format!("failed to move staged plugin dir into {}", plugin_dir.display())
+            });
+        }
+        if had_existing {
+            plugin_backup = Some((plugin_dir, backup_dir));
         }
     }
 
-    Ok(())
+    // Step 2: Atomically replace `package.json` if requested.
+    let mut pkg_committed: Option<&Path> = None;
+    if let Some((pkg_path, pkg_bytes)) = package_json_update {
+        if let Err(err) = write_file_atomic(pkg_path, pkg_bytes) {
+            if let Some((plugin_dir, ref backup_dir)) = plugin_backup {
+                rollback_plugin_swap(plugin_dir, backup_dir);
+            }
+            let _ = std::fs::remove_file(&exe_stage);
+            return Err(err)
+                .with_context(|| format!("failed to replace {}", pkg_path.display()));
+        }
+        pkg_committed = Some(pkg_path);
+    }
+
+    // Step 3: Replace the executable, rolling back `package.json` and `plugin/` on any error.
+    let exe_swap_res: Result<Option<PathBuf>> = (|| {
+        #[cfg(windows)]
+        {
+            let backup = current_exe.with_extension("exe.old");
+            let _ = std::fs::remove_file(&backup);
+            let had_exe = current_exe.exists();
+            if had_exe {
+                std::fs::rename(current_exe, &backup)
+                    .context("failed to move running Windows executable aside")?;
+            }
+            if let Err(err) = std::fs::rename(&exe_stage, current_exe) {
+                if had_exe {
+                    let _ = std::fs::rename(&backup, current_exe);
+                }
+                let _ = std::fs::remove_file(&exe_stage);
+                return Err(err).context("failed to move new binary into place");
+            }
+            Ok(None)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let backup = exe_parent.join(format!(".agyrs-omp-backup-{token}"));
+            let had_exe = current_exe.exists();
+            if had_exe {
+                std::fs::rename(current_exe, &backup)
+                    .with_context(|| format!("failed to back up {}", current_exe.display()))?;
+            }
+            if let Err(err) = std::fs::rename(&exe_stage, current_exe) {
+                if had_exe {
+                    let _ = std::fs::rename(&backup, current_exe);
+                }
+                let _ = std::fs::remove_file(&exe_stage);
+                return Err(err)
+                    .with_context(|| format!("failed to replace {}", current_exe.display()));
+            }
+            Ok(had_exe.then_some(backup))
+        }
+    })();
+
+    match exe_swap_res {
+        Ok(exe_backup) => {
+            if let Some((_, backup_dir)) = plugin_backup {
+                let _ = std::fs::remove_dir_all(&backup_dir);
+            }
+            if let Some(backup_file) = exe_backup {
+                let _ = std::fs::remove_file(&backup_file);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(pkg_path) = pkg_committed {
+                if let Some(orig) = original_pkg_bytes.as_deref() {
+                    let _ = write_file_atomic(pkg_path, orig);
+                } else {
+                    let _ = std::fs::remove_file(pkg_path);
+                }
+            }
+            if let Some((plugin_dir, ref backup_dir)) = plugin_backup {
+                rollback_plugin_swap(plugin_dir, backup_dir);
+            }
+            let _ = std::fs::remove_file(&exe_stage);
+            Err(err)
+        }
+    }
 }
 
 pub fn validate_plugin_filename(name: &str) -> Result<&str> {
@@ -547,6 +747,33 @@ pub fn parse_plugin_manifest(raw: &str) -> Result<Vec<String>> {
         anyhow::bail!("plugin-manifest.json must include 'index.js'");
     }
     Ok(out)
+}
+
+/// Extract the plugin module list from `package.json`'s `"files"` field (`"plugin/<name>.js"`).
+/// Returns `Ok(None)` if `package.json` has no `plugin/*.js` entries (legacy format).
+pub fn parse_package_json_plugin_files(raw: &str) -> Result<Option<Vec<String>>> {
+    let pkg: PackageJsonManifest =
+        serde_json::from_str(raw).context("failed to parse package.json")?;
+    let mut out = Vec::new();
+    for entry in pkg.files {
+        let trimmed = entry.trim().trim_start_matches("./");
+        if let Some(name) = trimmed.strip_prefix("plugin/")
+            && name.ends_with(".js")
+            && !name.ends_with(".test.js")
+        {
+            let valid = validate_plugin_filename(name)?;
+            if !out.iter().any(|existing| existing == valid) {
+                out.push(valid.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    if !out.iter().any(|f| f == "index.js") {
+        anyhow::bail!("package.json plugin files list must include 'plugin/index.js'");
+    }
+    Ok(Some(out))
 }
 
 pub fn plan_plugin_assets(
@@ -860,6 +1087,118 @@ mod tests {
         std::fs::create_dir_all(&cargo_plugin).unwrap();
         std::fs::write(cargo_plugin.join("index.js"), "// ok").unwrap();
         assert_eq!(detect_installed_plugin_dir(&cargo_bin), Some(cargo_plugin));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_package_json_plugin_files_extracts_and_deduplicates() {
+        let raw = r#"{
+            "name": "agyrs-omp",
+            "files": [
+                "plugin/index.js",
+                "./plugin/bridge.js",
+                "plugin/index.js",
+                "plugin/index.test.js",
+                "README.md"
+            ]
+        }"#;
+        let files = parse_package_json_plugin_files(raw).unwrap().unwrap();
+        assert_eq!(files, vec!["index.js", "bridge.js"]);
+
+        assert!(
+            parse_package_json_plugin_files(r#"{"files":["README.md"]}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_package_json_plugin_files(r#"{"files":["plugin/bridge.js"]}"#).is_err());
+        assert!(
+            parse_package_json_plugin_files(r#"{"files":["plugin/index.js","plugin/../evil.js"]}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn commit_staged_update_swaps_atomically_and_removes_orphans() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-commit-ok-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bin_dir = tmp.join("bin");
+        let plugin_dir = tmp.join("plugin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let exe_path = bin_dir.join("agyrs-omp");
+        let pkg_path = tmp.join("package.json");
+        std::fs::write(&exe_path, b"old-bin").unwrap();
+        std::fs::write(plugin_dir.join("index.js"), b"old-index").unwrap();
+        std::fs::write(plugin_dir.join("stale_orphan.js"), b"should-be-removed").unwrap();
+        std::fs::write(plugin_dir.join("index.test.js"), b"keep-test").unwrap();
+        std::fs::write(&pkg_path, b"{\"version\":\"0.1.0\"}").unwrap();
+
+        let new_files = vec![
+            ("index.js".to_string(), Bytes::from_static(b"new-index")),
+            ("bridge.js".to_string(), Bytes::from_static(b"new-bridge")),
+        ];
+        commit_staged_update(
+            &exe_path,
+            b"new-bin",
+            Some((&plugin_dir, &new_files)),
+            Some((&pkg_path, b"{\"version\":\"0.2.0\"}")),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"new-bin");
+        assert_eq!(std::fs::read(plugin_dir.join("index.js")).unwrap(), b"new-index");
+        assert_eq!(std::fs::read(plugin_dir.join("bridge.js")).unwrap(), b"new-bridge");
+        assert!(!plugin_dir.join("stale_orphan.js").exists());
+        assert_eq!(
+            std::fs::read(plugin_dir.join("index.test.js")).unwrap(),
+            b"keep-test"
+        );
+        assert_eq!(
+            std::fs::read(&pkg_path).unwrap(),
+            b"{\"version\":\"0.2.0\"}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commit_staged_update_rolls_back_plugin_and_pkg_when_exe_swap_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-commit-rb-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bin_dir = tmp.join("bin");
+        let plugin_dir = tmp.join("plugin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        // Make `current_exe` a non-empty directory inside a read-only / invalid target:
+        // rename(dir -> backup) succeeds, then we pass a `pkg_path` whose target is an existing
+        // directory so Step 2 (`write_file_atomic`) fails and triggers Step 1 rollback.
+        let exe_path = bin_dir.join("agyrs-omp");
+        let bad_pkg_dir = tmp.join("package.json");
+        std::fs::write(&exe_path, b"old-bin").unwrap();
+        std::fs::create_dir_all(&bad_pkg_dir).unwrap();
+        std::fs::write(plugin_dir.join("index.js"), b"old-index").unwrap();
+        std::fs::write(plugin_dir.join("legacy.js"), b"old-legacy").unwrap();
+
+        let new_files = vec![("index.js".to_string(), Bytes::from_static(b"new-index"))];
+        let res = commit_staged_update(
+            &exe_path,
+            b"new-bin",
+            Some((&plugin_dir, &new_files)),
+            Some((&bad_pkg_dir, b"{\"version\":\"0.2.0\"}")),
+        );
+        assert!(res.is_err());
+
+        // Original binary and original plugin directory must both be intact.
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"old-bin");
+        assert_eq!(std::fs::read(plugin_dir.join("index.js")).unwrap(), b"old-index");
+        assert_eq!(std::fs::read(plugin_dir.join("legacy.js")).unwrap(), b"old-legacy");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -118,16 +118,17 @@ verify_sha256() {
   fi
 }
 
-verify_if_listed() {
+verify_listed() {
   local sums_file="$1"
   local file="$2"
   local name="$3"
   [[ -f "$sums_file" ]] || return 0
   local expected
-  expected="$(awk -v f="$name" '$2 == f || $2 == "*"f {print $1; exit}' "$sums_file")"
-  if [[ -n "$expected" ]]; then
-    verify_sha256 "$file" "$expected"
+  expected="$(awk -v f="$name" '{ n=$2; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n == f) { print $1; exit } }' "$sums_file")"
+  if [[ -z "$expected" ]]; then
+    die "SHA256SUMS.txt is missing a checksum entry for ${name}"
   fi
+  verify_sha256 "$file" "$expected"
 }
 
 install_from_source() {
@@ -149,13 +150,17 @@ install_from_source() {
 
 validate_plugin_filename() {
   local fname="$1"
-  if [[ -z "$fname" || "$fname" == *".."* ]]; then
+  if [[ -z "$fname" || "$fname" == .* || "$fname" == *".."* || "$fname" == *.test.js ]]; then
     return 1
   fi
   if [[ "$fname" =~ ^[a-zA-Z0-9._-]+\.js$ ]]; then
     return 0
   fi
   return 1
+}
+
+dedup_lines() {
+  awk 'NF && !seen[$0]++'
 }
 
 install_from_release() {
@@ -195,58 +200,105 @@ install_from_release() {
 
   if [[ -n "$sums_url" ]]; then
     curl -fsSL "$sums_url" -o "$tmpdir/SHA256SUMS.txt"
-    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset" "$asset"
+    verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset" "$asset"
+  fi
+
+  if [[ -n "$pkg_url" ]]; then
+    curl -fsSL "$pkg_url" -o "$tmpdir/package.json"
+    verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/package.json" "package.json"
+  else
+    [[ -n "$tag" ]] || die "Release metadata is missing tag_name and package.json asset."
+    curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/package.json" -o "$tmpdir/package.json"
   fi
 
   local manifest_files=""
+  local has_manifest=0
   if [[ -n "$manifest_url" ]]; then
+    has_manifest=1
     curl -fsSL "$manifest_url" -o "$tmpdir/plugin-manifest.json"
-    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/plugin-manifest.json" "plugin-manifest.json"
+    verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/plugin-manifest.json" "plugin-manifest.json"
     local files_section
     files_section="$(tr -d '\r\n' < "$tmpdir/plugin-manifest.json" | sed -n 's/.*"files"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p')"
     if [[ -n "$files_section" ]]; then
-      manifest_files="$(printf '%s' "$files_section" | grep -oE '"[^"]*"' | tr -d '"' || true)"
+      manifest_files="$(printf '%s' "$files_section" | grep -oE '"[^"]*"' | tr -d '"' | dedup_lines || true)"
+    fi
+    [[ -n "$manifest_files" ]] || die "plugin-manifest.json is malformed or lists no plugin files."
+  else
+    # Derive plugin module list from package.json `"files"` (`plugin/*.js`) when no manifest asset exists.
+    local pkg_files_section
+    pkg_files_section="$(tr -d '\r\n' < "$tmpdir/package.json" | sed -n 's/.*"files"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p')"
+    if [[ -n "$pkg_files_section" ]]; then
+      manifest_files="$(printf '%s' "$pkg_files_section" | grep -oE '"(\./)?plugin/[^"]+\.js"' | tr -d '"' | sed 's|^\./||; s|^plugin/||' | grep -v '\.test\.js$' | dedup_lines || true)"
+    fi
+    if [[ -z "$manifest_files" ]]; then
+      manifest_files="index.js"
     fi
   fi
-  if [[ -z "$manifest_files" ]]; then
-    manifest_files="index.js"
-  fi
 
+  local has_index=0
   local plugin_file asset_name escaped_asset file_url
   while IFS= read -r plugin_file; do
     [[ -z "$plugin_file" ]] && continue
     validate_plugin_filename "$plugin_file" || die "Invalid plugin filename in manifest: $plugin_file"
+    if [[ "$plugin_file" == "index.js" ]]; then
+      has_index=1
+    fi
     asset_name="plugin-${plugin_file}"
     escaped_asset="$(printf '%s' "$asset_name" | sed 's/\./\\./g')"
     file_url="$(printf '%s' "$release_json" | grep -oE "https://[^\"]*/${escaped_asset}\"" | tr -d '"' | head -n1 || true)"
     if [[ -n "$file_url" ]]; then
       curl -fsSL "$file_url" -o "$tmpdir/$asset_name"
-      verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset_name" "$asset_name"
+      verify_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/$asset_name" "$asset_name"
+    elif [[ "$has_manifest" -eq 1 ]]; then
+      die "Release ${tag:-unknown} is missing required plugin asset ${asset_name} listed in plugin-manifest.json"
     else
-      curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag:-main}/plugin/${plugin_file}" -o "$tmpdir/$asset_name"
+      [[ -n "$tag" ]] || die "Release metadata is missing tag_name and plugin asset ${asset_name}."
+      curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/plugin/${plugin_file}" -o "$tmpdir/$asset_name"
     fi
   done <<EOF
 $manifest_files
 EOF
 
-  if [[ -n "$pkg_url" ]]; then
-    curl -fsSL "$pkg_url" -o "$tmpdir/package.json"
-    verify_if_listed "$tmpdir/SHA256SUMS.txt" "$tmpdir/package.json" "package.json"
-  else
-    curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag:-main}/package.json" -o "$tmpdir/package.json"
-  fi
+  [[ "$has_index" -eq 1 ]] || die "Plugin manifest must include index.js."
 
-  mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/plugin"
-  mv "$tmpdir/$asset" "$INSTALL_DIR/bin/agyrs-omp"
-  chmod +x "$INSTALL_DIR/bin/agyrs-omp"
+  mkdir -p "$INSTALL_DIR/bin"
+  local stage_plugin="$INSTALL_DIR/.plugin-stage-$$"
+  local backup_plugin="$INSTALL_DIR/.plugin-backup-$$"
+  local stage_bin="$INSTALL_DIR/bin/.agyrs-omp-stage-$$"
+  local stage_pkg="$INSTALL_DIR/.package.json-stage-$$"
+  rm -rf "$stage_plugin" "$backup_plugin" "$stage_bin" "$stage_pkg"
+  mkdir -p "$stage_plugin"
+
+  cp "$tmpdir/$asset" "$stage_bin"
+  chmod +x "$stage_bin"
+  cp "$tmpdir/package.json" "$stage_pkg"
   while IFS= read -r plugin_file; do
     [[ -z "$plugin_file" ]] && continue
-    mv "$tmpdir/plugin-${plugin_file}" "$INSTALL_DIR/plugin/${plugin_file}"
+    cp "$tmpdir/plugin-${plugin_file}" "$stage_plugin/${plugin_file}"
   done <<EOF
 $manifest_files
 EOF
-  mv "$tmpdir/package.json" "$INSTALL_DIR/package.json"
-  rm -rf "$tmpdir"
+
+  local had_plugin=0
+  if [[ -d "$INSTALL_DIR/plugin" ]]; then
+    had_plugin=1
+    mv "$INSTALL_DIR/plugin" "$backup_plugin"
+  fi
+  if ! mv "$stage_plugin" "$INSTALL_DIR/plugin"; then
+    if [[ "$had_plugin" -eq 1 ]]; then
+      mv "$backup_plugin" "$INSTALL_DIR/plugin" 2>/dev/null || true
+    fi
+    rm -rf "$stage_plugin" "$stage_bin" "$stage_pkg"
+    die "Failed to move staged plugin directory into place."
+  fi
+  if ! mv "$stage_pkg" "$INSTALL_DIR/package.json" || ! mv "$stage_bin" "$INSTALL_DIR/bin/agyrs-omp"; then
+    rm -rf "$INSTALL_DIR/plugin" "$stage_bin" "$stage_pkg"
+    if [[ "$had_plugin" -eq 1 ]]; then
+      mv "$backup_plugin" "$INSTALL_DIR/plugin" 2>/dev/null || true
+    fi
+    die "Failed to commit updated binary or package.json."
+  fi
+  rm -rf "$backup_plugin" "$tmpdir"
   TMP_CLEANUP_DIR=""
   BIN_PATH="$INSTALL_DIR/bin/agyrs-omp"
   return 0

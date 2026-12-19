@@ -1,5 +1,5 @@
 use crate::config::{PluginConfig, state_dir};
-use crate::fs_util::{create_private_dir_all, remove_dir_all_resilient};
+use crate::fs_util::{WINDOWS_RESERVED_NAMES, create_private_dir_all, remove_dir_all_resilient};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -62,11 +62,6 @@ impl AccountProfile {
     }
 }
 
-const WINDOWS_RESERVED_ACCOUNT_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 /// Validate and normalize an account profile ID (`[a-z0-9][a-z0-9._-]{0,31}`, no `..`, trailing `.`,
 /// or Windows reserved device names).
 pub fn validate_account_id(raw: &str) -> Result<String> {
@@ -93,7 +88,7 @@ pub fn validate_account_id(raw: &str) -> Result<String> {
         );
     }
     let stem = id.split('.').next().unwrap_or(&id);
-    if WINDOWS_RESERVED_ACCOUNT_NAMES.contains(&stem) {
+    if WINDOWS_RESERVED_NAMES.contains(&stem) {
         bail!("Invalid account name '{id}': reserved device name");
     }
     Ok(id)
@@ -684,6 +679,32 @@ impl AccountHealthTracker {
             .min_by_key(|a| self.cooldown_remaining_secs(&a.id, now))
             .map(|a| a.id.clone())
     }
+
+    pub fn record_failure_and_pick_next(
+        &mut self,
+        failure: AccountFailure<'_>,
+        accounts: &[AccountProfile],
+        tried: &HashSet<String>,
+        now: Instant,
+    ) -> (u64, Option<String>) {
+        let cooldown_secs = self.record_failure(
+            failure.account_id,
+            failure.reason,
+            failure.err_msg,
+            failure.default_cooldown_secs,
+            now,
+        );
+        let next = self.pick_next_candidate(accounts, failure.account_id, tried, now);
+        (cooldown_secs, next)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AccountFailure<'a> {
+    pub account_id: &'a str,
+    pub reason: FailoverReason,
+    pub err_msg: &'a str,
+    pub default_cooldown_secs: u64,
 }
 
 fn truncate_error(s: &str, max_chars: usize) -> String {

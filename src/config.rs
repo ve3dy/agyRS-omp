@@ -1,14 +1,10 @@
 use crate::accounts::{
-    AccountProfile, DEFAULT_ACCOUNT_ID, DEFAULT_FAILOVER_COOLDOWN_SECS, account_home_dir,
-    account_root_dir, validate_account_id,
+    AccountProfile, DEFAULT_ACCOUNT_ID, DEFAULT_FAILOVER_COOLDOWN_SECS, validate_account_id,
 };
-use crate::fs_util::{
-    ConfigFileLock, copy_private_file, create_private_dir_all, purge_token_files_in_dir,
-    write_private_file_atomic,
-};
+use crate::fs_util::{ConfigFileLock, WINDOWS_RESERVED_NAMES, write_private_file_atomic};
+pub use crate::fs_util::state_dir;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -139,16 +135,6 @@ impl Default for PluginConfig {
     }
 }
 
-pub fn state_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR")
-        && !override_dir.trim().is_empty()
-    {
-        return PathBuf::from(override_dir);
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".omp").join("agent").join("agyrs-omp")
-}
-
 pub fn config_path() -> PathBuf {
     state_dir().join("config.json")
 }
@@ -160,17 +146,6 @@ pub fn models_cache_path() -> PathBuf {
 pub fn update_check_path() -> PathBuf {
     state_dir().join("update-check.json")
 }
-
-pub(crate) const ISOLATED_TOKEN_FILES: &[&str] = &[
-    "antigravity-oauth-token-unified",
-    "antigravity-oauth-token-unified-session",
-    "cache/onboarding.json",
-];
-
-const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
 
 /// Validate an `--app_data_dir` directory name as a single safe path component (no separators,
 /// traversal, control chars, or Windows reserved device names).
@@ -217,217 +192,6 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Prepare an isolated `--gemini-dir` under `state_dir()` (or under `accounts/<id>/` for isolated
-/// accounts) so `agy acp` does not load unrelated user Antigravity MCP servers/skills/rules and
-/// installs our compiled Rust `PreToolUse` guard hook for 100% tool-exclusivity enforcement.
-///
-/// For isolated accounts (`isolated_home == true`), also links `<gemini_dir>/<app_data_dir>` to
-/// `../home/.gemini/<app_data_dir>` so `agy acp` shares the exact file-based OAuth token written
-/// by `agy login` (and read by `agy login --status` / `agy usage` / `agy logout`).
-pub fn ensure_isolated_gemini_dir_for_account(
-    profile: GuardProfile,
-    account: &AccountProfile,
-    app_data_dir: Option<&str>,
-) -> Result<PathBuf> {
-    let subdir = match profile {
-        GuardProfile::Bridged => "agy-gemini-bridged",
-        GuardProfile::NativeAcp => "agy-gemini-native",
-        GuardProfile::ImageRunner => "agy-gemini-image",
-    };
-    let root = if account.isolated_home {
-        account_root_dir(&account.id).join(subdir)
-    } else {
-        state_dir().join(subdir)
-    };
-    let config_dir = root.join("config");
-    create_private_dir_all(&root)?;
-    create_private_dir_all(&config_dir)
-        .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
-
-    if account.isolated_home {
-        let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
-        link_isolated_app_data_dir(&root, &account.id, &app_dir_name)?;
-    }
-
-    let hooks_path = config_dir.join("hooks.json");
-    match profile {
-        GuardProfile::NativeAcp => {
-            if hooks_path.exists() {
-                let _ = std::fs::remove_file(&hooks_path);
-            }
-        }
-        GuardProfile::Bridged | GuardProfile::ImageRunner => {
-            let exe =
-                std::env::current_exe().context("failed to resolve agyrs-omp executable path")?;
-            let exe_str = {
-                let raw = exe.to_string_lossy();
-                if let Some(stripped) = raw.strip_suffix(" (deleted)")
-                    && Path::new(stripped).exists()
-                {
-                    stripped.to_string()
-                } else {
-                    raw.into_owned()
-                }
-            };
-            let mode_arg = match profile {
-                GuardProfile::Bridged => "bridged",
-                GuardProfile::ImageRunner => "image",
-                GuardProfile::NativeAcp => unreachable!(),
-            };
-            let quoted_exe = quote_hook_command_path(&exe_str);
-            let cmd = format!("{quoted_exe} hook-guard --mode {mode_arg}");
-            let hooks_doc = json!({
-                "agyrs-omp-tool-guard": {
-                    "PreToolUse": [
-                        {
-                            "matcher": "*",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": cmd,
-                                    "timeout": 5
-                                }
-                            ]
-                        }
-                    ]
-                }
-            });
-            let body = serde_json::to_string_pretty(&hooks_doc)?;
-            let needs_write = std::fs::read_to_string(&hooks_path)
-                .map(|existing| existing != body)
-                .unwrap_or(true);
-            if needs_write {
-                write_private_file_atomic(&hooks_path, body.as_bytes()).with_context(|| {
-                    format!("failed to write PreToolUse hooks at {}", hooks_path.display())
-                })?;
-            }
-        }
-    }
-
-    Ok(root)
-}
-
-/// Synchronize OAuth token files from `home_app_data` into `profile_app_data` (used on non-Unix
-/// targets where symlinks may require elevated privileges). Crucially mirrors deletions: when a
-/// token file is absent from `home_app_data` (e.g. after logout), any stale copy in
-/// `profile_app_data` is deleted so logged-out credentials can never survive or resurrect.
-#[cfg(any(not(unix), test))]
-pub fn sync_isolated_token_files(home_app_data: &Path, profile_app_data: &Path) -> Result<()> {
-    create_private_dir_all(profile_app_data)?;
-    for rel_file in ISOLATED_TOKEN_FILES {
-        let src = home_app_data.join(rel_file);
-        let dst = profile_app_data.join(rel_file);
-        if src.is_file() {
-            copy_private_file(&src, &dst)?;
-        } else if dst.exists() || dst.symlink_metadata().is_ok() {
-            let _ = crate::fs_util::remove_file_resilient(&dst);
-        }
-    }
-    Ok(())
-}
-
-/// Purge all OAuth token/session files for an isolated account across its `home` directory AND all
-/// profile `--gemini-dir` directories (`bridged`, `native`, `image`), ensuring logout/removal never
-/// leaves stale credential copies behind on any platform (especially Windows).
-pub fn purge_isolated_account_tokens(account_id: &str, app_data_dir: Option<&str>) -> Result<()> {
-    let norm = validate_account_id(account_id)?;
-    let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
-    let mut dirs_to_clean = vec![
-        account_home_dir(&norm).join(".gemini").join(&app_dir_name),
-        account_root_dir(&norm)
-            .join("agy-gemini-bridged")
-            .join(&app_dir_name),
-        account_root_dir(&norm)
-            .join("agy-gemini-native")
-            .join(&app_dir_name),
-        account_root_dir(&norm)
-            .join("agy-gemini-image")
-            .join(&app_dir_name),
-    ];
-    dirs_to_clean.dedup();
-
-    for dir in dirs_to_clean {
-        purge_token_files_in_dir(&dir, false)?;
-    }
-    Ok(())
-}
-
-fn link_isolated_app_data_dir(
-    gemini_dir: &Path,
-    account_id: &str,
-    app_dir_name: &str,
-) -> Result<()> {
-    let app_dir_name = validate_app_data_dir_name(app_dir_name)?;
-    let account_home = account_home_dir(account_id);
-    create_private_dir_all(&account_home)?;
-    let home_app_data = account_home.join(".gemini").join(&app_dir_name);
-    create_private_dir_all(&home_app_data).with_context(|| {
-        format!(
-            "failed to create isolated home app data dir {}",
-            home_app_data.display()
-        )
-    })?;
-    let profile_app_data = gemini_dir.join(&app_dir_name);
-
-    #[cfg(unix)]
-    {
-        let rel_target = PathBuf::from("..")
-            .join("home")
-            .join(".gemini")
-            .join(&app_dir_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&profile_app_data) {
-            if meta.file_type().is_symlink() {
-                if std::fs::read_link(&profile_app_data).ok().as_deref()
-                    == Some(rel_target.as_path())
-                {
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(&profile_app_data);
-            } else if meta.is_dir() {
-                // Preserve any existing token files if an older version created a real dir here.
-                for rel_file in ISOLATED_TOKEN_FILES {
-                    let src = profile_app_data.join(rel_file);
-                    let dst = home_app_data.join(rel_file);
-                    if src.is_file() && !dst.exists() {
-                        if let Some(parent) = dst.parent() {
-                            let _ = create_private_dir_all(parent);
-                        }
-                        let _ = copy_private_file(&src, &dst);
-                    }
-                }
-                let _ = std::fs::remove_dir_all(&profile_app_data);
-            } else {
-                let _ = std::fs::remove_file(&profile_app_data);
-            }
-        }
-        std::os::unix::fs::symlink(&rel_target, &profile_app_data).with_context(|| {
-            format!(
-                "failed to symlink {} -> {}",
-                profile_app_data.display(),
-                rel_target.display()
-            )
-        })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        sync_isolated_token_files(&home_app_data, &profile_app_data)?;
-    }
-
-    Ok(())
-}
-
-fn quote_hook_command_path(s: &str) -> String {
-    #[cfg(windows)]
-    {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    }
-    #[cfg(not(windows))]
-    {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
 }
 
 impl PluginConfig {
@@ -658,6 +422,28 @@ impl PluginConfig {
         self.accounts.iter().filter(|a| !a.disabled).count()
     }
 
+    /// Read and normalize `config.json` from disk (falling back to `fallback` if missing/corrupt).
+    /// Caller must hold `ConfigFileLock` when performing a read-modify-write cycle.
+    pub(crate) fn load_on_disk_for_update(fallback: &PluginConfig) -> PluginConfig {
+        let path = config_path();
+        let mut disk_cfg = match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                serde_json::from_str::<PluginConfig>(&raw).unwrap_or_else(|_| fallback.clone())
+            }
+            Err(_) => fallback.clone(),
+        };
+        disk_cfg.normalize_accounts();
+        disk_cfg
+    }
+
+    /// Persist `self` atomically with `0o600` permissions. Caller must hold `ConfigFileLock`.
+    pub(crate) fn save_on_disk(&self) -> Result<()> {
+        let path = config_path();
+        let body = serde_json::to_string_pretty(self)?;
+        write_private_file_atomic(&path, body.as_bytes())
+            .with_context(|| format!("failed to write config {}", path.display()))
+    }
+
     /// Reload `config.json` from disk under an advisory file lock, apply `mutate`, persist
     /// atomically with `0o600` permissions, and update `self` with the latest merged state so
     /// concurrent CLI / OMP processes never silently overwrite each other's account changes.
@@ -666,16 +452,9 @@ impl PluginConfig {
         F: FnOnce(&mut PluginConfig) -> Result<T>,
     {
         let _lock = ConfigFileLock::acquire()?;
-        let path = config_path();
-        let mut disk_cfg = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<PluginConfig>(&raw).unwrap_or_else(|_| self.clone()),
-            Err(_) => self.clone(),
-        };
-        disk_cfg.normalize_accounts();
+        let mut disk_cfg = Self::load_on_disk_for_update(self);
         let result = mutate(&mut disk_cfg)?;
-        let body = serde_json::to_string_pretty(&disk_cfg)?;
-        write_private_file_atomic(&path, body.as_bytes())
-            .with_context(|| format!("failed to write config {}", path.display()))?;
+        disk_cfg.save_on_disk()?;
         *self = disk_cfg;
         Ok(result)
     }
@@ -899,37 +678,6 @@ mod tests {
         assert!(validate_app_data_dir_name(".hidden").is_err());
         assert!(validate_app_data_dir_name("con").is_err());
         assert!(validate_app_data_dir_name("nul.cfg").is_err());
-    }
-
-    #[test]
-    fn sync_isolated_token_files_mirrors_deletions_after_logout() {
-        let base = std::env::temp_dir().join(format!("agyrs-sync-test-{}", uuid::Uuid::new_v4()));
-        let home_app = base.join("home_app");
-        let prof_app = base.join("prof_app");
-        create_private_dir_all(&home_app).unwrap();
-        let tok_src = home_app.join("antigravity-oauth-token-unified");
-        let tok_dst = prof_app.join("antigravity-oauth-token-unified");
-        write_private_file_atomic(&tok_src, b"dummy-token").unwrap();
-
-        // Sync copies token into profile directory.
-        sync_isolated_token_files(&home_app, &prof_app).unwrap();
-        assert_eq!(std::fs::read(&tok_dst).unwrap(), b"dummy-token");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::metadata(&home_app).unwrap().permissions().mode() & 0o777;
-            let file_mode = std::fs::metadata(&tok_dst).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
-        }
-
-        // After logout deletes home token, sync must delete the stale profile copy too.
-        std::fs::remove_file(&tok_src).unwrap();
-        sync_isolated_token_files(&home_app, &prof_app).unwrap();
-        assert!(!tok_dst.exists());
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

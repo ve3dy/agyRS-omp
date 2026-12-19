@@ -9,6 +9,7 @@ import agyrsOmpExtension, {
   buildSystemPromptSignature,
   buildToolsSignature,
   createSessionLifecycleHandlers,
+  createStreamSimple,
   emptyUsage,
   ExtensionSessionStore,
   formatAccountList,
@@ -35,14 +36,16 @@ import agyrsOmpExtension, {
   mapUsage,
   normalizeCachedModel,
   readImageDimensions,
+  registerAgyrsCommand,
   renderNanoBananaImageNode,
   resolveSidecarBinary,
+  RustBridgeClient,
   snapshotPartial,
   sniffImageMimeFromBytes,
   startImageLoadingIndicator,
   startTurnActivityMonitor,
   suggestNextAccountName,
-  TURN_ACTIVITY_CONNECTING_DELAY_MS,
+  TURN_ACTIVITY_SHOW_DELAY_MS,
   TURN_ACTIVITY_WIDGET_KEY,
 } from "./index.js";
 
@@ -1799,7 +1802,7 @@ rl.on("line", (line) => {
 
 test("buildTurnActivitySpans and formatTurnActivityWorkingMessage keep calm phase copy with human-readable elapsed durations", () => {
   const baseNow = 100_000;
-  assert.equal(TURN_ACTIVITY_CONNECTING_DELAY_MS, 4000);
+  assert.equal(TURN_ACTIVITY_SHOW_DELAY_MS, 4000);
 
   // Before elapsedAfterMs (15s): calm copy with no stopwatch.
   const connecting = buildTurnActivitySpans({
@@ -2190,7 +2193,11 @@ test("buildToolsSignature detects parameter schema changes even when name and de
   assert.equal(buildToolsSignature(listAB), buildToolsSignature(listBA));
 });
 
-test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, and flushes cleanly", async () => {
+test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, and flushes cleanly", (t) => {
+  const hasMockTimers = Boolean(t.mock?.timers?.enable);
+  if (hasMockTimers) {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+  }
   const emitted = [];
   const pacer = new LiveStreamPacer({
     onEmit(kind, chunk) {
@@ -2208,8 +2215,14 @@ test("LiveStreamPacer emits first slice immediately, preserves surrogate pairs, 
   assert.equal(emitted.length, 1);
   assert.ok(pacer.pendingLength > 0);
 
-  // Let the interval timer drain remaining text slices
-  await new Promise((r) => setTimeout(r, 40));
+  // Deterministically drain remaining text slices via mocked timers (or direct ticks on Node 18)
+  if (hasMockTimers) {
+    t.mock.timers.tick(50);
+  } else {
+    while (pacer.pendingLength > 0) {
+      pacer._emitSlice();
+    }
+  }
   assert.ok(emitted.length > 1);
   assert.equal(pacer.pendingLength, 0);
 
@@ -2389,3 +2402,194 @@ rl.on("line", (line) => {
     }
   }
 );
+
+test("RustBridgeClient.shutdown() rejects in-flight requests and notifies active turn listeners", async () => {
+  const bridge = new RustBridgeClient();
+  let killedSignal = null;
+  let rlClosed = false;
+  const fakeChild = {
+    exitCode: null,
+    killed: false,
+    stdin: {
+      destroyed: false,
+      write(_line, cb) {
+        if (cb) cb(null);
+      },
+    },
+    kill(sig) {
+      killedSignal = sig;
+      this.killed = true;
+    },
+  };
+  bridge._proc = fakeChild;
+  bridge._rl = {
+    close() {
+      rlClosed = true;
+    },
+  };
+
+  // Override request("shutdown") so shutdown completes immediately without waiting 1500ms
+  const origRequest = bridge.request.bind(bridge);
+  bridge.request = (cmd, payload) => {
+    if (cmd === "shutdown") return Promise.resolve({ ok: true });
+    return origRequest(cmd, payload);
+  };
+
+  const inFlight = origRequest("doctor", {});
+  const turnErrors = [];
+  bridge.onTurn("turn_hang", (ev) => turnErrors.push(ev));
+
+  await bridge.shutdown();
+
+  await assert.rejects(inFlight, /Antigravity ACP bridge shut down/);
+  assert.equal(turnErrors.length, 1);
+  assert.equal(turnErrors[0].kind, "error");
+  assert.match(turnErrors[0].message, /shut down/);
+  assert.equal(killedSignal, "SIGTERM");
+  assert.equal(rlClosed, true);
+  assert.equal(bridge._proc, null);
+});
+
+test("subagent /agyrs command invocation does not overwrite main store.latestCtx", async () => {
+  const store = new ExtensionSessionStore();
+  const mainCtx = {
+    hasUI: true,
+    agent: { kind: "main", id: "main", depth: 0 },
+    ui: { notify() {} },
+  };
+  const subCtx = {
+    hasUI: true,
+    agent: { kind: "sub", id: "worker-1", depth: 1, parentId: "main" },
+    ui: { notify() {} },
+  };
+  store.setLatestCtx(mainCtx);
+
+  let registeredHandler = null;
+  const pi = {
+    cwd: process.cwd(),
+    registerCommand(_name, def) {
+      registeredHandler = def.handler;
+    },
+  };
+  const bridge = {
+    async request(cmd) {
+      if (cmd === "doctor") {
+        return {
+          agentInfo: { name: "Antigravity ACP", version: "1.0" },
+          activeAccount: "default",
+          modelCount: 1,
+          toolMode: "bridged",
+          permissionMode: "yolo",
+          dangerouslySkipPermissions: false,
+          isolateGeminiDir: true,
+          activeSessions: 0,
+          nanoBanana: { via: "acp", dispatcherModel: "gemini" },
+        };
+      }
+      return {};
+    },
+  };
+
+  registerAgyrsCommand({
+    pi,
+    bridge,
+    store,
+    hostTui: null,
+    registerWithModels() {},
+    handleAuthOrPoolChanged() {},
+  });
+
+  await registeredHandler("doctor", subCtx);
+  assert.equal(store.latestCtx, mainCtx);
+});
+
+test("start_turn RPC rejection frames start, closes open blocks, emits error, and closes ephemeral session", async () => {
+  const store = new ExtensionSessionStore();
+  const notifications = [];
+  const turnListeners = new Map();
+  let rejectStartTurn;
+  const bridge = {
+    onTurn(turnId, fn) {
+      turnListeners.set(turnId, fn);
+    },
+    offTurn(turnId) {
+      turnListeners.delete(turnId);
+    },
+    notify(cmd, payload) {
+      notifications.push({ cmd, payload });
+    },
+    request(cmd) {
+      if (cmd === "start_turn") {
+        return new Promise((_resolve, reject) => {
+          rejectStartTurn = reject;
+        });
+      }
+      return Promise.resolve({});
+    },
+  };
+
+  const streamSimple = createStreamSimple({
+    bridge,
+    store,
+    pi: { cwd: process.cwd() },
+    hostTui: null,
+  });
+
+  const stream = streamSimple(
+    { id: "gemini-4-neon", provider: "antigravity-acp", api: "antigravity-acp-v1" },
+    { messages: [{ role: "user", content: "hi" }] },
+    {} // no sessionId -> ephemeral session
+  );
+
+  // Emit a partial text block before start_turn rejects
+  const [[turnId, listener]] = [...turnListeners.entries()];
+  listener({ kind: "text_delta", turn_id: turnId, delta: "partial" });
+  rejectStartTurn(new Error("rpc transport failed"));
+
+  const events = [];
+  for await (const ev of stream) {
+    events.push(ev.type);
+  }
+  const finalMsg = await stream.result();
+
+  assert.equal(events[0], "start");
+  assert.equal(events[1], "text_start");
+  assert.ok(events.includes("text_delta"));
+  assert.equal(events.at(-2), "text_end");
+  assert.equal(events.at(-1), "error");
+  assert.equal(finalMsg.content[0]?.text, "partial");
+  assert.equal(finalMsg.stopReason, "error");
+  assert.match(finalMsg.errorMessage, /rpc transport failed/);
+  assert.equal(turnListeners.size, 0);
+  assert.ok(
+    notifications.some((n) => n.cmd === "close_session" && typeof n.payload?.sessionId === "string"),
+    "expected ephemeral session to be closed on start_turn rejection"
+  );
+});
+
+test("buildToolsSignature normalizes undefined in arrays, default parameters, and circular references", () => {
+  // Omitted parameters equals explicit { type: "object", properties: {} }
+  const sigOmitted = buildToolsSignature([{ name: "ping", description: "Ping" }]);
+  const sigExplicit = buildToolsSignature([
+    { name: "ping", description: "Ping", parameters: { type: "object", properties: {} } },
+  ]);
+  assert.equal(sigOmitted, sigExplicit);
+
+  // undefined in arrays normalizes to null (matching JSON.stringify)
+  const sigUndef = buildToolsSignature([
+    { name: "arr", parameters: { enum: [undefined, "a"] } },
+  ]);
+  const sigNull = buildToolsSignature([
+    { name: "arr", parameters: { enum: [null, "a"] } },
+  ]);
+  assert.equal(sigUndef, sigNull);
+
+  // Circular object in parameters does not throw
+  const circular = { type: "object", properties: {} };
+  circular.self = circular;
+  const circularArr = [];
+  circularArr.push(circularArr);
+  circular.arr = circularArr;
+  const sigCircular = buildToolsSignature([{ name: "cyc", parameters: circular }]);
+  assert.match(sigCircular, /^1:[0-9a-f]{64}$/);
+});

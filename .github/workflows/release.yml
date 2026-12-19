@@ -77,14 +77,36 @@ jobs:
 
       - name: Package plugin files and SHA256SUMS
         run: |
-          plugin_files=()
-          for f in plugin/*.js; do
-            base="$(basename "$f")"
-            [[ "$base" == *.test.js ]] && continue
-            cp "$f" "artifacts/plugin-${base}"
-            plugin_files+=("$base")
-          done
-          printf '{"files":[%s]}\n' "$(printf '"%s",' "${plugin_files[@]}" | sed 's/,$//')" > artifacts/plugin-manifest.json
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const declared = [...new Set(
+              (pkg.files || [])
+                .map((f) => String(f).replace(/^\.\//, ""))
+                .filter((f) => f.startsWith("plugin/") && f.endsWith(".js") && !f.endsWith(".test.js"))
+                .map((f) => f.slice("plugin/".length))
+            )];
+            const onDisk = fs.readdirSync("plugin")
+              .filter((f) => f.endsWith(".js") && !f.endsWith(".test.js"))
+              .sort();
+            const declaredSorted = [...declared].sort();
+            if (JSON.stringify(declaredSorted) !== JSON.stringify(onDisk)) {
+              console.error("package.json plugin files mismatch disk:", { declared: declaredSorted, onDisk });
+              process.exit(1);
+            }
+            if (!declared.includes("index.js")) {
+              console.error("package.json must list plugin/index.js");
+              process.exit(1);
+            }
+            for (const file of declared) {
+              fs.copyFileSync(path.join("plugin", file), path.join("artifacts", `plugin-${file}`));
+            }
+            fs.writeFileSync(
+              path.join("artifacts", "plugin-manifest.json"),
+              JSON.stringify({ files: declared }) + "\n"
+            );
+          '
           cp package.json artifacts/package.json
           (cd artifacts && sha256sum agyrs-omp-* plugin-*.js plugin-manifest.json package.json > SHA256SUMS.txt)
           cat artifacts/plugin-manifest.json

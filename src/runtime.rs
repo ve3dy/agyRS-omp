@@ -1,185 +1,21 @@
 use crate::account_pool::{AccountPool, BackendConnector};
 use crate::accounts::probe_account_status;
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
-use crate::acp::protocol::AcpUsage;
 use crate::config::PluginConfig;
-use crate::mcp::bridge::OmpToolDef;
 use crate::mcp::server::LoopbackMcpServer;
 use crate::models::{DiscoveredModel, ModelsCache, default_fallback_models, to_omp_model_json};
 use crate::nano_banana::{ImageGenRequest, ImageGenResponse, run_nano_banana_with_health};
 use crate::session_driver::SessionDriver;
+#[allow(unused_imports)]
+pub use crate::types::{ConfigPatch, OutboundEvent, TurnRequest, TurnStreamEvent};
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 use tracing::debug;
-use uuid::Uuid;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnRequest {
-    pub turn_id: String,
-    pub session_id: String,
-    pub model_id: String,
-    #[serde(default)]
-    pub reasoning: Option<String>,
-    #[serde(default)]
-    pub disable_reasoning: bool,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub system_prompt: Option<Value>,
-    /// When true, reuse the last cached system prompt for `session_id` (JS IPC delta optimization).
-    #[serde(default)]
-    pub use_cached_system_prompt: bool,
-    #[serde(default)]
-    pub tools: Option<Vec<OmpToolDef>>,
-    /// When true, reuse the last cached tools for `session_id` (JS IPC delta optimization).
-    #[serde(default)]
-    pub use_cached_tools: bool,
-    #[serde(default)]
-    pub tool_choice: Option<Value>,
-    /// When true (e.g. one-shot OMP subagent/title/compaction without explicit sessionId),
-    /// close the ACP session immediately after the turn completes.
-    #[serde(default)]
-    pub ephemeral: bool,
-    #[serde(default)]
-    pub messages: Vec<Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TurnStreamEvent {
-    ThinkingDelta {
-        turn_id: String,
-        delta: String,
-    },
-    TextDelta {
-        turn_id: String,
-        delta: String,
-    },
-    ToolCall {
-        turn_id: String,
-        id: String,
-        name: String,
-        arguments: Value,
-    },
-    TurnProgress {
-        turn_id: String,
-        phase: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tool_name: Option<String>,
-    },
-    Usage {
-        turn_id: String,
-        usage: AcpUsage,
-    },
-    Done {
-        turn_id: String,
-        stop_reason: String,
-        usage: AcpUsage,
-    },
-    Error {
-        turn_id: String,
-        message: String,
-        aborted: bool,
-    },
-}
-
-/// Typed outbound IPC events emitted from `Runtime` to the Node plugin host.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum OutboundEvent {
-    TurnEvent {
-        payload: TurnStreamEvent,
-    },
-    PermissionRequest {
-        #[serde(rename = "permissionId")]
-        permission_id: String,
-        title: String,
-        #[serde(rename = "toolName")]
-        tool_name: String,
-        summary: String,
-    },
-    AccountSwitched {
-        from: String,
-        to: String,
-        reason: String,
-        automatic: bool,
-        #[serde(rename = "cooldownSecs", skip_serializing_if = "Option::is_none")]
-        cooldown_secs: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigPatch {
-    pub tool_mode: Option<String>,
-    pub permission_mode: Option<String>,
-    pub image_model: Option<String>,
-    pub batch_coalesce_ms: Option<u64>,
-    pub tool_call_timeout_secs: Option<u64>,
-    pub idle_stall_timeout_secs: Option<u64>,
-    pub isolate_gemini_dir: Option<bool>,
-    pub auto_failover: Option<bool>,
-    pub failover_cooldown_secs: Option<u64>,
-}
-
-pub struct HostPermissionBroker {
-    outbound_tx: mpsc::UnboundedSender<OutboundEvent>,
-    pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
-}
-
-impl HostPermissionBroker {
-    pub fn new(outbound_tx: mpsc::UnboundedSender<OutboundEvent>) -> Arc<Self> {
-        Arc::new(Self {
-            outbound_tx,
-            pending: Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub async fn ask(&self, title: String, tool_name: String, summary: String) -> bool {
-        let permission_id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(permission_id.clone(), tx);
-
-        let ev = OutboundEvent::PermissionRequest {
-            permission_id: permission_id.clone(),
-            title,
-            tool_name,
-            summary,
-        };
-        if self.outbound_tx.send(ev).is_err() {
-            self.pending.lock().await.remove(&permission_id);
-            return false;
-        }
-
-        match tokio::time::timeout(Duration::from_secs(300), rx).await {
-            Ok(Ok(allowed)) => allowed,
-            _ => {
-                self.pending.lock().await.remove(&permission_id);
-                false
-            }
-        }
-    }
-
-    pub async fn reply(&self, permission_id: &str, allowed: bool) {
-        if let Some(tx) = self.pending.lock().await.remove(permission_id) {
-            let _ = tx.send(allowed);
-        }
-    }
-
-    pub async fn cancel_all(&self) {
-        let mut map = self.pending.lock().await;
-        for (_, tx) in map.drain() {
-            let _ = tx.send(false);
-        }
-    }
-}
 
 pub struct Runtime {
     accounts: AccountPool,
@@ -452,8 +288,6 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
-        self.sessions.cancel_all_turns().await;
-        self.accounts.cancel_all_permissions().await;
         self.sessions.clear_delta_cache().await;
         self.accounts.reset_acp_backend(&self.sessions).await;
     }
@@ -534,10 +368,12 @@ mod tests {
     use super::*;
     use crate::acp::client::{BoxFuture, PromptStream};
     use crate::acp::protocol::{
-        AcpToolCallInfo, AgentInfo, ConfigOption, InitializeResult, McpHttpServer, PromptResult,
-        SessionNewResult, SessionUpdateEvent,
+        AcpToolCallInfo, AcpUsage, AgentInfo, ConfigOption, InitializeResult, McpHttpServer,
+        PromptResult, SessionNewResult, SessionUpdateEvent,
     };
+    use crate::mcp::bridge::OmpToolDef;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::{Mutex, oneshot};
 
     struct FakeBackend {
         init: InitializeResult,
@@ -637,8 +473,6 @@ mod tests {
                     };
                     let _ = updates_tx.send(SessionUpdateEvent::UsageUpdate {
                         session_id: session_id.clone(),
-                        used: 1050,
-                        size: 1_048_576,
                         turn_usage: Some(step1),
                     });
 
@@ -676,8 +510,6 @@ mod tests {
                     };
                     let _ = updates_tx.send(SessionUpdateEvent::UsageUpdate {
                         session_id: session_id.clone(),
-                        used: 1140,
-                        size: 1_048_576,
                         turn_usage: Some(step2_cum.clone()),
                     });
                     let _ = done_tx.send(Ok(PromptResult {

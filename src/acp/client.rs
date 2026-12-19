@@ -3,11 +3,11 @@ use crate::acp::protocol::{
     PermissionRequestParams, PromptResult, SessionNewResult, SessionUpdateEvent,
     parse_session_update,
 };
-use crate::acp::rpc::{IncomingRequestHandler, RpcConnection};
+use crate::account_fs::ensure_isolated_gemini_dir_for_account;
+use crate::acp::rpc::{IncomingNotification, IncomingRequestHandler, RpcConnection};
 use crate::accounts::{AccountProfile, env_overrides_for_account};
 use crate::config::{
-    GuardProfile, PluginConfig, ensure_isolated_gemini_dir_for_account, resolve_safe_app_data_dir,
-    validate_app_data_dir_name,
+    GuardProfile, PluginConfig, resolve_safe_app_data_dir, validate_app_data_dir_name,
 };
 use crate::models::{ModelsCache, build_models_cache};
 use anyhow::{Context, Result};
@@ -106,6 +106,20 @@ pub async fn discover_models(backend: &dyn AcpBackend, cwd: &Path) -> Result<Mod
     );
     let _ = backend.session_close(&session.session_id).await;
     Ok(cache)
+}
+
+fn forward_matching_update(
+    notif: IncomingNotification,
+    fwd_sid: &str,
+    fwd_tx: &mpsc::UnboundedSender<SessionUpdateEvent>,
+) {
+    if notif.method == "session/update"
+        && notif.params.get("sessionId").and_then(Value::as_str) == Some(fwd_sid)
+        && let Some(ev) = parse_session_update(&notif.params)
+        && ev.session_id() == fwd_sid
+    {
+        let _ = fwd_tx.send(ev);
+    }
 }
 
 fn resolve_acp_app_data_dir(config: &PluginConfig) -> Result<Option<String>> {
@@ -292,10 +306,20 @@ impl AcpBackend for StdioAcpBackend {
                     Some(CONTROL_RPC_TIMEOUT),
                 )
                 .await?;
-            let opts = val
-                .get("configOptions")
-                .and_then(|v| Vec::<ConfigOption>::deserialize(v).ok())
-                .unwrap_or_default();
+            let opts = match val.get("configOptions") {
+                Some(v) => match Vec::<ConfigOption>::deserialize(v) {
+                    Ok(opts) => opts,
+                    Err(err) => {
+                        warn!(
+                            session_id = %session_id,
+                            config_id = %config_id,
+                            "failed to deserialize configOptions in session/set_config_option response: {err}"
+                        );
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
             Ok(opts)
         })
     }
@@ -315,24 +339,18 @@ impl AcpBackend for StdioAcpBackend {
             let fwd_task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = &mut stop_fwd_rx => {
-                            while let Ok(notif) = broadcast_rx.try_recv() {
-                                if notif.method == "session/update"
-                                    && let Some(ev) = parse_session_update(&notif.params)
-                                        && ev.session_id() == fwd_sid {
-                                            let _ = fwd_tx.send(ev);
-                                        }
+                        stop_rx_res = &mut stop_fwd_rx => {
+                            if stop_rx_res.is_ok() {
+                                while let Ok(notif) = broadcast_rx.try_recv() {
+                                    forward_matching_update(notif, &fwd_sid, &fwd_tx);
+                                }
                             }
                             break;
                         }
                         recv = broadcast_rx.recv() => {
                             match recv {
                                 Ok(notif) => {
-                                    if notif.method == "session/update"
-                                        && let Some(ev) = parse_session_update(&notif.params)
-                                            && ev.session_id() == fwd_sid {
-                                                let _ = fwd_tx.send(ev);
-                                            }
+                                    forward_matching_update(notif, &fwd_sid, &fwd_tx);
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                     warn!(session_id = %fwd_sid, skipped, "ACP notification broadcast lagged");
@@ -419,6 +437,20 @@ impl AcpBackend for StdioAcpBackend {
             }
         })
     }
+}
+
+/// Wait until a cancellation watch channel becomes `true` (never resolves if the sender is dropped
+/// without signalling `true`).
+pub(crate) async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]

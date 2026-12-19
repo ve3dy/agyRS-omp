@@ -67,12 +67,25 @@ export function normalizeCachedModel(m) {
   return obj;
 }
 
-export function loadCachedModelsSync(stateDirOverride) {
-  const stateDir =
+export function resolveStateDir(stateDirOverride) {
+  return (
     stateDirOverride ||
     process.env.AGYRS_OMP_STATE_DIR ||
-    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
-  const cachePath = path.join(stateDir, "models-cache.json");
+    path.join(os.homedir(), ".omp", "agent", "agyrs-omp")
+  );
+}
+
+export function readConfigSync(stateDirOverride) {
+  try {
+    const raw = fs.readFileSync(path.join(resolveStateDir(stateDirOverride), "config.json"), "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function loadCachedModelsSync(stateDirOverride) {
+  const cachePath = path.join(resolveStateDir(stateDirOverride), "models-cache.json");
   try {
     const raw = fs.readFileSync(cachePath, "utf8");
     const parsed = JSON.parse(raw);
@@ -84,46 +97,29 @@ export function loadCachedModelsSync(stateDirOverride) {
 }
 
 export function loadConfiguredAccountsSync(stateDirOverride) {
-  const stateDir =
-    stateDirOverride ||
-    process.env.AGYRS_OMP_STATE_DIR ||
-    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
-  const configPath = path.join(stateDir, "config.json");
-  try {
-    const raw = fs.readFileSync(configPath, "utf8");
-    const parsed = JSON.parse(raw);
-    const activeId = typeof parsed?.active_account === "string" ? parsed.active_account : "default";
-    if (Array.isArray(parsed?.accounts) && parsed.accounts.length > 0) {
-      return parsed.accounts
-        .filter((a) => typeof a?.id === "string" && a.id.trim().length > 0)
-        .map((a) => ({
-          id: a.id.trim(),
-          active: a.id.trim() === activeId,
-          disabled: Boolean(a.disabled),
-          email: typeof a.email === "string" && a.email ? a.email : null,
-          tierName: typeof a.tier_name === "string" && a.tier_name ? a.tier_name : null,
-          isolatedHome: a.isolated_home !== false,
-        }));
-    }
-  } catch {}
+  const parsed = readConfigSync(stateDirOverride);
+  const activeId = typeof parsed?.active_account === "string" ? parsed.active_account : "default";
+  if (Array.isArray(parsed?.accounts) && parsed.accounts.length > 0) {
+    return parsed.accounts
+      .filter((a) => typeof a?.id === "string" && a.id.trim().length > 0)
+      .map((a) => ({
+        id: a.id.trim(),
+        active: a.id.trim() === activeId,
+        disabled: Boolean(a.disabled),
+        email: typeof a.email === "string" && a.email ? a.email : null,
+        tierName: typeof a.tier_name === "string" && a.tier_name ? a.tier_name : null,
+        isolatedHome: a.isolated_home !== false,
+      }));
+  }
   return [{ id: "default", active: true, disabled: false, email: null, tierName: null, isolatedHome: false }];
 }
 
 export function loadModeSnapshotSync(stateDirOverride) {
-  const stateDir =
-    stateDirOverride ||
-    process.env.AGYRS_OMP_STATE_DIR ||
-    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
-  try {
-    const raw = fs.readFileSync(path.join(stateDir, "config.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    return {
-      toolMode: typeof parsed?.tool_mode === "string" ? parsed.tool_mode : "bridged",
-      permissionMode: typeof parsed?.permission_mode === "string" ? parsed.permission_mode : "yolo",
-    };
-  } catch {
-    return { toolMode: "bridged", permissionMode: "yolo" };
-  }
+  const parsed = readConfigSync(stateDirOverride);
+  return {
+    toolMode: typeof parsed?.tool_mode === "string" ? parsed.tool_mode : "bridged",
+    permissionMode: typeof parsed?.permission_mode === "string" ? parsed.permission_mode : "yolo",
+  };
 }
 
 export function resolveSidecarBinary() {
@@ -140,9 +136,7 @@ export function resolveSidecarBinary() {
     }
   }
 
-  const stateDir =
-    process.env.AGYRS_OMP_STATE_DIR ||
-    path.join(os.homedir(), ".omp", "agent", "agyrs-omp");
+  const stateDir = resolveStateDir();
   const candidates = [
     path.join(REPO_ROOT, "bin", exeName),
     path.join(REPO_ROOT, "target", "release", exeName),
@@ -358,17 +352,28 @@ export class RustBridgeClient {
   }
 
   async shutdown() {
-    if (!this._proc || this._proc.exitCode !== null || this._proc.killed) return;
+    const child = this._proc;
+    if (!child || child.exitCode !== null || child.killed) return;
+    const shutdownReq = this.request("shutdown").catch(() => {});
+    let timeoutId;
     try {
       await Promise.race([
-        this.request("shutdown"),
-        new Promise((r) => setTimeout(r, 1500)),
+        shutdownReq,
+        new Promise((r) => {
+          timeoutId = setTimeout(r, 1500);
+          timeoutId.unref?.();
+        }),
       ]);
-    } catch {}
+    } finally {
+      clearTimeout(timeoutId);
+    }
     try {
       this._rl?.close();
-      this._proc?.kill("SIGTERM");
+      child.kill("SIGTERM");
     } catch {}
-    this._proc = null;
+    if (this._proc === child) {
+      this._proc = null;
+    }
+    this._failAll(new Error("Antigravity ACP bridge shut down"), child);
   }
 }

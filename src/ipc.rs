@@ -127,10 +127,10 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
 
         while events_open || replies_open {
             buf.clear();
-            let write_res = tokio::select! {
+            let (failed_req_id, write_res) = tokio::select! {
                 maybe_ev = event_rx.recv(), if events_open => {
                     match maybe_ev {
-                        Some(ev) => serde_json::to_writer(&mut buf, &ev),
+                        Some(ev) => (None, serde_json::to_writer(&mut buf, &ev)),
                         None => {
                             events_open = false;
                             continue;
@@ -139,7 +139,10 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                 }
                 maybe_reply = reply_rx.recv(), if replies_open => {
                     match maybe_reply {
-                        Some(reply) => serde_json::to_writer(&mut buf, &reply),
+                        Some(reply) => {
+                            let req_id = reply.get("reqId").cloned();
+                            (req_id, serde_json::to_writer(&mut buf, &reply))
+                        }
                         None => {
                             replies_open = false;
                             continue;
@@ -148,14 +151,31 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
                 }
             };
 
-            if write_res.is_ok() {
-                buf.push(b'\n');
-                if stdout.write_all(&buf).await.is_err() {
-                    break;
+            if let Err(err) = write_res {
+                error!("failed to serialize IPC message: {err}");
+                buf.clear();
+                if let Some(req_id) = failed_req_id {
+                    let fallback = json!({
+                        "type": "reply",
+                        "reqId": req_id,
+                        "ok": false,
+                        "error": "internal IPC serialization failure"
+                    });
+                    if let Err(fallback_err) = serde_json::to_writer(&mut buf, &fallback) {
+                        error!("failed to serialize IPC fallback reply: {fallback_err}");
+                        continue;
+                    }
+                } else {
+                    continue;
                 }
-                if stdout.flush().await.is_err() {
-                    break;
-                }
+            }
+
+            buf.push(b'\n');
+            if stdout.write_all(&buf).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
             }
         }
     });

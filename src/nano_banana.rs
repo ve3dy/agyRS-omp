@@ -412,7 +412,7 @@ Do not run shell commands or edit files. After the subagent completes, reply wit
 
 async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     match cancel_rx.as_mut() {
-        Some(rx) => crate::session_driver::wait_for_cancel(rx).await,
+        Some(rx) => crate::acp::client::wait_for_cancel(rx).await,
         None => std::future::pending::<()>().await,
     }
 }

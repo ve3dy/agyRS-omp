@@ -1,4 +1,7 @@
+mod account_fs;
+mod account_ops;
 mod account_pool;
+mod account_probe;
 mod accounts;
 mod acp;
 mod config;
@@ -8,17 +11,23 @@ mod mcp;
 mod models;
 mod nano_banana;
 mod permissions;
+mod prompt_format;
 mod runtime;
 mod session_driver;
 mod sync;
+mod turn_loop;
+mod types;
 mod updater;
 
+use crate::account_fs::purge_isolated_account_tokens;
+use crate::account_probe::{
+    build_account_list_row, build_account_usage_row, probe_accounts_concurrent,
+};
 use crate::accounts::{
-    account_root_dir, ensure_account_home_dir, probe_account_status, probe_account_usage,
-    run_cli_login, run_cli_logout, validate_account_id,
+    account_root_dir, ensure_account_home_dir, run_cli_login, run_cli_logout, validate_account_id,
 };
 use crate::acp::client::{AcpBackend, StdioAcpBackend, discover_models};
-use crate::config::{PluginConfig, purge_isolated_account_tokens};
+use crate::config::PluginConfig;
 use crate::fs_util::remove_dir_all_resilient;
 use crate::models::to_omp_model_json;
 use crate::nano_banana::{ImageGenRequest, run_nano_banana};
@@ -271,59 +280,42 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
     match action {
         AccountCommand::List { usage } => {
             let agy_bin = cfg.resolve_agy_bin().ok();
-            let mut rows = Vec::with_capacity(cfg.accounts.len());
-            let mut probes_to_apply: Vec<(String, crate::accounts::AccountAuthProbe)> = Vec::new();
-            let mut changed = false;
-            for acct in cfg.accounts.clone() {
-                let probe = match &agy_bin {
-                    Some(bin) => probe_account_status(bin, &acct).await.ok(),
-                    None => None,
-                };
-                if let Some(p) = &probe {
-                    let row_changed = if p.signed_in && p.email.is_some() {
-                        acct.email != p.email
+            let probed =
+                probe_accounts_concurrent(agy_bin.as_deref(), &cfg.accounts, true, usage).await;
+            let changed = probed.iter().any(|res| {
+                res.auth.as_ref().is_some_and(|p| {
+                    if p.signed_in && p.email.is_some() {
+                        res.account.email != p.email
                     } else if !p.signed_in {
-                        acct.email.is_some() || acct.tier_name.is_some()
+                        res.account.email.is_some() || res.account.tier_name.is_some()
                     } else {
                         false
-                    };
-                    if row_changed {
-                        changed = true;
                     }
-                    probes_to_apply.push((acct.id.clone(), p.clone()));
-                }
-                let mut row = json!({
-                    "id": acct.id,
-                    "active": acct.id == cfg.active_account,
-                    "isolatedHome": acct.isolated_home,
-                    "disabled": acct.disabled,
-                    "email": probe.as_ref().and_then(|p| p.email.clone()).or(acct.email.clone()),
-                    "tierName": acct.tier_name,
-                    "signedIn": probe.as_ref().map(|p| p.signed_in),
-                    "authMethod": probe.as_ref().and_then(|p| p.method.clone()),
-                });
-                if usage
-                    && let Some(bin) = &agy_bin
-                    && probe.as_ref().is_none_or(|p| p.signed_in)
-                {
-                    match probe_account_usage(bin, &acct).await {
-                        Ok(entries) => row["usage"] = serde_json::to_value(entries)?,
-                        Err(err) => row["usageError"] = json!(format!("{err:#}")),
-                    }
-                }
-                rows.push(row);
-            }
+                })
+            });
             if changed {
                 let _ = cfg.update_on_disk(|c| {
-                    for (id, p) in &probes_to_apply {
-                        if p.signed_in && p.email.is_some() {
-                            c.update_account_metadata(id, p.email.clone(), None);
-                        } else if !p.signed_in {
-                            c.clear_account_metadata(id);
+                    for res in &probed {
+                        if let Some(p) = &res.auth {
+                            if p.signed_in && p.email.is_some() {
+                                c.update_account_metadata(&res.account.id, p.email.clone(), None);
+                            } else if !p.signed_in {
+                                c.clear_account_metadata(&res.account.id);
+                            }
                         }
                     }
                     Ok(())
                 });
+            }
+            let mut rows = Vec::with_capacity(probed.len());
+            for res in &probed {
+                rows.push(build_account_list_row(
+                    &res.account,
+                    &cfg.active_account,
+                    res.auth.as_ref(),
+                    res.usage.as_ref(),
+                    None,
+                )?);
             }
             println!(
                 "{}",
@@ -535,23 +527,10 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 }
                 None => cfg.accounts.clone(),
             };
-            let mut rows = Vec::with_capacity(targets.len());
-            for acct in targets {
-                let status = probe_account_status(&bin, &acct).await.ok();
-                let mut row = json!({
-                    "id": acct.id,
-                    "active": acct.id == cfg.active_account,
-                    "email": status.as_ref().and_then(|s| s.email.clone()).or_else(|| acct.email.clone()),
-                    "signedIn": status.as_ref().map(|s| s.signed_in),
-                });
-                match &status {
-                    Some(p) if !p.signed_in => row["error"] = json!("not signed in"),
-                    _ => match probe_account_usage(&bin, &acct).await {
-                        Ok(entries) => row["usage"] = serde_json::to_value(entries)?,
-                        Err(err) => row["error"] = json!(format!("{err:#}")),
-                    },
-                }
-                rows.push(row);
+            let probed = probe_accounts_concurrent(Some(&bin), &targets, true, true).await;
+            let mut rows = Vec::with_capacity(probed.len());
+            for res in &probed {
+                rows.push(build_account_usage_row(res, &cfg.active_account, false)?);
             }
             println!(
                 "{}",

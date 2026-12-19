@@ -68,70 +68,73 @@ export function snapshotPartial(partial, openIdx) {
   };
 }
 
-function updateCanonicalHash(hash, value) {
-  if (value === null) {
-    hash.update("null");
-    return;
-  }
+const DEFAULT_TOOL_PARAMETERS = Object.freeze({ type: "object", properties: {} });
+const toolSignatureCache = new WeakMap();
+
+function updateCanonicalHash(hash, value, seen) {
+  if (value === null) return hash.update("null");
   const t = typeof value;
-  if (t === "string") {
-    hash.update(JSON.stringify(value));
-    return;
-  }
-  if (t === "number") {
-    hash.update(Number.isFinite(value) ? String(value) : "null");
-    return;
-  }
-  if (t === "boolean") {
-    hash.update(value ? "true" : "false");
-    return;
-  }
+  if (t === "string") return hash.update(JSON.stringify(value));
+  if (t === "number") return hash.update(Number.isFinite(value) ? String(value) : "null");
+  if (t === "boolean") return hash.update(value ? "true" : "false");
+  if (t !== "object") return hash.update("null");
+  if (seen.has(value)) return hash.update('"[Circular]"');
+  seen.add(value);
   if (Array.isArray(value)) {
     hash.update("[");
     for (let i = 0; i < value.length; i++) {
       if (i > 0) hash.update(",");
-      updateCanonicalHash(hash, value[i]);
+      updateCanonicalHash(hash, value[i] === undefined ? null : value[i], seen);
     }
     hash.update("]");
-    return;
-  }
-  if (t === "object") {
+  } else {
     hash.update("{");
     const keys = Object.keys(value).sort();
     let first = true;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    for (const k of keys) {
       const v = value[k];
       if (v === undefined) continue;
       if (!first) hash.update(",");
       first = false;
       hash.update(JSON.stringify(k));
       hash.update(":");
-      updateCanonicalHash(hash, v);
+      updateCanonicalHash(hash, v, seen);
     }
     hash.update("}");
-    return;
   }
-  hash.update("undefined");
+  seen.delete(value);
+}
+
+function hashSingleTool(tool) {
+  const isObj = tool !== null && typeof tool === "object";
+  if (isObj) {
+    const cached = toolSignatureCache.get(tool);
+    if (cached !== undefined) return cached;
+  }
+  const t = isObj ? tool : {};
+  const th = crypto.createHash("sha256");
+  th.update(String(t.name || ""));
+  th.update("\0");
+  th.update(typeof t.description === "string" ? t.description : "");
+  th.update("\0");
+  updateCanonicalHash(th, t.parameters ?? DEFAULT_TOOL_PARAMETERS, new WeakSet());
+  const digest = th.digest("hex");
+  if (isObj) {
+    toolSignatureCache.set(tool, digest);
+  }
+  return digest;
 }
 
 /**
- * Deterministic, order-independent, parameter-aware structural signature for `context.tools`
- * so schema changes never hit a stale IPC cache and tool reordering never forces a 1 MB resend,
- * matching Rust's `fingerprint_tools`.
+ * Fast JS-side, order-independent, parameter-aware schema digest for `context.tools` used by the
+ * per-session IPC delta cache (distinct from Rust's SipHash `fingerprint_tools`).
+ * Per-tool digests are memoized in a `WeakMap` so unchanged tool definitions are O(1) across turns.
  */
 export function buildToolsSignature(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return "0";
   const perTool = new Array(tools.length);
   for (let i = 0; i < tools.length; i++) {
-    const t = tools[i] || {};
-    const th = crypto.createHash("sha256");
-    th.update(String(t.name || ""));
-    th.update("\0");
-    th.update(typeof t.description === "string" ? t.description : "");
-    th.update("\0");
-    updateCanonicalHash(th, t.parameters ?? null);
-    perTool[i] = th.digest("hex");
+    perTool[i] = hashSingleTool(tools[i]);
   }
   perTool.sort();
   const combined = crypto.createHash("sha256");
@@ -256,9 +259,7 @@ export class LiveStreamPacer {
 
   _startTimer() {
     if (this._timer !== null) return;
-    this._timer = setInterval(() => {
-      this._emitSlice();
-    }, this._paceIntervalMs);
+    this._timer = setInterval(() => this._emitSlice(), this._paceIntervalMs);
     this._timer.unref?.();
   }
 
@@ -284,13 +285,8 @@ export class LiveStreamPacer {
 }
 
 function resolveDeadlineMs(deadline) {
-  if (deadline == null) return null;
-  if (typeof deadline === "number" && Number.isFinite(deadline)) {
-    return Math.max(0, deadline - Date.now());
-  }
-  if (deadline instanceof Date) {
-    return Math.max(0, deadline.getTime() - Date.now());
-  }
+  if (typeof deadline === "number" && Number.isFinite(deadline)) return Math.max(0, deadline - Date.now());
+  if (deadline instanceof Date) return Math.max(0, deadline.getTime() - Date.now());
   return null;
 }
 
@@ -317,6 +313,8 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
     let openKind = null; // "thinking" | "text" | null
     let openIdx = -1;
     let thinkingStartMs = null;
+    let thinkingFirstArrivalMs = null;
+    let thinkingLastArrivalMs = null;
     let finished = false;
     let deadlineTimer = null;
 
@@ -338,24 +336,18 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
     };
 
     const closeOpenBlock = () => {
-      if (openKind === "thinking" && openIdx >= 0) {
+      if (openKind && openIdx >= 0) {
         const blk = partial.content[openIdx];
-        if (thinkingStartMs !== null) {
-          blk.duration = Math.max(0, Math.round(performance.now() - thinkingStartMs));
+        if (openKind === "thinking" && thinkingStartMs !== null) {
+          const endMs = thinkingLastArrivalMs ?? performance.now();
+          blk.duration = Math.max(0, Math.round(endMs - thinkingStartMs));
           thinkingStartMs = null;
+          thinkingLastArrivalMs = null;
         }
         stream.push({
-          type: "thinking_end",
+          type: `${openKind}_end`,
           contentIndex: openIdx,
-          content: blk.thinking,
-          partial: snapshotPartial(partial, -1),
-        });
-      } else if (openKind === "text" && openIdx >= 0) {
-        const blk = partial.content[openIdx];
-        stream.push({
-          type: "text_end",
-          contentIndex: openIdx,
-          content: blk.text,
+          content: blk[openKind],
           partial: snapshotPartial(partial, -1),
         });
       }
@@ -365,74 +357,38 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
 
     const emitContentDelta = (kind, delta) => {
       if (finished || !delta) return;
+      const blockKind = kind === "thinking" ? "thinking" : "text";
       markFirstToken();
       ensureStart();
-      if (kind === "thinking") {
-        if (openKind !== "thinking") {
-          closeOpenBlock();
-          openKind = "thinking";
-          openIdx = partial.content.length;
-          thinkingStartMs = performance.now();
-          partial.content.push({ type: "thinking", thinking: "" });
-          stream.push({
-            type: "thinking_start",
-            contentIndex: openIdx,
-            partial: snapshotPartial(partial, openIdx),
-          });
+      if (openKind !== blockKind) {
+        closeOpenBlock();
+        openKind = blockKind;
+        openIdx = partial.content.length;
+        if (blockKind === "thinking") {
+          thinkingStartMs = thinkingFirstArrivalMs ?? performance.now();
+          thinkingFirstArrivalMs = null;
         }
-        partial.content[openIdx].thinking += delta;
-        stream.push({
-          type: "thinking_delta",
-          contentIndex: openIdx,
-          delta,
-          partial: snapshotPartial(partial, openIdx),
-        });
-      } else {
-        if (openKind !== "text") {
-          closeOpenBlock();
-          openKind = "text";
-          openIdx = partial.content.length;
-          partial.content.push({ type: "text", text: "" });
-          stream.push({
-            type: "text_start",
-            contentIndex: openIdx,
-            partial: snapshotPartial(partial, openIdx),
-          });
-        }
-        partial.content[openIdx].text += delta;
-        stream.push({
-          type: "text_delta",
-          contentIndex: openIdx,
-          delta,
-          partial: snapshotPartial(partial, openIdx),
-        });
+        partial.content.push({ type: blockKind, [blockKind]: "" });
+        stream.push({ type: `${blockKind}_start`, contentIndex: openIdx, partial: snapshotPartial(partial, openIdx) });
       }
+      partial.content[openIdx][blockKind] += delta;
+      stream.push({ type: `${blockKind}_delta`, contentIndex: openIdx, delta, partial: snapshotPartial(partial, openIdx) });
     };
 
-    const pacer = new LiveStreamPacer({
-      onEmit: emitContentDelta,
-    });
-
-    const onAbort = () => {
-      bridge.notify("cancel_turn", { turnId });
-    };
-
+    const pacer = new LiveStreamPacer({ onEmit: emitContentDelta });
+    const onAbort = () => bridge.notify("cancel_turn", { turnId });
     let turnActivity = NOOP_TURN_ACTIVITY;
 
     const cleanup = () => {
       pacer.dispose();
       turnActivity.stop();
-      if (store.activeTurnActivity === turnActivity) {
-        store.activeTurnActivity = NOOP_TURN_ACTIVITY;
-      }
+      if (store.activeTurnActivity === turnActivity) store.activeTurnActivity = NOOP_TURN_ACTIVITY;
       turnActivity = NOOP_TURN_ACTIVITY;
       bridge.offTurn(turnId);
       clearTimeout(deadlineTimer);
       deadlineTimer = null;
       for (const sig of abortSignals) {
-        try {
-          sig.removeEventListener("abort", onAbort);
-        } catch {}
+        try { sig.removeEventListener("abort", onAbort); } catch {}
       }
     };
 
@@ -478,10 +434,33 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
       deadlineTimer = setTimeout(onAbort, deadlineRemMs);
     }
 
+    const emitTerminalError = (message, reason = "error") => {
+      if (finished) return;
+      pacer.flush();
+      finished = true;
+      partial.duration = Math.max(0, performance.now() - turnStartMs);
+      ensureStart();
+      closeOpenBlock();
+      partial.stopReason = reason;
+      partial.errorMessage = message || "Antigravity ACP error";
+      const errMsg = snapshotPartial(partial, -1);
+      stream.push({ type: "error", reason, error: errMsg });
+      stream.end(errMsg);
+      cleanup();
+      if (!hasExplicitSession) {
+        bridge.notify("close_session", { sessionId });
+      }
+    };
+
     bridge.onTurn(turnId, (ev) => {
       if (finished) return;
       switch (ev.kind) {
         case "thinking_delta": {
+          const now = performance.now();
+          if (thinkingStartMs === null && thinkingFirstArrivalMs === null) {
+            thinkingFirstArrivalMs = now;
+          }
+          thinkingLastArrivalMs = now;
           turnActivity.noteActivity("post_stream");
           pacer.push("thinking", ev.delta);
           break;
@@ -506,11 +485,8 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
           break;
         }
         case "tool_call": {
-          // Flush any paced thinking/text immediately so ordering is 100% preserved with 0ms lag.
           pacer.flush();
-          // ACP delivers buffered tool calls once complete (not streamed token-by-token).
-          // Do not mark TTFT at completion time and do not emit a synthetic single-tick
-          // `toolcall_delta` containing the entire serialized payload (which spikes live tok/s).
+          // ACP delivers buffered tool calls once complete; do not mark TTFT or emit a synthetic delta.
           turnActivity.noteActivity("post_stream");
           partial.duration = Math.max(0, performance.now() - turnStartMs);
           ensureStart();
@@ -519,18 +495,9 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
           const args = ev.arguments && typeof ev.arguments === "object" ? ev.arguments : {};
           const tc = { type: "toolCall", id: ev.id, name: ev.name, arguments: args };
           partial.content.push({ type: "toolCall", id: ev.id, name: ev.name, arguments: {} });
-          stream.push({
-            type: "toolcall_start",
-            contentIndex: idx,
-            partial: snapshotPartial(partial, -1),
-          });
+          stream.push({ type: "toolcall_start", contentIndex: idx, partial: snapshotPartial(partial, -1) });
           partial.content[idx] = tc;
-          stream.push({
-            type: "toolcall_end",
-            contentIndex: idx,
-            toolCall: tc,
-            partial: snapshotPartial(partial, -1),
-          });
+          stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: tc, partial: snapshotPartial(partial, -1) });
           break;
         }
         case "usage": {
@@ -562,21 +529,7 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
           break;
         }
         case "error": {
-          pacer.flush();
-          finished = true;
-          partial.duration = Math.max(0, performance.now() - turnStartMs);
-          ensureStart();
-          closeOpenBlock();
-          const reason = ev.aborted ? "aborted" : "error";
-          partial.stopReason = reason;
-          partial.errorMessage = ev.message || "Antigravity ACP error";
-          const errMsg = snapshotPartial(partial, -1);
-          stream.push({ type: "error", reason, error: errMsg });
-          stream.end(errMsg);
-          cleanup();
-          if (!hasExplicitSession) {
-            bridge.notify("close_session", { sessionId });
-          }
+          emitTerminalError(ev.message, ev.aborted ? "aborted" : "error");
           break;
         }
       }
@@ -592,38 +545,19 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
     const rawSystemPrompt = context?.systemPrompt || null;
 
     // Delta cache for persistent sessions: skip re-serializing unchanged 1 MB tools / 75 KB prompt.
-    let useCachedTools = false;
-    let useCachedSystemPrompt = false;
-    let toolsPayload = null;
-    let systemPromptPayload = null;
-
     const toolsSig = buildToolsSignature(rawTools);
     const sysSig = buildSystemPromptSignature(rawSystemPrompt);
-
-    if (hasExplicitSession) {
-      const prev = store.sessionIpcCache.get(sessionId);
-      if (prev && prev.toolsSig === toolsSig) {
-        useCachedTools = true;
-      } else {
-        toolsPayload = rawTools.map((t) => ({
+    const prevCache = hasExplicitSession ? store.sessionIpcCache.get(sessionId) : null;
+    const useCachedTools = Boolean(prevCache && prevCache.toolsSig === toolsSig);
+    const useCachedSystemPrompt = Boolean(prevCache && prevCache.sysSig === sysSig);
+    const toolsPayload = useCachedTools
+      ? null
+      : rawTools.map((t) => ({
           name: t.name,
           description: t.description || "",
-          parameters: t.parameters || { type: "object", properties: {} },
+          parameters: t.parameters ?? { type: "object", properties: {} },
         }));
-      }
-      if (prev && prev.sysSig === sysSig) {
-        useCachedSystemPrompt = true;
-      } else {
-        systemPromptPayload = rawSystemPrompt;
-      }
-    } else {
-      toolsPayload = rawTools.map((t) => ({
-        name: t.name,
-        description: t.description || "",
-        parameters: t.parameters || { type: "object", properties: {} },
-      }));
-      systemPromptPayload = rawSystemPrompt;
-    }
+    const systemPromptPayload = useCachedSystemPrompt ? null : rawSystemPrompt;
 
     const turnParams = {
       turnId,
@@ -632,9 +566,9 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
       reasoning: options.reasoning || null,
       disableReasoning: Boolean(options.disableReasoning || options.forceReasoningOff),
       cwd: resolvedCwd,
-      systemPrompt: useCachedSystemPrompt ? null : systemPromptPayload,
+      systemPrompt: systemPromptPayload,
       useCachedSystemPrompt,
-      tools: useCachedTools ? null : toolsPayload,
+      tools: toolsPayload,
       useCachedTools,
       toolChoice: options.toolChoice ?? null,
       ephemeral: !hasExplicitSession,
@@ -642,32 +576,15 @@ export function createStreamSimple({ bridge, store, pi, hostTui }) {
     };
 
     if (typeof options.onPayload === "function") {
-      try {
-        options.onPayload(turnParams);
-      } catch {}
+      try { options.onPayload(turnParams); } catch {}
     }
 
     bridge
       .request("start_turn", { params: turnParams })
       .then(() => {
-        if (hasExplicitSession) {
-          store.sessionIpcCache.set(sessionId, { toolsSig, sysSig });
-        }
+        if (hasExplicitSession) store.sessionIpcCache.set(sessionId, { toolsSig, sysSig });
       })
-      .catch((err) => {
-        if (finished) return;
-        pacer.flush();
-        finished = true;
-        partial.stopReason = "error";
-        partial.errorMessage = String(err?.message || err);
-        const errMsg = snapshotPartial(partial, -1);
-        stream.push({ type: "error", reason: "error", error: errMsg });
-        stream.end(errMsg);
-        cleanup();
-        if (!hasExplicitSession) {
-          bridge.notify("close_session", { sessionId });
-        }
-      });
+      .catch((err) => emitTerminalError(String(err?.message || err), "error"));
 
     return stream;
   };

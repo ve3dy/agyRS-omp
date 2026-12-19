@@ -42,6 +42,16 @@ export class ExtensionSessionStore {
     this.activeTurnActivity = NOOP_TURN_ACTIVITY;
   }
 
+  setLatestCtx(ctx) {
+    if (ctx === null) {
+      this.latestCtx = null;
+      return;
+    }
+    if (ctx && !isSubagentContext(ctx)) {
+      this.latestCtx = ctx;
+    }
+  }
+
   resetOnBridgeReset() {
     this.stopActiveTurnActivity();
     this.sessionIpcCache.clear();
@@ -104,11 +114,7 @@ export function createSessionLifecycleHandlers({
   sessionIpcCache = store?.sessionIpcCache,
   subagentSessionIds = store?.subagentSessionIds || new Set(),
   getLatestCtx = store ? () => store.latestCtx : () => null,
-  setLatestCtx = store
-    ? (ctx) => {
-        store.latestCtx = ctx;
-      }
-    : () => {},
+  setLatestCtx = store ? (ctx) => store.setLatestCtx(ctx) : () => {},
   defaultCwd,
   onWarmupResult,
   onForegroundStop = store ? () => store.stopActiveTurnActivity() : undefined,
@@ -116,6 +122,13 @@ export function createSessionLifecycleHandlers({
 }) {
   const activeMainAgents = new Set();
   const agentSessionIds = new Map();
+
+  const readContextIds = (ctx) => {
+    const agentKey = getContextAgentKey(ctx);
+    const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
+    const currSid = getContextSessionId(ctx);
+    return { agentKey, prevSid, currSid };
+  };
 
   const closeTrackedSession = (sessionId) => {
     if (!sessionId) return;
@@ -134,24 +147,28 @@ export function createSessionLifecycleHandlers({
     sessionIpcCache.clear();
   };
 
+  const registerAgentStart = (ctx) => {
+    const { agentKey, currSid: sid } = readContextIds(ctx);
+    if (agentKey && sid) {
+      agentSessionIds.set(agentKey, sid);
+    }
+    if (isSubagentContext(ctx)) {
+      if (sid) subagentSessionIds.add(sid);
+      return false;
+    }
+    if (sid) subagentSessionIds.delete(sid);
+    if (ctx) {
+      setLatestCtx(ctx);
+    }
+    if (agentKey) {
+      activeMainAgents.add(agentKey);
+    }
+    return true;
+  };
+
   return {
     onSessionStart(_event, ctx) {
-      const agentKey = getContextAgentKey(ctx);
-      const sid = getContextSessionId(ctx);
-      if (agentKey && sid) {
-        agentSessionIds.set(agentKey, sid);
-      }
-      if (isSubagentContext(ctx)) {
-        if (sid) subagentSessionIds.add(sid);
-        return;
-      }
-      if (sid) subagentSessionIds.delete(sid);
-      if (ctx) {
-        setLatestCtx(ctx);
-      }
-      if (agentKey) {
-        activeMainAgents.add(agentKey);
-      }
+      if (!registerAgentStart(ctx)) return;
       const activeProvider = ctx?.model?.provider || ctx?.session?.model?.provider;
       if (activeProvider === providerId) {
         bridge
@@ -164,28 +181,11 @@ export function createSessionLifecycleHandlers({
     },
 
     onAgentStart(_event, ctx) {
-      const agentKey = getContextAgentKey(ctx);
-      const sid = getContextSessionId(ctx);
-      if (agentKey && sid) {
-        agentSessionIds.set(agentKey, sid);
-      }
-      if (isSubagentContext(ctx)) {
-        if (sid) subagentSessionIds.add(sid);
-        return;
-      }
-      if (sid) subagentSessionIds.delete(sid);
-      if (ctx) {
-        setLatestCtx(ctx);
-      }
-      if (agentKey) {
-        activeMainAgents.add(agentKey);
-      }
+      registerAgentStart(ctx);
     },
 
     onSessionSwitch(_event, ctx) {
-      const agentKey = getContextAgentKey(ctx);
-      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
-      const currSid = getContextSessionId(ctx);
+      const { agentKey, prevSid, currSid } = readContextIds(ctx);
       if (isSubagentContext(ctx)) {
         if (prevSid) {
           subagentSessionIds.delete(prevSid);
@@ -211,16 +211,8 @@ export function createSessionLifecycleHandlers({
     },
 
     onSessionCompact(_event, ctx) {
-      const agentKey = getContextAgentKey(ctx);
-      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
-      const currSid = getContextSessionId(ctx);
-      if (isSubagentContext(ctx)) {
-        if (currSid) closeTrackedSession(currSid);
-        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
-        if (agentKey && currSid) agentSessionIds.set(agentKey, currSid);
-        return;
-      }
-      if (currSid || prevSid) {
+      const { agentKey, prevSid, currSid } = readContextIds(ctx);
+      if (isSubagentContext(ctx) || currSid || prevSid) {
         if (currSid) closeTrackedSession(currSid);
         if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
         if (agentKey && currSid) agentSessionIds.set(agentKey, currSid);
@@ -230,9 +222,7 @@ export function createSessionLifecycleHandlers({
     },
 
     async onSessionShutdown(_event, ctx) {
-      const agentKey = getContextAgentKey(ctx);
-      const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
-      const currSid = getContextSessionId(ctx);
+      const { agentKey, prevSid, currSid } = readContextIds(ctx);
       if (isSubagentContext(ctx)) {
         if (currSid) {
           subagentSessionIds.delete(currSid);

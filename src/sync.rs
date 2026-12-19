@@ -1,24 +1,14 @@
 use crate::acp::protocol::AcpUsage;
-use crate::config::ToolMode;
-use crate::mcp::bridge::{OmpToolDef, hash_json_value};
+use crate::mcp::bridge::hash_json_value;
+use crate::prompt_format::{
+    ContentPart, MAX_HISTORY_TRANSCRIPT_BYTES, append_message_as_acp_blocks,
+    append_transcript_message, build_history_transcript, format_tool_choice_directive,
+    iter_content_parts, tool_result_is_error,
+};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-
-/// Google Cloud Code's consumer OAuth endpoint rejects requests whose appended system
-/// prompt contains OMP's default identity phrasing with HTTP 429 RESOURCE_EXHAUSTED,
-/// and `agy acp` retries that 429 indefinitely without emitting an ACP error.
-const BLOCKED_OMP_IDENTITY: &str = "omp's trusted coding assistant";
-const SAFE_OMP_IDENTITY: &str = "the trusted coding assistant for omp";
-
-/// Total byte budget for `<omp_conversation_history>` replayed on a fresh/reconnected ACP session.
-/// Keeps history well below Antigravity's per-turn prompt truncation cap so the newest turns and
-/// the user's latest message are never tail-truncated.
-const MAX_HISTORY_TRANSCRIPT_BYTES: usize = 48_000;
-const MAX_HISTORY_MESSAGE_BYTES: usize = 8_000;
-const MAX_HISTORY_TOOL_RESULT_BYTES: usize = 3_000;
-const MAX_HISTORY_TOOL_ARGS_BYTES: usize = 1_000;
 
 /// Tracks cumulative ACP `turnUsage` within a single `session/prompt` and yields exact per-step
 /// deltas for each OMP assistant turn (intermediate `toolUse` turns and final `stop` turn).
@@ -75,75 +65,76 @@ struct SyncedMessage {
     has_tool_call_id: bool,
 }
 
-impl SyncedMessage {
-    fn from_value(m: &Value) -> Self {
-        let role = m
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let image_hashes = extract_image_hashes(m.get("content"));
-        let mut id_h = DefaultHasher::new();
-        "role".hash(&mut id_h);
-        role.hash(&mut id_h);
+fn compute_message_hashes(role: &str, m: &Value) -> (u64, u64, bool) {
+    let mut id_h = DefaultHasher::new();
+    "role".hash(&mut id_h);
+    role.hash(&mut id_h);
 
-        let mut body_hash = 0u64;
-        let mut has_tool_call_id = false;
+    let mut body_hash = 0u64;
+    let mut has_tool_call_id = false;
 
-        match role.as_str() {
-            "toolResult" => {
-                if let Some(tc_id) = m
-                    .get("toolCallId")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    has_tool_call_id = true;
-                    "toolCallId".hash(&mut id_h);
-                    tc_id.hash(&mut id_h);
-                }
-                if let Some(tool_name) = m.get("toolName").and_then(|v| v.as_str()) {
-                    "toolName".hash(&mut id_h);
-                    tool_name.hash(&mut id_h);
-                }
-                if let Some(is_error) = m.get("isError").and_then(|v| v.as_bool()) {
-                    "isError".hash(&mut id_h);
-                    is_error.hash(&mut id_h);
-                }
-                if !has_tool_call_id {
-                    body_hash = hash_normalized_text_content(m.get("content"));
-                }
+    match role {
+        "toolResult" => {
+            if let Some(tc_id) = m
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                has_tool_call_id = true;
+                "toolCallId".hash(&mut id_h);
+                tc_id.hash(&mut id_h);
             }
-            "assistant" => {
-                hash_assistant_visible_content(m.get("content"), &mut id_h);
+            if let Some(tool_name) = m.get("toolName").and_then(Value::as_str) {
+                "toolName".hash(&mut id_h);
+                tool_name.hash(&mut id_h);
             }
-            "bashExecution" => {
-                if let Some(command) = m.get("command").and_then(|v| v.as_str()) {
-                    "command".hash(&mut id_h);
-                    command.hash(&mut id_h);
-                }
-                body_hash = hash_str(m.get("output").and_then(|v| v.as_str()).unwrap_or(""));
-            }
-            "compactionSummary" | "branchSummary" => {
-                if let Some(summary) = m.get("summary").and_then(|v| v.as_str()) {
-                    "summary".hash(&mut id_h);
-                    summary.hash(&mut id_h);
-                }
-                if let Some(content) = m.get("content") {
-                    "content".hash(&mut id_h);
-                    hash_json_value(content, &mut id_h);
-                }
-            }
-            _ => {
-                // "user" and any other roles: hash text after stripping OMP image-omission markers.
-                let text_hash = hash_normalized_text_content(m.get("content"));
-                "text".hash(&mut id_h);
-                text_hash.hash(&mut id_h);
+            let is_error = tool_result_is_error(m);
+            "isError".hash(&mut id_h);
+            is_error.hash(&mut id_h);
+            if !has_tool_call_id {
+                body_hash = hash_normalized_text_content(m.get("content"));
             }
         }
+        "assistant" => {
+            hash_assistant_visible_content(m.get("content"), &mut id_h);
+        }
+        "bashExecution" => {
+            if let Some(command) = m.get("command").and_then(Value::as_str) {
+                "command".hash(&mut id_h);
+                command.hash(&mut id_h);
+            }
+            body_hash = hash_str(m.get("output").and_then(Value::as_str).unwrap_or(""));
+        }
+        "compactionSummary" | "branchSummary" => {
+            if let Some(summary) = m.get("summary").and_then(Value::as_str) {
+                "summary".hash(&mut id_h);
+                summary.hash(&mut id_h);
+            }
+            if let Some(content) = m.get("content") {
+                "content".hash(&mut id_h);
+                hash_json_value(content, &mut id_h);
+            }
+        }
+        _ => {
+            // "user" and any other roles: hash text after stripping OMP image-omission markers.
+            let text_hash = hash_normalized_text_content(m.get("content"));
+            "text".hash(&mut id_h);
+            text_hash.hash(&mut id_h);
+        }
+    }
+
+    (id_h.finish(), body_hash, has_tool_call_id)
+}
+
+impl SyncedMessage {
+    fn from_value(m: &Value) -> Self {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let (identity_hash, body_hash, has_tool_call_id) = compute_message_hashes(role, m);
+        let image_hashes = extract_image_hashes(m.get("content"));
 
         Self {
-            role,
-            identity_hash: id_h.finish(),
+            role: role.to_string(),
+            identity_hash,
             body_hash,
             image_hashes,
             has_tool_call_id,
@@ -151,26 +142,30 @@ impl SyncedMessage {
     }
 
     fn matches(&self, incoming: &Value) -> bool {
-        let cur = Self::from_value(incoming);
-        if self.role != cur.role || self.identity_hash != cur.identity_hash {
+        let incoming_role = incoming.get("role").and_then(Value::as_str).unwrap_or("");
+        if self.role != incoming_role {
+            return false;
+        }
+        let (identity_hash, body_hash, _) = compute_message_hashes(incoming_role, incoming);
+        if self.identity_hash != identity_hash {
             return false;
         }
         // Any remaining images in the historical message must be a subsequence of the originally
         // synced images (omitting older images for provider limits is allowed; replacing an image
         // with a different image is treated as divergence).
-        if !is_u64_subsequence(&cur.image_hashes, &self.image_hashes) {
+        if !image_hashes_match_subsequence(incoming.get("content"), &self.image_hashes) {
             return false;
         }
         match self.role.as_str() {
             "toolResult" if !self.has_tool_call_id => {
-                self.body_hash == cur.body_hash
+                self.body_hash == body_hash
                     || content_has_omp_pruning_marker(incoming.get("content"))
             }
             "bashExecution" => {
-                self.body_hash == cur.body_hash
+                self.body_hash == body_hash
                     || incoming
                         .get("output")
-                        .and_then(|v| v.as_str())
+                        .and_then(Value::as_str)
                         .is_some_and(str_has_omp_pruning_marker)
             }
             _ => true,
@@ -261,7 +256,7 @@ impl ConversationSync {
             // echo the model's own answer back to it as a user message!
             let mut skipped_leading_assistant = true;
             for m in unsynced {
-                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("");
                 if skipped_leading_assistant && role == "assistant" {
                     continue;
                 }
@@ -301,50 +296,48 @@ pub fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-fn is_u64_subsequence(needle: &[u64], haystack: &[u64]) -> bool {
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let mut hi = 0usize;
-    for &n in needle {
-        let mut found = false;
-        while hi < haystack.len() {
-            let cur = haystack[hi];
-            hi += 1;
-            if cur == n {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return false;
-        }
-    }
-    true
+fn hash_image_part(data: &str, mime: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    b"img\0".hash(&mut h);
+    data.hash(&mut h);
+    b"\0mime\0".hash(&mut h);
+    mime.hash(&mut h);
+    h.finish()
 }
 
 fn extract_image_hashes(content: Option<&Value>) -> Vec<u64> {
-    let Some(Value::Array(arr)) = content else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for item in arr {
-        if item.get("type").and_then(|v| v.as_str()) == Some("image") {
-            let mut h = DefaultHasher::new();
-            if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
-                data.hash(&mut h);
-            }
-            if let Some(mime) = item
-                .get("mimeType")
-                .or_else(|| item.get("mime_type"))
-                .and_then(|v| v.as_str())
-            {
-                mime.hash(&mut h);
-            }
-            out.push(h.finish());
+    for part in iter_content_parts(content) {
+        if let ContentPart::Image { data, mime } = part {
+            out.push(hash_image_part(data, mime));
         }
     }
     out
+}
+
+fn image_hashes_match_subsequence(content: Option<&Value>, expected: &[u64]) -> bool {
+    let mut hi = 0usize;
+    for part in iter_content_parts(content) {
+        if let ContentPart::Image { data, mime } = part {
+            if expected.is_empty() || hi >= expected.len() {
+                return false;
+            }
+            let h = hash_image_part(data, mime);
+            let mut found = false;
+            while hi < expected.len() {
+                let cur = expected[hi];
+                hi += 1;
+                if cur == h {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Returns true if `inside` (the text strictly inside `[...]`) is an OMP image-omission marker
@@ -406,64 +399,51 @@ fn strip_image_omission_markers(s: &str) -> Cow<'_, str> {
     }
 }
 
+fn line_is_omp_pruning_marker(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("[cut: local://")
+        || trimmed.starts_with("[display only: compacted/trimmed")
+        || ((trimmed.starts_with("... (") || trimmed.starts_with('['))
+            && trimmed.contains("lines: read local://"))
+}
+
 fn str_has_omp_pruning_marker(s: &str) -> bool {
-    s.contains("[cut: local://")
-        || s.contains("[display only: compacted/trimmed")
-        || s.contains("lines: read local://")
+    s.lines().any(line_is_omp_pruning_marker)
 }
 
 fn content_has_omp_pruning_marker(content: Option<&Value>) -> bool {
-    match content {
-        Some(Value::String(s)) => str_has_omp_pruning_marker(s),
-        Some(Value::Array(arr)) => arr.iter().any(|item| {
-            item.get("type").and_then(|v| v.as_str()) == Some("text")
-                && item
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(str_has_omp_pruning_marker)
-        }),
+    iter_content_parts(content).any(|part| match part {
+        ContentPart::Text(t) => str_has_omp_pruning_marker(t),
         _ => false,
-    }
+    })
 }
 
 fn hash_normalized_text_content(content: Option<&Value>) -> u64 {
     let mut h = DefaultHasher::new();
-    match content {
-        Some(Value::String(s)) => {
-            let cleaned = strip_image_omission_markers(s);
-            let trimmed = cleaned.trim();
-            if !trimmed.is_empty() {
-                "t".hash(&mut h);
-                trimmed.hash(&mut h);
-            }
-        }
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match kind {
-                    "text" => {
-                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                            let cleaned = strip_image_omission_markers(t);
-                            let trimmed = cleaned.trim();
-                            if !trimmed.is_empty() {
-                                "t".hash(&mut h);
-                                trimmed.hash(&mut h);
-                            }
-                        }
-                    }
-                    "image" => {}
-                    _ => {
-                        "other".hash(&mut h);
-                        hash_json_value(item, &mut h);
-                    }
+    for part in iter_content_parts(content) {
+        match part {
+            ContentPart::Text(t) => {
+                let cleaned = strip_image_omission_markers(t);
+                let trimmed = cleaned.trim();
+                if !trimmed.is_empty() {
+                    "t".hash(&mut h);
+                    trimmed.hash(&mut h);
                 }
             }
+            ContentPart::Image { .. } => {}
+            ContentPart::ToolCall { name, arguments } => {
+                "toolCall".hash(&mut h);
+                name.hash(&mut h);
+                if let Some(args) = arguments {
+                    hash_json_value(args, &mut h);
+                }
+            }
+            ContentPart::Thinking => {}
+            ContentPart::Other(val) => {
+                "other".hash(&mut h);
+                hash_json_value(val, &mut h);
+            }
         }
-        Some(other) if !other.is_null() => {
-            "raw".hash(&mut h);
-            hash_json_value(other, &mut h);
-        }
-        _ => {}
     }
     h.finish()
 }
@@ -476,9 +456,9 @@ fn hash_assistant_visible_content(content: Option<&Value>, h: &mut impl Hasher) 
         }
         Some(Value::Array(arr)) => {
             for item in arr {
-                match item.get("type").and_then(|v| v.as_str()) {
+                match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
                             "text".hash(h);
                             t.hash(h);
                         }
@@ -486,11 +466,11 @@ fn hash_assistant_visible_content(content: Option<&Value>, h: &mut impl Hasher) 
                     Some("toolCall") => {
                         "toolCall".hash(h);
                         item.get("id")
-                            .and_then(|v| v.as_str())
+                            .and_then(Value::as_str)
                             .unwrap_or("")
                             .hash(h);
                         item.get("name")
-                            .and_then(|v| v.as_str())
+                            .and_then(Value::as_str)
                             .unwrap_or("")
                             .hash(h);
                         if let Some(args) = item.get("arguments") {
@@ -512,460 +492,9 @@ fn hash_assistant_visible_content(content: Option<&Value>, h: &mut impl Hasher) 
     }
 }
 
-pub fn extract_system_prompt_text(val: Option<&Value>) -> Option<String> {
-    let val = val?;
-    match val {
-        Value::String(s) => {
-            if s.trim().is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
-        }
-        Value::Array(arr) => {
-            let mut parts = Vec::new();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        parts.push(s.to_string());
-                    }
-                } else if let Some(t) = item.get("text").and_then(|v| v.as_str())
-                    && !t.trim().is_empty() {
-                        parts.push(t.to_string());
-                    }
-            }
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("\n\n"))
-            }
-        }
-        Value::Object(obj) => obj
-            .get("text")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-pub fn sanitize_system_prompt_for_agy(prompt: &str) -> String {
-    let lower = prompt.to_ascii_lowercase();
-    let mut out = String::with_capacity(prompt.len());
-    let mut last = 0;
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(BLOCKED_OMP_IDENTITY) {
-        let idx = search_from + rel;
-        out.push_str(&prompt[last..idx]);
-        out.push_str(SAFE_OMP_IDENTITY);
-        last = idx + BLOCKED_OMP_IDENTITY.len();
-        search_from = last;
-    }
-    out.push_str(&prompt[last..]);
-    out
-}
-
-/// Construct the concise `systemPrompt.append` payload sent to `agy acp`.
-/// Because bridged tools keep their direct OMP names on MCP server `omp`, we never need to inject
-/// a giant 600-line tool-mapping table — only exceptions where sanitization altered a tool name.
-pub fn build_system_prompt_append(
-    omp_system_prompt: Option<&str>,
-    tool_mode: ToolMode,
-    tools: &[OmpToolDef],
-    renamed_tools: &[(String, String)],
-) -> String {
-    let mut out = String::new();
-    if let Some(sp) = omp_system_prompt
-        && !sp.trim().is_empty() {
-            out.push_str(sp.trim());
-            out.push_str("\n\n");
-        }
-
-    match tool_mode {
-        ToolMode::Bridged => {
-            if tools.is_empty() {
-                out.push_str(
-                    "[OMP Host Directives]\n\
-                     No tools are enabled for this turn. Respond directly with text only and do not call any tools.\n",
-                );
-            } else {
-                out.push_str(
-                    "[OMP Host Tool Bridge Directives]\n\
-                     You are acting as a model inside Oh-My-Pi (OMP). ALL built-in Antigravity tools \
-                     (`read_file`, `edit_file`, `write_file`, `run_command`, `search_web`, `invoke_subagent`, \
-                     `ask_question`, `update_steps`, etc.) are hard-blocked by the host.\n\
-                     Perform EVERY tool action exclusively via the bridged OMP MCP server listed in `<mcp_servers>` \
-                     (named `omp` or suffixed such as `omp_<id>` — always pass that exact server name as `ServerName`) \
-                     using `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"<omp_tool_name>\", Arguments={...})` \
-                     (or eager `mcp_omp_*` tools if exposed). Tool names on that server match the OMP tool names documented above verbatim.\n",
-                );
-                if !renamed_tools.is_empty() {
-                    out.push_str("Sanitized MCP tool name mappings (OMP -> bridged OMP MCP server):\n");
-                    for (omp_name, mcp_name) in renamed_tools {
-                        out.push_str(&format!("- `{omp_name}` -> `{mcp_name}`\n"));
-                    }
-                }
-            }
-        }
-        ToolMode::NativeAcp => {
-            out.push_str(
-                "[OMP Host Directives]\n\
-                 Running in native-acp tool mode inside Oh-My-Pi (OMP).\n",
-            );
-        }
-    }
-    out
-}
-
-fn format_tool_choice_directive(tool_choice: Option<&Value>) -> Option<String> {
-    let tc = tool_choice?;
-    match tc {
-        Value::String(s) => match s.as_str() {
-            "none" => Some(
-                "[OMP toolChoice=none] Do not call any tools on this turn; respond directly with text."
-                    .to_string(),
-            ),
-            "required" | "any" => Some(
-                "[OMP toolChoice=required] You MUST invoke an appropriate bridged tool on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`) on this turn."
-                    .to_string(),
-            ),
-            _ => None,
-        },
-        Value::Object(obj) => {
-            let name = obj
-                .get("name")
-                .or_else(|| tc.pointer("/function/name"))
-                .and_then(|v| v.as_str())?;
-            if name.trim().is_empty() {
-                return None;
-            }
-            Some(format!(
-                "[OMP toolChoice] You MUST call the bridged OMP tool `{name}` on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`) on this turn."
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn append_message_as_acp_blocks(blocks: &mut Vec<Value>, msg: &Value) {
-    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-    let content = msg.get("content");
-
-    // Non-standard OMP session message roles (bashExecution, compactionSummary, branchSummary, custom)
-    if !matches!(role, "user" | "assistant" | "toolResult") {
-        let mut s = String::new();
-        append_transcript_message(&mut s, msg);
-        if !s.is_empty() {
-            blocks.push(json!({ "type": "text", "text": s }));
-        }
-        return;
-    }
-
-    let role_header = match role {
-        "toolResult" => {
-            let tool_name = msg
-                .get("toolName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            let err_suffix = if msg
-                .get("isError")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                " (error)"
-            } else {
-                ""
-            };
-            Some(format!("[toolResult `{tool_name}`{err_suffix}]"))
-        }
-        "assistant" => Some("[assistant]".to_string()),
-        _ => None,
-    };
-
-    match content {
-        Some(Value::String(s)) => {
-            if !s.is_empty() {
-                let text = match &role_header {
-                    Some(hdr) => format!("{hdr}\n{s}"),
-                    None => s.clone(),
-                };
-                blocks.push(json!({ "type": "text", "text": text }));
-            }
-        }
-        Some(Value::Array(arr)) => {
-            let mut item_blocks = Vec::new();
-            let mut header_attached = false;
-            for item in arr {
-                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match kind {
-                    "text" => {
-                        if let Some(t) = item.get("text").and_then(|v| v.as_str())
-                            && !t.is_empty()
-                        {
-                            let text = if !header_attached
-                                && let Some(hdr) = &role_header
-                            {
-                                header_attached = true;
-                                format!("{hdr}\n{t}")
-                            } else {
-                                t.to_string()
-                            };
-                            item_blocks.push(json!({ "type": "text", "text": text }));
-                        }
-                    }
-                    "image" => {
-                        let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                        let mime = item
-                            .get("mimeType")
-                            .or_else(|| item.get("mime_type"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("image/png");
-                        if !data.is_empty() {
-                            item_blocks.push(json!({
-                                "type": "image",
-                                "data": data,
-                                "mimeType": mime
-                            }));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !item_blocks.is_empty()
-                && !header_attached
-                && let Some(hdr) = role_header
-            {
-                blocks.push(json!({ "type": "text", "text": hdr }));
-            }
-            blocks.extend(item_blocks);
-        }
-        _ => {
-            if role == "toolResult" {
-                let mut s = String::new();
-                append_transcript_message(&mut s, msg);
-                if !s.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": s }));
-                }
-            }
-        }
-    }
-}
-
-fn build_history_transcript(history: &[Value], max_bytes: usize) -> String {
-    const HEADER: &str = "<omp_conversation_history>\n";
-    const FOOTER: &str = "</omp_conversation_history>\n\nContinue from the latest message below:";
-    const OMISSION_RESERVE: usize = 80;
-
-    let mut entries: Vec<String> = Vec::with_capacity(history.len());
-    for m in history {
-        let mut entry = String::new();
-        append_transcript_message(&mut entry, m);
-        if !entry.is_empty() {
-            entries.push(entry);
-        }
-    }
-
-    let body_budget = max_bytes.saturating_sub(HEADER.len() + FOOTER.len() + OMISSION_RESERVE);
-    let mut kept_rev: Vec<String> = Vec::new();
-    let mut used = 0usize;
-
-    // Walk newest -> oldest so older turns are dropped first and the most recent context survives.
-    for entry in entries.iter().rev() {
-        if used + entry.len() <= body_budget {
-            used += entry.len();
-            kept_rev.push(entry.clone());
-        } else if kept_rev.is_empty() && body_budget > 0 {
-            let mut clipped = truncate_middle_utf8(entry, body_budget);
-            if !clipped.ends_with('\n') {
-                clipped.push('\n');
-            }
-            kept_rev.push(clipped);
-            break;
-        } else {
-            break;
-        }
-    }
-
-    let omitted = entries.len().saturating_sub(kept_rev.len());
-    let mut out = String::with_capacity(HEADER.len() + used + FOOTER.len() + OMISSION_RESERVE);
-    out.push_str(HEADER);
-    if omitted > 0 {
-        out.push_str(&format!(
-            "[... {omitted} older turn(s) omitted to fit context budget ...]\n"
-        ));
-    }
-    for entry in kept_rev.into_iter().rev() {
-        out.push_str(&entry);
-    }
-    out.push_str(FOOTER);
-    out
-}
-
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
-    let mut start = min_bytes.min(s.len());
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    start
-}
-
-fn truncate_middle_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    if max_bytes < 64 {
-        return s[..floor_char_boundary(s, max_bytes)].to_string();
-    }
-    // Use s.len() as upper bound for omitted byte count so exact_marker.len() <= max_marker_len.
-    let max_marker_len = format!("\n[... truncated {} bytes ...]\n", s.len()).len();
-    if max_bytes <= max_marker_len + 16 {
-        return s[..floor_char_boundary(s, max_bytes)].to_string();
-    }
-    let keep = max_bytes - max_marker_len;
-    let head_budget = (keep * 2) / 3;
-    let tail_budget = keep - head_budget;
-    let head_end = floor_char_boundary(s, head_budget);
-    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_budget));
-    if head_end >= tail_start {
-        return s[..floor_char_boundary(s, max_bytes)].to_string();
-    }
-    let actual_omitted = tail_start.saturating_sub(head_end);
-    let exact_marker = format!("\n[... truncated {actual_omitted} bytes ...]\n");
-    let mut out = String::with_capacity(head_end + exact_marker.len() + (s.len() - tail_start));
-    out.push_str(&s[..head_end]);
-    out.push_str(&exact_marker);
-    out.push_str(&s[tail_start..]);
-    out
-}
-
-fn append_transcript_message(out: &mut String, msg: &Value) {
-    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
-    match role {
-        "user" => {
-            let mut body = String::new();
-            append_text_extract(&mut body, msg.get("content"));
-            let body = truncate_middle_utf8(&body, MAX_HISTORY_MESSAGE_BYTES);
-            out.push_str("[user]\n");
-            out.push_str(&body);
-            if !body.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        "assistant" => {
-            let mut body = String::new();
-            if let Some(Value::Array(arr)) = msg.get("content") {
-                for item in arr {
-                    match item.get("type").and_then(|v| v.as_str()) {
-                        Some("text") => {
-                            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                                body.push_str(t);
-                                body.push('\n');
-                            }
-                        }
-                        Some("toolCall") => {
-                            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let args_raw = item
-                                .get("arguments")
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "null".to_string());
-                            let args = truncate_middle_utf8(&args_raw, MAX_HISTORY_TOOL_ARGS_BYTES);
-                            body.push_str(&format!("[called tool `{name}` with {args}]\n"));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let body = truncate_middle_utf8(&body, MAX_HISTORY_MESSAGE_BYTES);
-            out.push_str("[assistant]\n");
-            out.push_str(&body);
-            if !body.is_empty() && !body.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        "toolResult" => {
-            let name = msg
-                .get("toolName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            let mut body = String::new();
-            append_text_extract(&mut body, msg.get("content"));
-            let body = truncate_middle_utf8(&body, MAX_HISTORY_TOOL_RESULT_BYTES);
-            out.push_str(&format!("[toolResult `{name}`]\n"));
-            out.push_str(&body);
-            if !body.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        "bashExecution" => {
-            let cmd = msg.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let output_raw = msg.get("output").and_then(|v| v.as_str()).unwrap_or("");
-            let output = truncate_middle_utf8(output_raw, MAX_HISTORY_TOOL_RESULT_BYTES);
-            out.push_str(&format!("[user bash `{cmd}`]\n{output}\n"));
-        }
-        "compactionSummary" | "branchSummary" => {
-            let summary = msg
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .or_else(|| msg.get("content").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            if !summary.is_empty() {
-                let summary = truncate_middle_utf8(summary, MAX_HISTORY_MESSAGE_BYTES);
-                out.push_str(&format!("[{role}]\n{summary}\n"));
-            }
-        }
-        other => {
-            let mut buf = String::new();
-            append_text_extract(&mut buf, msg.get("content"));
-            if !buf.is_empty() {
-                let buf = truncate_middle_utf8(&buf, MAX_HISTORY_MESSAGE_BYTES);
-                out.push_str(&format!("[{other}]\n{buf}\n"));
-            }
-        }
-    }
-}
-
-fn append_text_extract(out: &mut String, content: Option<&Value>) {
-    match content {
-        Some(Value::String(s)) => out.push_str(s),
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if item.get("type").and_then(|v| v.as_str()) == Some("text") {
-                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                        out.push_str(t);
-                        out.push('\n');
-                    }
-                } else if item.get("type").and_then(|v| v.as_str()) == Some("image") {
-                    out.push_str("[image attachment]\n");
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn system_prompt_rewrites_blocked_omp_identity_phrase() {
-        let prompt = "You are OMP's trusted coding assistant.\n\n# Engineering\nKeep these rules.";
-        let sanitized = sanitize_system_prompt_for_agy(prompt.trim());
-        let append = build_system_prompt_append(Some(&sanitized), ToolMode::Bridged, &[], &[]);
-
-        assert!(!append.to_ascii_lowercase().contains(BLOCKED_OMP_IDENTITY));
-        assert!(append.starts_with("You are the trusted coding assistant for omp."));
-        assert!(append.contains("Keep these rules."));
-        assert!(append.contains("No tools are enabled"));
-    }
 
     #[test]
     fn multi_turn_sync_never_echoes_prior_assistant_message_as_user_prompt() {
@@ -1013,44 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn history_transcript_drops_oldest_turns_and_caps_huge_tool_outputs() {
-        let huge_output = "X".repeat(20_000);
-        let history = vec![
-            json!({"role": "user", "content": [{"type": "text", "text": "oldest-turn-marker"}]}),
-            json!({"role": "toolResult", "toolName": "bash", "content": [{"type": "text", "text": huge_output}]}),
-            json!({"role": "user", "content": [{"type": "text", "text": "recent-question-marker"}]}),
-            json!({"role": "assistant", "content": [{"type": "text", "text": "recent-answer-marker"}]}),
-        ];
-
-        let transcript = build_history_transcript(&history, 900);
-        assert!(transcript.len() <= 1024);
-        assert!(transcript.starts_with("<omp_conversation_history>\n"));
-        assert!(transcript.ends_with("</omp_conversation_history>\n\nContinue from the latest message below:"));
-        assert!(transcript.contains("older turn(s) omitted"));
-        assert!(!transcript.contains("oldest-turn-marker"));
-        assert!(transcript.contains("recent-question-marker"));
-        assert!(transcript.contains("recent-answer-marker"));
-
-        // Even inside a generous budget, individual huge tool outputs are bounded so they don't blow up prompts.
-        let full_budget = build_history_transcript(&history, MAX_HISTORY_TRANSCRIPT_BYTES);
-        assert!(full_budget.len() < 8_000);
-        assert!(full_budget.contains("truncated"));
-        assert!(full_budget.contains("recent-answer-marker"));
-    }
-
-    #[test]
-    fn bridged_system_prompt_mentions_suffixed_omp_server_name() {
-        let tools = vec![OmpToolDef {
-            name: "read".into(),
-            description: "Read file".into(),
-            parameters: json!({"type": "object"}),
-        }];
-        let append = build_system_prompt_append(None, ToolMode::Bridged, &tools, &[]);
-        assert!(append.contains("<mcp_servers>"));
-        assert!(append.contains("omp_<id>"));
-    }
-
-    #[test]
     fn usage_tracker_emits_exact_non_overlapping_deltas() {
         let mut tracker = UsageTracker::default();
         let u1 = AcpUsage {
@@ -1087,50 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn append_message_preserves_tool_result_and_assistant_array_framing() {
-        let mut blocks = Vec::new();
-        let tool_res = json!({
-            "role": "toolResult",
-            "toolName": "read",
-            "isError": true,
-            "content": [
-                {"type": "text", "text": "file not found"},
-                {"type": "image", "data": "BBBB", "mimeType": "image/png"}
-            ]
-        });
-        append_message_as_acp_blocks(&mut blocks, &tool_res);
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0]["text"], "[toolResult `read` (error)]\nfile not found");
-        assert_eq!(blocks[1]["type"], "image");
-        assert_eq!(blocks[1]["data"], "BBBB");
-
-        // Image-only toolResult still preserves framing header before the image block.
-        let mut img_only = Vec::new();
-        let tool_img = json!({
-            "role": "toolResult",
-            "toolName": "screenshot",
-            "isError": false,
-            "content": [
-                {"type": "image", "data": "CCCC", "mimeType": "image/jpeg"}
-            ]
-        });
-        append_message_as_acp_blocks(&mut img_only, &tool_img);
-        assert_eq!(img_only.len(), 2);
-        assert_eq!(img_only[0]["text"], "[toolResult `screenshot`]");
-        assert_eq!(img_only[1]["type"], "image");
-
-        // Assistant array content preserves [assistant] framing.
-        let mut asst_blocks = Vec::new();
-        let asst = json!({
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Sure, done."}]
-        });
-        append_message_as_acp_blocks(&mut asst_blocks, &asst);
-        assert_eq!(asst_blocks.len(), 1);
-        assert_eq!(asst_blocks[0]["text"], "[assistant]\nSure, done.");
-    }
-
-    #[test]
     fn prefix_matches_detects_tool_bash_and_summary_field_mutations() {
         let mut tool_sync = ConversationSync::new();
         let base_tool = json!({
@@ -1163,7 +610,8 @@ mod tests {
         bash_sync.commit(std::slice::from_ref(&bash1));
         let bash2 = json!({"role": "bashExecution", "command": "pwd", "output": "a"});
         let bash3 = json!({"role": "bashExecution", "command": "ls", "output": "b"});
-        let bash_trimmed = json!({"role": "bashExecution", "command": "ls", "output": "a\n[cut: local://1.log]"});
+        let bash_trimmed =
+            json!({"role": "bashExecution", "command": "ls", "output": "a\n[cut: local://1.log]"});
         assert!(!bash_sync.prefix_matches(&[bash2]));
         assert!(!bash_sync.prefix_matches(&[bash3]));
         assert!(bash_sync.prefix_matches(&[bash_trimmed]));
@@ -1176,21 +624,34 @@ mod tests {
     }
 
     #[test]
-    fn truncate_middle_utf8_never_exceeds_max_bytes() {
-        // Test across tight boundaries with ASCII and multi-byte UTF-8 characters.
-        let ascii = "a".repeat(200);
-        let multibyte = "🦀".repeat(50); // 200 bytes
-        for input in [&ascii, &multibyte] {
-            for max_bytes in [0, 1, 3, 16, 63, 64, 65, 80, 99, 100, 105, 199, 200] {
-                let out = truncate_middle_utf8(input, max_bytes);
-                assert!(
-                    out.len() <= max_bytes,
-                    "len {} exceeded max_bytes {max_bytes} for input len {}",
-                    out.len(),
-                    input.len()
-                );
-            }
-        }
+    fn mid_line_pruning_marker_prose_does_not_bypass_body_hash() {
+        let mut bash_sync = ConversationSync::new();
+        let bash1 = json!({"role": "bashExecution", "command": "rg marker", "output": "initial"});
+        bash_sync.commit(std::slice::from_ref(&bash1));
+
+        let mid_line_code = json!({
+            "role": "bashExecution",
+            "command": "rg marker",
+            "output": "let s = \"[cut: local://1.log]\"; // prose mention"
+        });
+        assert!(!bash_sync.prefix_matches(&[mid_line_code]));
+
+        let mut tool_sync = ConversationSync::new();
+        let tool1 = json!({
+            "role": "toolResult",
+            "toolName": "grep",
+            "isError": false,
+            "content": [{"type": "text", "text": "original"}]
+        });
+        tool_sync.commit(std::slice::from_ref(&tool1));
+
+        let tool_mid_line = json!({
+            "role": "toolResult",
+            "toolName": "grep",
+            "isError": false,
+            "content": [{"type": "text", "text": "docs mention [cut: local://9.log] inline"}]
+        });
+        assert!(!tool_sync.prefix_matches(&[tool_mid_line]));
     }
 
     #[test]
