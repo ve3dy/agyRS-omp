@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.8] - 2026-12-19
+
+### Fixes
+- **Spurious mid-turn `Aborted` caused by parked subagent disposal:** OMP reuses a single loaded extension instance (`preloadedExtensions`) across the main session and all spawned subagents/advisors. Previously, when OMP retired an idle subagent and emitted `session_shutdown`, `plugin/index.js` closed every tracked session and shut down the shared `agyrs-omp` sidecar, abruptly aborting active turns on the main session and sibling subagents. Subagent `session_shutdown`, `session_compact`, and `session_switch` events now close only that subagent's own ACP session without touching the shared sidecar or other active sessions, and subagent `session_start`/`agent_start` events no longer overwrite interactive UI context or trigger redundant warmups.
+- **Non-blocking ACP session teardown:** Released the `Runtime::acp` mutex before awaiting `session/close` in `Runtime::close_session` so retiring subagent sessions never block concurrent turns.
+
 ## [0.1.7] - 2026-12-19
 
 ### Fixes
