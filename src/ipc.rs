@@ -116,7 +116,46 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<Value>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<OutboundEvent>();
 
-    let runtime = Runtime::new(config, event_tx).await?;
+    let startup_update_check = config.auto_update_check;
+    let startup_auto_update = config.auto_update;
+    let runtime = Runtime::new(config, event_tx.clone()).await?;
+
+    // Check immediately on startup (non-blocking, ETag-conditional, no 24h wait) and auto-install
+    // in the background on installed binaries just like OMP's own auto-updater.
+    let update_task = if startup_update_check {
+        let update_event_tx = event_tx.clone();
+        Some(tokio::spawn(async move {
+            if let Some(outcome) = updater::run_startup_auto_update(startup_auto_update).await {
+                let ev = match outcome {
+                    updater::BackgroundUpdateOutcome::Updated {
+                        current_version,
+                        latest_version,
+                        message,
+                    } => OutboundEvent::UpdateStatus {
+                        state: "updated".to_string(),
+                        current_version,
+                        latest_version,
+                        message,
+                        restart_required: true,
+                    },
+                    updater::BackgroundUpdateOutcome::Available {
+                        current_version,
+                        latest_version,
+                        message,
+                    } => OutboundEvent::UpdateStatus {
+                        state: "available".to_string(),
+                        current_version,
+                        latest_version,
+                        message,
+                        restart_required: false,
+                    },
+                };
+                let _ = update_event_tx.send(ev);
+            }
+        }))
+    } else {
+        None
+    };
 
     // Dedicated stdout writer (NDJSON)
     let writer_task = tokio::spawn(async move {
@@ -300,8 +339,12 @@ pub async fn run_ipc_server(config: PluginConfig) -> Result<()> {
         }
     }
 
+    if let Some(handle) = update_task {
+        handle.abort();
+    }
     runtime.shutdown().await;
     drop(runtime);
+    drop(event_tx);
     drop(reply_tx);
     let _ = writer_task.await;
     Ok(())
@@ -328,16 +371,9 @@ async fn dispatch_command(runtime: Arc<Runtime>, cmd: IpcCommand) -> Result<Valu
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             runtime.warmup(&cwd).await?;
             let models = runtime.get_omp_models().await;
-            let cfg = runtime.config_snapshot().await;
-            let update_check = if cfg.auto_update_check {
-                updater::check_for_update(false).await.ok()
-            } else {
-                None
-            };
             Ok(json!({
                 "warm": true,
-                "models": models,
-                "update": update_check
+                "models": models
             }))
         }
         IpcCommand::RefreshModels { cwd } => {

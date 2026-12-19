@@ -171,10 +171,11 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `disable_telemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |
 | `isolate_gemini_dir` | `true` | Isolate `--gemini-dir` and install `PreToolUse` `hook-guard` |
 | `include_default_customizations` | `false` | Pass `--include-default-customizations=false` for faster boot and smaller baseline prompt |
-| `auto_update_check` | `true` | Background 24h update check against GitHub Releases |
+| `auto_update_check` | `true` | Immediate background startup update check against GitHub Releases (ETag-conditional, no 24h wait) |
+| `auto_update` | `true` | Automatically download, SHA-256 verify, and install updates in the background on startup (skipped in git checkouts) |
 | `extra_args` | `[]` | Additional flags passed to `agy acp` |
 
-Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_ACCOUNT`, `AGYRS_OMP_AUTO_FAILOVER`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_GITHUB_TOKEN`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
+Environment overrides: `AGYRS_OMP_AGY_BIN`, `AGYRS_OMP_ACCOUNT`, `AGYRS_OMP_AUTO_FAILOVER`, `AGYRS_OMP_TOOL_MODE`, `AGYRS_OMP_PERMISSION_MODE`, `AGYRS_OMP_DANGEROUSLY_SKIP_PERMISSIONS`, `AGYRS_OMP_ISOLATE_GEMINI_DIR`, `AGYRS_OMP_NO_UPDATE_CHECK`, `AGYRS_OMP_AUTO_UPDATE`, `AGYRS_OMP_NO_AUTO_UPDATE`, `AGYRS_OMP_GITHUB_TOKEN`, `AGYRS_OMP_BIN`, `AGYRS_OMP_STATE_DIR`, `AGYRS_OMP_LOG`, `AGYRS_OMP_DEBUG=1`.
 
 ### Notes
 

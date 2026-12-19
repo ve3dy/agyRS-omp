@@ -136,6 +136,18 @@ export default async function agyrsOmpExtension(pi) {
             pi.logger?.info?.(notice);
           }
         }
+      } else if (msg.event === "update_status") {
+        const notice = typeof msg.message === "string" ? msg.message.trim() : "";
+        if (notice && !store.notifiedUpdate) {
+          if (typeof store.latestCtx?.ui?.notify === "function") {
+            store.notifiedUpdate = true;
+            store.pendingUpdateNotice = null;
+            store.latestCtx.ui.notify(notice);
+          } else {
+            store.pendingUpdateNotice = notice;
+            pi.logger?.info?.(notice);
+          }
+        }
       }
     },
     () => {

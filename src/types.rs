@@ -97,6 +97,16 @@ pub enum OutboundEvent {
         #[serde(rename = "cooldownSecs", skip_serializing_if = "Option::is_none")]
         cooldown_secs: Option<u64>,
     },
+    UpdateStatus {
+        state: String,
+        #[serde(rename = "currentVersion")]
+        current_version: String,
+        #[serde(rename = "latestVersion")]
+        latest_version: String,
+        message: String,
+        #[serde(rename = "restartRequired")]
+        restart_required: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

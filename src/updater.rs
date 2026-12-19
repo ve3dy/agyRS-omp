@@ -1,5 +1,7 @@
 use crate::config::{now_ms, update_check_path};
-use crate::fs_util::{write_file_atomic, write_private_file_atomic};
+use crate::fs_util::{
+    create_private_dir_all, state_dir, write_file_atomic, write_private_file_atomic,
+};
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -8,9 +10,13 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tracing::{debug, info, warn};
 
 pub const GITHUB_REPO: &str = "ve3dy/agyRS-omp";
-const UPDATE_CHECK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// Short burst-dedup window so back-to-back startup + doctor calls don't double-hit GitHub,
+/// while every fresh OMP launch checks immediately via ETag (`If-None-Match`, 0 rate-limit cost on 304).
+const UPDATE_CHECK_MIN_INTERVAL_MS: u64 = 60 * 1000;
+const UPDATE_LOCK_STALE_SECS: u64 = 300;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
@@ -38,6 +44,73 @@ pub struct UpdateCheckResult {
     pub checked_at_ms: u64,
     #[serde(default)]
     pub assets: Vec<ReleaseAssetInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundUpdateOutcome {
+    /// A newer release was downloaded, verified, and atomically installed in the background.
+    Updated {
+        current_version: String,
+        latest_version: String,
+        message: String,
+    },
+    /// A newer release exists, but background auto-install was skipped or unavailable
+    /// (e.g., running from a git source checkout, `auto_update = false`, or missing asset).
+    Available {
+        current_version: String,
+        latest_version: String,
+        message: String,
+    },
+}
+
+/// Non-blocking cross-process lockfile so concurrent OMP launches never race two downloads
+/// or two binary/plugin swaps at the same time.
+struct UpdateFileLock {
+    path: PathBuf,
+}
+
+impl UpdateFileLock {
+    fn try_acquire() -> Option<Self> {
+        let dir = state_dir();
+        create_private_dir_all(&dir).ok()?;
+        let lock_path = dir.join(".update.lock");
+
+        for _ in 0..2 {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(_) => return Some(Self { path: lock_path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default()
+                            > Duration::from_secs(UPDATE_LOCK_STALE_SECS)
+                    {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for UpdateFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,43 +298,116 @@ fn download_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("failed to build download HTTP client")
 }
 
+fn refresh_cached_for_current_version(
+    mut cached: UpdateCheckResult,
+    now: u64,
+    current_ver: &str,
+) -> UpdateCheckResult {
+    cached.current_version = current_ver.to_string();
+    cached.update_available = cached
+        .latest_version
+        .as_deref()
+        .is_some_and(|v| compare_semver(v, current_ver) == std::cmp::Ordering::Greater);
+    if cached
+        .installed_version
+        .as_deref()
+        .is_some_and(|v| compare_semver(v, current_ver) != std::cmp::Ordering::Greater)
+    {
+        cached.installed_version = None;
+    }
+    cached.checked_at_ms = now;
+    cached
+}
+
+fn cache_is_within_burst_window(
+    cached: &UpdateCheckResult,
+    now: u64,
+    current_ver: &str,
+) -> bool {
+    cached.current_version == current_ver
+        && now.saturating_sub(cached.checked_at_ms) < UPDATE_CHECK_MIN_INTERVAL_MS
+}
+
 /// Check GitHub Releases for a newer version of `agyrs-omp`.
-/// When `force` is false, caches results for 24 hours in `update-check.json`.
+///
+/// Uses conditional `If-None-Match` (ETag) requests so fresh startups detect newly published
+/// releases immediately without waiting 24 hours and without consuming GitHub's unauthenticated
+/// API rate limit when nothing changed (`304 Not Modified`). A short 60-second burst guard avoids
+/// duplicate requests when startup and `doctor` run back-to-back.
 pub async fn check_for_update(force: bool) -> Result<UpdateCheckResult> {
     let now = now_ms();
+    let current_ver = current_version();
+    let cached = load_cached_check();
     if !force
-        && let Some(cached) = load_cached_check()
-        && cached.current_version == current_version()
-        && now.saturating_sub(cached.checked_at_ms) < UPDATE_CHECK_TTL_MS
+        && let Some(c) = &cached
+        && cache_is_within_burst_window(c, now, current_ver)
     {
-        return Ok(cached);
+        return Ok(c.clone());
     }
 
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let client = github_api_client(HTTP_TIMEOUT)?;
-    let resp = client
+    let mut req = client
         .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("failed to query GitHub Releases")?;
+        .header("Accept", "application/vnd.github+json");
+    if !force
+        && let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref())
+        && !etag.trim().is_empty()
+    {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag.trim());
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            if !force && let Some(c) = cached {
+                let checked_at = c.checked_at_ms;
+                return Ok(refresh_cached_for_current_version(c, checked_at, current_ver));
+            }
+            return Err(err).context("failed to query GitHub Releases");
+        }
+    };
+
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some(c) = cached
+    {
+        let refreshed = refresh_cached_for_current_version(c, now, current_ver);
+        save_cached_check(&refreshed);
+        return Ok(refreshed);
+    }
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         let res = UpdateCheckResult {
-            current_version: current_version().to_string(),
+            current_version: current_ver.to_string(),
             latest_version: None,
             update_available: false,
             release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
             checked_at_ms: now,
             assets: vec![],
+            etag: None,
+            installed_version: None,
         };
         save_cached_check(&res);
         return Ok(res);
     }
 
     if !resp.status().is_success() {
-        anyhow::bail!("GitHub Releases API returned HTTP {}", resp.status());
+        let status = resp.status();
+        if !force && let Some(c) = cached {
+            debug!("GitHub Releases API returned HTTP {status}; falling back to cached update info");
+            let checked_at = c.checked_at_ms;
+            return Ok(refresh_cached_for_current_version(c, checked_at, current_ver));
+        }
+        anyhow::bail!("GitHub Releases API returned HTTP {status}");
     }
+
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let rel: GitHubRelease = resp
         .json()
@@ -269,7 +415,7 @@ pub async fn check_for_update(force: bool) -> Result<UpdateCheckResult> {
         .context("failed to parse GitHub Release JSON")?;
     let latest_clean = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let update_available =
-        compare_semver(&latest_clean, current_version()) == std::cmp::Ordering::Greater;
+        compare_semver(&latest_clean, current_ver) == std::cmp::Ordering::Greater;
 
     let assets = rel
         .assets
@@ -280,16 +426,195 @@ pub async fn check_for_update(force: bool) -> Result<UpdateCheckResult> {
         })
         .collect();
 
+    let prev_installed = cached.and_then(|c| c.installed_version).filter(|v| {
+        v == &latest_clean && compare_semver(v, current_ver) == std::cmp::Ordering::Greater
+    });
+
     let res = UpdateCheckResult {
-        current_version: current_version().to_string(),
+        current_version: current_ver.to_string(),
         latest_version: Some(latest_clean),
         update_available,
         release_url: rel.html_url,
         checked_at_ms: now,
         assets,
+        etag,
+        installed_version: prev_installed,
     };
     save_cached_check(&res);
     Ok(res)
+}
+
+fn find_platform_release_asset(check: &UpdateCheckResult) -> Option<ReleaseAssetInfo> {
+    platform_asset_name().and_then(|want| {
+        check
+            .assets
+            .iter()
+            .find(|a| a.name == want)
+            .cloned()
+    })
+}
+
+fn should_auto_install_in_background(
+    auto_update: bool,
+    in_git_checkout: bool,
+    has_platform_asset: bool,
+) -> bool {
+    auto_update && !in_git_checkout && has_platform_asset
+}
+
+async fn apply_release_archive_from_check(
+    check: &UpdateCheckResult,
+    latest: &str,
+    archive_asset: &ReleaseAssetInfo,
+) -> Result<UpdateApplyResult> {
+    let client = download_client(DOWNLOAD_TIMEOUT)?;
+
+    // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
+    let checksums: Option<HashMap<String, String>> = if let Some(sum_asset) = check
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    {
+        let sum_url = validate_github_download_url(&sum_asset.download_url)?;
+        let text = client
+            .get(sum_url)
+            .send()
+            .await
+            .context("failed to download SHA256SUMS.txt")?
+            .error_for_status()?
+            .text()
+            .await?;
+        Some(parse_sha256sums(&text))
+    } else {
+        None
+    };
+
+    let current_exe =
+        std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
+
+    let archive_bytes = download_verified_asset(
+        &client,
+        archive_asset,
+        checksums.as_ref(),
+        &archive_asset.name,
+    )
+    .await?;
+
+    // Extract and validate binary, package.json, and all plugin JS modules in memory BEFORE
+    // touching disk so a corrupt archive or manifest mismatch never leaves binary and JS out of sync.
+    let bundle = extract_release_bundle(&archive_asset.name, &archive_bytes)?;
+
+    let installed_plugin_dir = detect_installed_plugin_dir(&current_exe);
+    let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
+    if let Some(plugin_dir) = installed_plugin_dir.as_deref()
+        && detect_git_repo_root().is_none()
+        && let Some(install_root) = plugin_dir.parent()
+    {
+        let pkg_path = install_root.join("package.json");
+        if pkg_path.is_file() {
+            pending_package_json = Some((pkg_path, bundle.package_json.clone()));
+        }
+    }
+
+    let plugin_update = installed_plugin_dir
+        .as_deref()
+        .map(|dir| (dir, bundle.plugin_files.as_slice()));
+    let pkg_update = pending_package_json
+        .as_ref()
+        .map(|(path, bytes)| (path.as_path(), bytes.as_ref()));
+
+    commit_staged_update(&current_exe, &bundle.binary, plugin_update, pkg_update)?;
+
+    let mut updated_cache = check.clone();
+    updated_cache.installed_version = Some(latest.to_string());
+    save_cached_check(&updated_cache);
+
+    Ok(UpdateApplyResult {
+        updated: true,
+        current_version: check.current_version.clone(),
+        latest_version: Some(latest.to_string()),
+        method: format!("release-archive ({})", archive_asset.name),
+        restart_required: true,
+        message: format!(
+            "Updated agyrs-omp v{} -> v{} ({}). Restart OMP to load the new binary.",
+            check.current_version, latest, archive_asset.name
+        ),
+    })
+}
+
+/// Check for a newer release on startup (without a 24h wait) and, when `auto_update` is enabled
+/// on an installed binary (never inside a git source checkout), download, SHA-256 verify, and
+/// atomically install it in the background — matching OMP's own background auto-updater.
+pub async fn run_startup_auto_update(auto_update: bool) -> Option<BackgroundUpdateOutcome> {
+    let _lock = UpdateFileLock::try_acquire()?;
+    let check = match check_for_update(false).await {
+        Ok(c) => c,
+        Err(err) => {
+            debug!("startup update check skipped/failed: {err:#}");
+            return None;
+        }
+    };
+
+    if !check.update_available {
+        return None;
+    }
+    let latest = check.latest_version.clone()?;
+    let current = check.current_version.clone();
+
+    if check.installed_version.as_deref() == Some(latest.as_str()) {
+        return Some(BackgroundUpdateOutcome::Updated {
+            message: format!(
+                "Updated agyrs-omp v{current} -> v{latest} in the background. Restart OMP to use the new version."
+            ),
+            current_version: current,
+            latest_version: latest,
+        });
+    }
+
+    let archive_asset = find_platform_release_asset(&check);
+    let in_git_checkout = detect_git_repo_root().is_some();
+
+    if should_auto_install_in_background(auto_update, in_git_checkout, archive_asset.is_some())
+        && let Some(asset) = archive_asset
+    {
+        info!(
+            current = %current,
+            latest = %latest,
+            asset = %asset.name,
+            "auto-updating agyrs-omp in the background"
+        );
+        match apply_release_archive_from_check(&check, &latest, &asset).await {
+            Ok(_) => {
+                info!(
+                    current = %current,
+                    latest = %latest,
+                    "background auto-update completed; restart OMP to load new version"
+                );
+                return Some(BackgroundUpdateOutcome::Updated {
+                    message: format!(
+                        "Updated agyrs-omp v{current} -> v{latest} in the background. Restart OMP to use the new version."
+                    ),
+                    current_version: current,
+                    latest_version: latest,
+                });
+            }
+            Err(err) => {
+                warn!(
+                    current = %current,
+                    latest = %latest,
+                    "background auto-update failed; falling back to update notification: {err:#}"
+                );
+            }
+        }
+    }
+
+    Some(BackgroundUpdateOutcome::Available {
+        message: format!(
+            "agyrs-omp v{latest} available (current v{current}) — run /agyrs update"
+        ),
+        current_version: current,
+        latest_version: latest,
+    })
 }
 
 /// Apply an update from GitHub Releases (verifying SHA-256 checksums) or via git/cargo for
@@ -322,84 +647,8 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
         });
     }
 
-    let target_asset = platform_asset_name().and_then(|want| {
-        check
-            .assets
-            .iter()
-            .find(|a| a.name == want)
-            .cloned()
-    });
-
-    if let Some(archive_asset) = target_asset {
-        let client = download_client(DOWNLOAD_TIMEOUT)?;
-
-        // Fetch SHA256SUMS.txt if attached to the release and verify strictly.
-        let checksums: Option<HashMap<String, String>> = if let Some(sum_asset) = check
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-        {
-            let sum_url = validate_github_download_url(&sum_asset.download_url)?;
-            let text = client
-                .get(sum_url)
-                .send()
-                .await
-                .context("failed to download SHA256SUMS.txt")?
-                .error_for_status()?
-                .text()
-                .await?;
-            Some(parse_sha256sums(&text))
-        } else {
-            None
-        };
-
-        let current_exe =
-            std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
-
-        let archive_bytes = download_verified_asset(
-            &client,
-            &archive_asset,
-            checksums.as_ref(),
-            &archive_asset.name,
-        )
-        .await?;
-
-        // Extract and validate binary, package.json, and all plugin JS modules in memory BEFORE
-        // touching disk so a corrupt archive or manifest mismatch never leaves binary and JS out of sync.
-        let bundle = extract_release_bundle(&archive_asset.name, &archive_bytes)?;
-
-        let installed_plugin_dir = detect_installed_plugin_dir(&current_exe);
-        let mut pending_package_json: Option<(PathBuf, Bytes)> = None;
-        if let Some(plugin_dir) = installed_plugin_dir.as_deref()
-            && detect_git_repo_root().is_none()
-            && let Some(install_root) = plugin_dir.parent()
-        {
-            let pkg_path = install_root.join("package.json");
-            if pkg_path.is_file() {
-                pending_package_json = Some((pkg_path, bundle.package_json.clone()));
-            }
-        }
-
-        let plugin_update = installed_plugin_dir
-            .as_deref()
-            .map(|dir| (dir, bundle.plugin_files.as_slice()));
-        let pkg_update = pending_package_json
-            .as_ref()
-            .map(|(path, bytes)| (path.as_path(), bytes.as_ref()));
-
-        commit_staged_update(&current_exe, &bundle.binary, plugin_update, pkg_update)?;
-
-        return Ok(UpdateApplyResult {
-            updated: true,
-            current_version: check.current_version.clone(),
-            latest_version: Some(latest.clone()),
-            method: format!("release-archive ({})", archive_asset.name),
-            restart_required: true,
-            message: format!(
-                "Updated agyrs-omp v{} -> v{} ({}). Restart OMP to load the new binary.",
-                check.current_version, latest, archive_asset.name
-            ),
-        });
+    if let Some(archive_asset) = find_platform_release_asset(&check) {
+        return apply_release_archive_from_check(&check, latest, &archive_asset).await;
     }
 
     if let Some(repo_root) = detect_git_repo_root() {
@@ -1070,6 +1319,44 @@ mod tests {
         assert_eq!(compare_semver("0.2.0-rc.1", "0.2.0-beta.9"), Ordering::Greater);
         assert_eq!(compare_semver("0.2.0", "0.2.0-rc.1"), Ordering::Greater);
         assert_eq!(compare_semver("1.0.0", "0.9.9"), Ordering::Greater);
+    }
+
+    #[test]
+    fn startup_check_uses_short_burst_window_and_recomputes_cached_304_state() {
+        let now = 1_000_000_000;
+        let cached = UpdateCheckResult {
+            current_version: "0.2.0".to_string(),
+            latest_version: Some("0.2.1".to_string()),
+            update_available: true,
+            release_url: Some("https://github.com/ve3dy/agyRS-omp/releases/tag/v0.2.1".to_string()),
+            checked_at_ms: now - 10_000,
+            assets: vec![],
+            etag: Some("W/\"abc123\"".to_string()),
+            installed_version: Some("0.2.1".to_string()),
+        };
+
+        // Within 60s burst window -> short-circuit allowed.
+        assert!(cache_is_within_burst_window(&cached, now, "0.2.0"));
+        // After 60s (no 24h wait!) -> must re-check with ETag immediately.
+        assert!(!cache_is_within_burst_window(
+            &cached,
+            now + UPDATE_CHECK_MIN_INTERVAL_MS,
+            "0.2.0"
+        ));
+        // After restarting into v0.2.1, 304 refresh clears stale update_available & installed_version.
+        let refreshed = refresh_cached_for_current_version(cached, now + 90_000, "0.2.1");
+        assert_eq!(refreshed.current_version, "0.2.1");
+        assert!(!refreshed.update_available);
+        assert_eq!(refreshed.installed_version, None);
+        assert_eq!(refreshed.etag.as_deref(), Some("W/\"abc123\""));
+    }
+
+    #[test]
+    fn background_auto_install_skips_git_checkouts_and_respects_config() {
+        assert!(should_auto_install_in_background(true, false, true));
+        assert!(!should_auto_install_in_background(false, false, true));
+        assert!(!should_auto_install_in_background(true, true, true));
+        assert!(!should_auto_install_in_background(true, false, false));
     }
 
     #[test]

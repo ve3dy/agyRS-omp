@@ -2599,3 +2599,30 @@ test("buildToolsSignature normalizes undefined in arrays, default parameters, an
   const sigCircular = buildToolsSignature([{ name: "cyc", parameters: circular }]);
   assert.match(sigCircular, /^1:[0-9a-f]{64}$/);
 });
+
+test("ExtensionSessionStore queues early update_status notice and delivers it once main UI attaches", () => {
+  const store = new ExtensionSessionStore();
+  const notices = [];
+
+  store.pendingUpdateNotice = "Updated agyrs-omp v0.2.0 -> v0.2.1 in the background. Restart OMP to use the new version.";
+
+  // Subagent ctx must NOT consume or flush the main UI update notice.
+  store.setLatestCtx({
+    agent: { kind: "subagent", depth: 1, id: "sub-1" },
+    ui: { notify: (msg) => notices.push(`sub:${msg}`) },
+  });
+  assert.equal(notices.length, 0);
+  assert.equal(store.notifiedUpdate, false);
+
+  // Main UI ctx flushes the pending notice exactly once.
+  const mainCtx = {
+    agent: { kind: "main", depth: 0, id: "main-1" },
+    ui: { notify: (msg) => notices.push(msg) },
+  };
+  store.setLatestCtx(mainCtx);
+  store.setLatestCtx(mainCtx);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /Updated agyrs-omp v0\.2\.0 -> v0\.2\.1/);
+  assert.equal(store.notifiedUpdate, true);
+  assert.equal(store.pendingUpdateNotice, null);
+});

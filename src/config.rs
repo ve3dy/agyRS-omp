@@ -105,6 +105,7 @@ pub struct PluginConfig {
     pub isolate_gemini_dir: bool,
     pub include_default_customizations: bool,
     pub auto_update_check: bool,
+    pub auto_update: bool,
     pub extra_args: Vec<String>,
 }
 
@@ -130,6 +131,7 @@ impl Default for PluginConfig {
             isolate_gemini_dir: true,
             include_default_customizations: false,
             auto_update_check: true,
+            auto_update: true,
             extra_args: Vec::new(),
         }
     }
@@ -230,6 +232,17 @@ impl PluginConfig {
             && parse_env_bool(&val) == Some(true)
         {
             cfg.auto_update_check = false;
+            cfg.auto_update = false;
+        }
+        if let Ok(val) = std::env::var("AGYRS_OMP_NO_AUTO_UPDATE")
+            && parse_env_bool(&val) == Some(true)
+        {
+            cfg.auto_update = false;
+        }
+        if let Ok(val) = std::env::var("AGYRS_OMP_AUTO_UPDATE")
+            && let Some(b) = parse_env_bool(&val)
+        {
+            cfg.auto_update = b;
         }
         if let Ok(val) = std::env::var("AGYRS_OMP_AUTO_FAILOVER")
             && let Some(b) = parse_env_bool(&val)

@@ -23,6 +23,7 @@ export class ExtensionSessionStore {
     this.turnCounter = 0;
     this.registeredModels = [];
     this.notifiedUpdate = false;
+    this.pendingUpdateNotice = null;
   }
 
   nextTurnId(prefix = "t") {
@@ -49,6 +50,12 @@ export class ExtensionSessionStore {
     }
     if (ctx && !isSubagentContext(ctx)) {
       this.latestCtx = ctx;
+      if (this.pendingUpdateNotice && !this.notifiedUpdate && typeof ctx.ui?.notify === "function") {
+        const notice = this.pendingUpdateNotice;
+        this.pendingUpdateNotice = null;
+        this.notifiedUpdate = true;
+        ctx.ui.notify(notice);
+      }
     }
   }
 
