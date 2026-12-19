@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.7] - 2026-12-19
+
+### Fixes
+- **ACP prompt cancellation race (`-32603: the running prompt is being cancelled`):** Park cancelled ACP prompt streams and wait for cancellation to settle before issuing the next `session/prompt`, defer MCP `toolResult` resolution until `!has_user_steering` so mid-tool-batch rule injections or steering interrupts do not unblock a doomed turn before cancelling it, and retry transparently with cancellable backoff if `agy acp` still reports an active cancellation before emitting content.
+- **Gemini Helium offline fallback:** Added `gemini-helium` (`Gemini Helium`) to offline fallback model catalogs in `src/config.rs` and `plugin/index.js` and aligned fallback display names with live Antigravity ACP.
+
 ## [0.1.6] - 2026-12-18
 
 ### Fixes
