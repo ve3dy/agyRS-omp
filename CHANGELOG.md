@@ -2,6 +2,25 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.0] - 2026-12-19
+
+### What's New
+- **Idle-stall watchdog & safe auto-retry:** Added a configurable `idleStallTimeoutSecs` watchdog that detects silent upstream hangs during ACP turns and retries once automatically when no visible text has been emitted yet, alongside live `turn_progress` updates (`tool_call`, `retrying`), cancellable `session/new` and `session/set_config_option` RPCs, and automatic wedged-backend resets.
+- **Smooth streaming & calmer activity indicators:** Added a 16ms `LiveStreamPacer` for surrogate-pair-safe text and thinking streaming, accurate thinking duration tracking, and human-readable elapsed durations (`m`/`h`) in the native OMP working line.
+- **Unified Nano Banana multi-account failover:** `antigravity_generate_image` and `/agyrs image` now share `AccountPool`'s `AccountHealthTracker` for consistent failover, cooldown tracking, and account recovery alongside chat turns.
+- **Atomic multi-module updater & installers:** `agyrs-omp update` (`/agyrs update`), `install.sh`, `install.ps1`, and GitHub Releases now drive multi-file plugin packaging from `package.json`'s `files` list with strict `SHA256SUMS.txt` verification, sibling-staged atomic swaps across `plugin/`, `package.json`, and the binary, automatic rollback on failure, and removal of obsolete plugin modules.
+
+### Performance
+- **Warm ACP session preservation across OMP pruning:** `ConversationSync` now tolerates non-destructive OMP in-place mutations (provider image-limit omissions, Spotlight `toolResult` trimming, and assistant thinking stripping) without discarding warm ACP sessions, while still resetting on true divergence (prompt edits, rewinds, replaced images, branches, compactions, or tool identity changes) and logging rebuild reasons.
+- **Lower per-turn overhead:** Cached `Arc`-backed tool definitions, system prompts, and precomputed hashes across turns; eliminated double `OutboundEvent` serialization in `src/ipc.rs`; made JS `buildToolsSignature` order-independent with `WeakMap` per-tool schema caching; bounded concurrent multi-account probing (`Semaphore(4)`); and reduced cloning/allocations in ACP RPC/protocol parsing, effort lookup, and message matching.
+
+### Fixes
+- **Concurrency, failover & session cache reliability:** Offloaded `ConfigFileLock` disk I/O and isolated account filesystem moves/purges to `tokio::task::spawn_blocking` without holding in-memory config write locks; made `failover_to_next_account` atomic under a single health lock; deferred clearing account health until login, verification, and persistence succeed; prevented `session_delta_cache` misses from poisoning cached state; fixed orphaned session cleanup in `reset_acp_backend_if_same`; and logged IPC serialization failures with fallback reply error envelopes.
+- **JS plugin stability & CLI polish:** Fixed `RustBridgeClient.shutdown()` to reject in-flight requests and notify active turn listeners instead of hanging; prevented subagent `/agyrs` invocations from overwriting main `latestCtx`; unified `start_turn` RPC rejection error framing; fixed `buildToolsSignature` edge cases (omitted `parameters`, `undefined` array entries, circular references); reconciled `/agyrs account add --no-login` auto-naming with `/agyrs login add --no-login`; and rejected unknown flags in `/agyrs account usage`.
+
+### Architecture
+- **Acyclic modular Rust & zero-dependency ESM layout:** Decomposed the Rust runtime, config, and sync layers into focused acyclic modules (`types`, `account_fs`, `account_pool`, `account_ops`, `account_probe`, `session_driver`, `turn_loop`, `prompt_format`, `fs_util`, `models`) and split `plugin/index.js` into 10 zero-dependency ESM modules (`activity`, `bridge`, `commands`, `commands-account`, `commands-completions`, `images`, `index`, `lifecycle`, `stream`, `usage`) backed by 100 Rust tests and 38 JS tests.
+
 ## [0.1.10] - 2026-12-19
 
 ### Fixes
