@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.1.9] - 2026-12-19
+
+### Fixes
+- **Live ACP turn activity indicator during silent tool-call buffering:** Added a foreground-only pulsing activity widget (`agyrs-acp-turn-activity`) and working-message update in `plugin/index.js` when `agy acp` is silent for more than 4 seconds while waiting for the model or buffering large tool-call payloads (escalating to a warning with `Esc to cancel` after 90 seconds), clearing immediately on the next delta, tool call, completion, abort, or session switch. Subagent turns never touch the interactive UI.
+- **Accurate token generation & `tok/s` speed on tool-call turns:** Stopped emitting synthetic single-burst `toolcall_delta` payloads when `agy acp` delivers completed buffered tool calls, and preserved accurate `ttft` on buffered tool-only turns instead of stamping `ttft` at tool-call completion.
+
 ## [0.1.8] - 2026-12-19
 
 ### Fixes
