@@ -13,8 +13,10 @@ import agyrsOmpExtension, {
   formatAccountList,
   formatAccountSwitchNotice,
   buildPulsingStatusSpans,
+  buildTurnActivitySpans,
   formatAccountUsage,
   formatImageToolResult,
+  formatTurnActivityWorkingMessage,
   getAgyrsArgumentCompletions,
   handleAgyrsAccountCommand,
   handleAgyrsImageCommand,
@@ -35,7 +37,9 @@ import agyrsOmpExtension, {
   snapshotPartial,
   sniffImageMimeFromBytes,
   startImageLoadingIndicator,
+  startTurnActivityMonitor,
   suggestNextAccountName,
+  TURN_ACTIVITY_WIDGET_KEY,
 } from "./index.js";
 
 test("mapUsage does not double-count thoughtTokens and includes cache tokens in total fallback", () => {
@@ -1779,6 +1783,300 @@ rl.on("line", (line) => {
       const closeCmds = cmds.filter((c) => c.cmd === "close_session").map((c) => c.sessionId);
       assert.ok(closeCmds.includes("sess_sub_parked"));
       assert.equal(cmds.filter((c) => c.cmd === "shutdown").length, 1);
+    } finally {
+      if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
+      else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;
+      if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+      else process.env.AGYRS_OMP_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+);
+
+test("buildTurnActivitySpans and formatTurnActivityWorkingMessage reflect connecting, post-stream, and long-wait states", () => {
+  const baseNow = 100_000;
+
+  const connecting = buildTurnActivitySpans({
+    frameIndex: 2,
+    phase: "connecting",
+    silentSinceMs: baseNow - 8_000,
+    now: baseNow,
+  });
+  assert.equal(connecting[0].t, IMAGE_PULSE_FRAMES[2].glyph);
+  assert.equal(connecting[1].s, "accent");
+  assert.match(connecting.map((s) => s.t).join(""), /waiting for model response \(8s\)/);
+
+  const postStream = buildTurnActivitySpans({
+    frameIndex: 3,
+    phase: "post_stream",
+    silentSinceMs: baseNow - 19_000,
+    now: baseNow,
+  });
+  assert.equal(postStream[1].s, "accent");
+  const postText = postStream.map((s) => s.t).join("");
+  assert.match(postText, /generating tool calls or response \(19s\)/);
+  assert.match(postText, /ACP delivers full tool payloads when ready/);
+
+  const longWait = buildTurnActivitySpans({
+    frameIndex: 1,
+    phase: "post_stream",
+    silentSinceMs: baseNow - 95_000,
+    now: baseNow,
+  });
+  assert.equal(longWait[0].s, "warning");
+  assert.equal(longWait[1].s, "warning");
+  assert.match(longWait.map((s) => s.t).join(""), /still waiting for tool payload or response \(95s\).*Esc to cancel/);
+
+  assert.match(
+    formatTurnActivityWorkingMessage({ phase: "post_stream", silentSinceMs: baseNow - 12_000, now: baseNow }),
+    /generating tool payload \(12s\)/
+  );
+  assert.match(
+    formatTurnActivityWorkingMessage({ phase: "connecting", silentSinceMs: baseNow - 95_000, now: baseNow }),
+    /Esc to cancel/
+  );
+});
+
+test("startTurnActivityMonitor stays silent on fast turns, shows after silence, hides on activity, and guards overlapping tokens", async () => {
+  const widgetCalls = [];
+  const workingCalls = [];
+  const mockHostTui = {
+    tui: {
+      signal(initial) {
+        let value = initial;
+        const fn = () => value;
+        fn.set = (next) => {
+          value = next;
+        };
+        return fn;
+      },
+      jsx(kind, props) {
+        return { kind, props };
+      },
+      onCleanup() {},
+    },
+  };
+  const ctx = {
+    hasUI: true,
+    ui: {
+      setWidget: (key, value, opts) => widgetCalls.push({ key, value, opts }),
+      setWorkingMessage: (msg) => workingCalls.push(msg),
+    },
+  };
+
+  // Fast turn: stopped before showDelayMs -> zero UI noise.
+  const fast = startTurnActivityMonitor(ctx, { hostTui: mockHostTui, showDelayMs: 60 });
+  fast.stop();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(widgetCalls.length, 0);
+  assert.equal(workingCalls.length, 0);
+
+  // Silent turn -> mounts widget & working message, hides on noteActivity, re-shows in post_stream phase, then clears on stop.
+  const monitor = startTurnActivityMonitor(ctx, {
+    hostTui: mockHostTui,
+    showDelayMs: 25,
+    pulseIntervalMs: 15,
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(widgetCalls.length, 1);
+  assert.equal(widgetCalls[0].key, TURN_ACTIVITY_WIDGET_KEY);
+  assert.equal(widgetCalls[0].opts?.placement, "aboveEditor");
+  assert.match(widgetCalls[0].value().props.spans().map((s) => s.t).join(""), /waiting for model response/);
+  assert.equal(workingCalls.length, 1);
+  assert.match(workingCalls[0], /Waiting for Antigravity ACP/);
+
+  // Stream activity resumes -> hides widget and resets working message.
+  monitor.noteActivity("post_stream");
+  assert.equal(widgetCalls.length, 2);
+  assert.equal(widgetCalls[1].value, undefined);
+  assert.equal(workingCalls[workingCalls.length - 1], undefined);
+
+  // Silent again while generating tool payloads -> re-shows with post_stream messaging.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(widgetCalls.length, 3);
+  assert.match(
+    widgetCalls[2].value().props.spans().map((s) => s.t).join(""),
+    /generating tool calls or response/
+  );
+
+  // Newer monitor takes ownership; stopping the older monitor must NOT clear the newer widget.
+  const newer = startTurnActivityMonitor(ctx, { hostTui: mockHostTui, showDelayMs: 15 });
+  await new Promise((r) => setTimeout(r, 35));
+  const callsBeforeOldStop = widgetCalls.length;
+  monitor.stop();
+  assert.equal(widgetCalls.length, callsBeforeOldStop);
+
+  newer.stop();
+  assert.equal(widgetCalls[widgetCalls.length - 1].value, undefined);
+  assert.equal(workingCalls[workingCalls.length - 1], undefined);
+
+  // Non-UI context is a no-op.
+  const headless = startTurnActivityMonitor({ hasUI: false, ui: ctx.ui }, { showDelayMs: 10 });
+  await new Promise((r) => setTimeout(r, 25));
+  headless.stop();
+});
+
+test(
+  "streamSimple avoids synthetic toolcall_delta burst and preserves accurate ttft on tool-only vs thinking+tool turns",
+  { skip: process.platform === "win32" },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-stream-accuracy-"));
+    const fakeBin = path.join(tmpDir, "fake-agyrs-omp");
+    const fakeScript = `#!${process.execPath}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.cmd === "start_turn") {
+    const turnId = req.params.turnId;
+    const mode = req.params.messages?.[0]?.content || "";
+    process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: { turnId, started: true } }) + "\\n");
+    if (mode === "tool_only") {
+      setTimeout(() => {
+        const bigContent = "x".repeat(40000);
+        process.stdout.write(JSON.stringify({
+          event: "turn_event",
+          payload: {
+            kind: "tool_call",
+            turn_id: turnId,
+            id: "call_1",
+            name: "write",
+            arguments: { path: "big.tsx", content: bigContent },
+          },
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({
+          event: "turn_event",
+          payload: {
+            kind: "done",
+            turn_id: turnId,
+            stop_reason: "toolUse",
+            usage: { inputTokens: 1000, outputTokens: 10000, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 11000 },
+          },
+        }) + "\\n");
+      }, 30);
+    } else {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          event: "turn_event",
+          payload: {
+            kind: "thinking_delta",
+            turn_id: turnId,
+            delta: "Planning big file...",
+          },
+        }) + "\\n");
+      }, 15);
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          event: "turn_event",
+          payload: {
+            kind: "tool_call",
+            turn_id: turnId,
+            id: "call_2",
+            name: "write",
+            arguments: { path: "app.tsx", content: "export const App = () => null;" },
+          },
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({
+          event: "turn_event",
+          payload: {
+            kind: "done",
+            turn_id: turnId,
+            stop_reason: "toolUse",
+            usage: { inputTokens: 1200, outputTokens: 5000, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 400, totalTokens: 6200 },
+          },
+        }) + "\\n");
+      }, 45);
+    }
+  } else if (req.cmd === "shutdown") {
+    if (req.reqId !== undefined) {
+      process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: {} }) + "\\n");
+    }
+    process.exit(0);
+  } else if (req.reqId !== undefined) {
+    process.stdout.write(JSON.stringify({ reqId: req.reqId, ok: true, result: {} }) + "\\n");
+  }
+});
+`;
+    fs.writeFileSync(fakeBin, fakeScript, { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(tmpDir, "models-cache.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        models: [{ id: "gemini-4-neon", name: "Gemini Neon", efforts: ["high"], contextWindow: 1048576, maxTokens: 65536, reasoning: true, supportsImages: true }],
+      })
+    );
+
+    const prevStateDir = process.env.AGYRS_OMP_STATE_DIR;
+    const prevBin = process.env.AGYRS_OMP_BIN;
+    process.env.AGYRS_OMP_STATE_DIR = tmpDir;
+    process.env.AGYRS_OMP_BIN = fakeBin;
+
+    try {
+      let providerDef = null;
+      const handlers = new Map();
+      await agyrsOmpExtension({
+        cwd: tmpDir,
+        registerProvider(_id, def) {
+          providerDef = def;
+        },
+        registerCommand() {},
+        on(name, fn) {
+          handlers.set(name, fn);
+        },
+      });
+
+      const model = { id: "gemini-4-neon", api: "antigravity-acp-v1", provider: "antigravity-acp" };
+      const mainCtx = {
+        hasUI: true,
+        agent: { kind: "main", id: "main", depth: 0 },
+        sessionManager: { getSessionId: () => "sess_main_acc" },
+        ui: { setWidget() {}, setWorkingMessage() {} },
+      };
+      handlers.get("session_start")({ type: "session_start" }, mainCtx);
+
+      // 1. Tool-only turn (no streamed thinking/text before buffered tool_call):
+      const toolOnlyEvents = [];
+      const s1 = providerDef.streamSimple(
+        model,
+        { messages: [{ role: "user", content: "tool_only" }] },
+        { sessionId: "sess_main_acc" }
+      );
+      for await (const ev of s1) {
+        toolOnlyEvents.push(ev);
+      }
+      const r1 = await s1.result();
+      assert.equal(toolOnlyEvents.some((e) => e.type === "toolcall_delta"), false);
+      const tcEnd1 = toolOnlyEvents.find((e) => e.type === "toolcall_end");
+      assert.ok(tcEnd1);
+      assert.equal(tcEnd1.toolCall.name, "write");
+      assert.equal(tcEnd1.toolCall.arguments.path, "big.tsx");
+      assert.equal(tcEnd1.toolCall.arguments.content.length, 40000);
+      // TTFT stays unset on buffered tool-only turns so OMP does not divide by (duration - ttft) ~= 0ms.
+      assert.equal(r1.ttft, undefined);
+      assert.ok(r1.duration >= 20);
+      assert.equal(r1.usage.output, 10000);
+
+      // 2. Thinking + buffered tool turn:
+      const thinkingToolEvents = [];
+      const s2 = providerDef.streamSimple(
+        model,
+        { messages: [{ role: "user", content: "thinking_then_tool" }] },
+        { sessionId: "sess_main_acc" }
+      );
+      for await (const ev of s2) {
+        thinkingToolEvents.push(ev);
+      }
+      const r2 = await s2.result();
+      assert.equal(thinkingToolEvents.some((e) => e.type === "toolcall_delta"), false);
+      assert.ok(thinkingToolEvents.some((e) => e.type === "thinking_delta"));
+      assert.ok(thinkingToolEvents.some((e) => e.type === "toolcall_end"));
+      assert.equal(typeof r2.ttft, "number");
+      assert.ok(r2.ttft < r2.duration, `expected ttft (${r2.ttft}) < duration (${r2.duration})`);
+      assert.equal(r2.usage.output, 5000);
+      assert.equal(r2.usage.reasoningTokens, 400);
+
+      await handlers.get("session_shutdown")({ type: "session_shutdown" }, mainCtx);
     } finally {
       if (prevStateDir === undefined) delete process.env.AGYRS_OMP_STATE_DIR;
       else process.env.AGYRS_OMP_STATE_DIR = prevStateDir;

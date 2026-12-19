@@ -1441,6 +1441,9 @@ export function buildSystemPromptSignature(sp) {
 
 export const IMAGE_MESSAGE_TYPE = "agyrs-nano-banana-image";
 export const IMAGE_LOADING_WIDGET_KEY = "agyrs-nano-banana-loading";
+export const TURN_ACTIVITY_WIDGET_KEY = "agyrs-acp-turn-activity";
+export const TURN_ACTIVITY_SHOW_DELAY_MS = 4000;
+export const TURN_ACTIVITY_WARN_AFTER_MS = 90000;
 export const IMAGE_PULSE_FRAMES = [
   { glyph: "○", tone: "dim" },
   { glyph: "◎", tone: "muted" },
@@ -1454,6 +1457,8 @@ const MAX_PREVIEW_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_BLOB_CACHE_ENTRIES = 64;
 const inlineImageBlobCache = new Map();
 let activeLoadingWidgetToken = 0;
+let activeTurnActivityToken = 0;
+const NOOP_TURN_ACTIVITY = Object.freeze({ noteActivity() {}, stop() {} });
 
 async function loadHostTui() {
   try {
@@ -1810,6 +1815,238 @@ export function startImageLoadingIndicator(
         // Ignore teardown races if session already switched or closed.
       }
     }
+  };
+}
+
+export function buildTurnActivitySpans({
+  frameIndex = 0,
+  phase = "connecting",
+  silentSinceMs,
+  now = Date.now(),
+  warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
+}) {
+  const frame = IMAGE_PULSE_FRAMES[Math.abs(Math.floor(frameIndex)) % IMAGE_PULSE_FRAMES.length];
+  const silentMs =
+    typeof silentSinceMs === "number" && Number.isFinite(silentSinceMs)
+      ? Math.max(0, now - silentSinceMs)
+      : 0;
+  const elapsedSecs = Math.floor(silentMs / 1000);
+  const isLongWait = silentMs >= warnAfterMs;
+  const isPostStream = phase === "post_stream";
+
+  const label = isLongWait
+    ? isPostStream
+      ? "Antigravity ACP · still waiting for tool payload or response"
+      : "Antigravity ACP · still waiting for model response"
+    : isPostStream
+      ? "Antigravity ACP · generating tool calls or response"
+      : "Antigravity ACP · waiting for model response";
+
+  const spans = [
+    { t: frame.glyph, s: isLongWait ? "warning" : frame.tone },
+    { t: ` ${label}`, s: isLongWait ? "warning" : "accent" },
+  ];
+  if (elapsedSecs > 0) {
+    spans.push({ t: ` (${elapsedSecs}s)`, s: "dim" });
+  }
+  if (isLongWait) {
+    spans.push({ t: " · Esc to cancel", s: "muted" });
+  } else if (isPostStream) {
+    spans.push({ t: " · ACP delivers full tool payloads when ready", s: "dim" });
+  }
+  return spans;
+}
+
+export function formatTurnActivityWorkingMessage({
+  phase = "connecting",
+  silentSinceMs,
+  now = Date.now(),
+  warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
+}) {
+  const silentMs =
+    typeof silentSinceMs === "number" && Number.isFinite(silentSinceMs)
+      ? Math.max(0, now - silentSinceMs)
+      : 0;
+  const elapsedSecs = Math.floor(silentMs / 1000);
+  const suffix = elapsedSecs > 0 ? ` (${elapsedSecs}s)` : "";
+  if (silentMs >= warnAfterMs) {
+    return `Still waiting on Antigravity ACP${suffix} — Esc to cancel`;
+  }
+  if (phase === "post_stream") {
+    return `Antigravity ACP generating tool payload${suffix}…`;
+  }
+  return `Waiting for Antigravity ACP${suffix}…`;
+}
+
+export function startTurnActivityMonitor(
+  ctx,
+  {
+    hostTui = null,
+    showDelayMs = TURN_ACTIVITY_SHOW_DELAY_MS,
+    warnAfterMs = TURN_ACTIVITY_WARN_AFTER_MS,
+    pulseIntervalMs = IMAGE_PULSE_INTERVAL_MS,
+  } = {}
+) {
+  const canUseWidget = Boolean(ctx && ctx.hasUI !== false && typeof ctx.ui?.setWidget === "function");
+  const canSetWorking = Boolean(
+    ctx && ctx.hasUI !== false && typeof ctx.ui?.setWorkingMessage === "function"
+  );
+  if (!canUseWidget && !canSetWorking) {
+    return NOOP_TURN_ACTIVITY;
+  }
+
+  const token = ++activeTurnActivityToken;
+  let stopped = false;
+  let visible = false;
+  let didSetWorking = false;
+  let lastWorkingSec = -1;
+  let phase = "connecting";
+  let silentSinceMs = Date.now();
+  let delayTimer = null;
+  let pulseTimer = null;
+
+  const clearTimers = () => {
+    if (delayTimer !== null) {
+      clearTimeout(delayTimer);
+      delayTimer = null;
+    }
+    if (pulseTimer !== null) {
+      clearInterval(pulseTimer);
+      pulseTimer = null;
+    }
+  };
+
+  const syncWorkingMessage = (now = Date.now()) => {
+    if (!canSetWorking || activeTurnActivityToken !== token) return;
+    const sec = Math.max(0, Math.floor((now - silentSinceMs) / 1000));
+    if (sec === lastWorkingSec) return;
+    lastWorkingSec = sec;
+    didSetWorking = true;
+    try {
+      ctx.ui.setWorkingMessage(
+        formatTurnActivityWorkingMessage({ phase, silentSinceMs, now, warnAfterMs })
+      );
+    } catch {}
+  };
+
+  const hide = () => {
+    if (pulseTimer !== null) {
+      clearInterval(pulseTimer);
+      pulseTimer = null;
+    }
+    if (visible && canUseWidget && activeTurnActivityToken === token) {
+      try {
+        ctx.ui.setWidget(TURN_ACTIVITY_WIDGET_KEY, undefined);
+      } catch {}
+    }
+    visible = false;
+    if (didSetWorking && canSetWorking && activeTurnActivityToken === token) {
+      try {
+        ctx.ui.setWorkingMessage();
+      } catch {}
+    }
+    didSetWorking = false;
+    lastWorkingSec = -1;
+  };
+
+  const show = () => {
+    if (stopped || visible || activeTurnActivityToken !== token) return;
+    visible = true;
+    syncWorkingMessage();
+    if (canUseWidget) {
+      if (hostTui?.tui?.jsx && hostTui?.tui?.signal) {
+        const tick = hostTui.tui.signal(0);
+        pulseTimer = setInterval(() => {
+          if (stopped || !visible) return;
+          tick.set(tick() + 1);
+          syncWorkingMessage();
+        }, pulseIntervalMs);
+        pulseTimer.unref?.();
+
+        try {
+          ctx.ui.setWidget(
+            TURN_ACTIVITY_WIDGET_KEY,
+            () => {
+              hostTui.tui.onCleanup?.(() => {
+                if (pulseTimer !== null) {
+                  clearInterval(pulseTimer);
+                  pulseTimer = null;
+                }
+              });
+              return hostTui.tui.jsx("text", {
+                spans: () =>
+                  buildTurnActivitySpans({
+                    frameIndex: tick(),
+                    phase,
+                    silentSinceMs,
+                    warnAfterMs,
+                  }),
+              });
+            },
+            { placement: "aboveEditor" }
+          );
+        } catch {
+          visible = false;
+        }
+      } else {
+        const renderPlain = () => {
+          const text = formatTurnActivityWorkingMessage({
+            phase,
+            silentSinceMs,
+            warnAfterMs,
+          });
+          try {
+            ctx.ui.setWidget(TURN_ACTIVITY_WIDGET_KEY, [`◉ ${text}`], {
+              placement: "aboveEditor",
+            });
+          } catch {}
+        };
+        renderPlain();
+        pulseTimer = setInterval(() => {
+          if (stopped || !visible) return;
+          renderPlain();
+          syncWorkingMessage();
+        }, 1000);
+        pulseTimer.unref?.();
+      }
+    } else if (canSetWorking) {
+      pulseTimer = setInterval(() => {
+        if (stopped || !visible) return;
+        syncWorkingMessage();
+      }, 1000);
+      pulseTimer.unref?.();
+    }
+  };
+
+  const armDelay = () => {
+    if (delayTimer !== null) {
+      clearTimeout(delayTimer);
+      delayTimer = null;
+    }
+    if (stopped) return;
+    delayTimer = setTimeout(() => {
+      delayTimer = null;
+      show();
+    }, Math.max(0, showDelayMs));
+    delayTimer.unref?.();
+  };
+
+  armDelay();
+
+  return {
+    noteActivity(nextPhase) {
+      if (stopped) return;
+      if (nextPhase) phase = nextPhase;
+      silentSinceMs = Date.now();
+      hide();
+      armDelay();
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearTimers();
+      hide();
+    },
   };
 }
 
@@ -2404,10 +2641,12 @@ export function createSessionLifecycleHandlers({
   bridge,
   trackedSessionIds,
   sessionIpcCache,
+  subagentSessionIds = new Set(),
   getLatestCtx,
   setLatestCtx,
   defaultCwd,
   onWarmupResult,
+  onForegroundStop,
 }) {
   const activeMainAgents = new Set();
   const agentSessionIds = new Map();
@@ -2437,8 +2676,10 @@ export function createSessionLifecycleHandlers({
         agentSessionIds.set(agentKey, sid);
       }
       if (isSubagentContext(ctx)) {
+        if (sid) subagentSessionIds.add(sid);
         return;
       }
+      if (sid) subagentSessionIds.delete(sid);
       if (ctx) {
         setLatestCtx(ctx);
       }
@@ -2463,8 +2704,10 @@ export function createSessionLifecycleHandlers({
         agentSessionIds.set(agentKey, sid);
       }
       if (isSubagentContext(ctx)) {
+        if (sid) subagentSessionIds.add(sid);
         return;
       }
+      if (sid) subagentSessionIds.delete(sid);
       if (ctx) {
         setLatestCtx(ctx);
       }
@@ -2478,13 +2721,18 @@ export function createSessionLifecycleHandlers({
       const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
       const currSid = getContextSessionId(ctx);
       if (isSubagentContext(ctx)) {
-        if (prevSid) closeTrackedSession(prevSid);
+        if (prevSid) {
+          subagentSessionIds.delete(prevSid);
+          closeTrackedSession(prevSid);
+        }
+        if (currSid) subagentSessionIds.add(currSid);
         if (agentKey) {
           if (currSid) agentSessionIds.set(agentKey, currSid);
           else agentSessionIds.delete(agentKey);
         }
         return;
       }
+      if (onForegroundStop) onForegroundStop();
       if (prevSid || currSid) {
         if (prevSid) closeTrackedSession(prevSid);
         if (agentKey) {
@@ -2520,11 +2768,18 @@ export function createSessionLifecycleHandlers({
       const prevSid = agentKey ? agentSessionIds.get(agentKey) : null;
       const currSid = getContextSessionId(ctx);
       if (isSubagentContext(ctx)) {
-        if (currSid) closeTrackedSession(currSid);
-        if (prevSid && prevSid !== currSid) closeTrackedSession(prevSid);
+        if (currSid) {
+          subagentSessionIds.delete(currSid);
+          closeTrackedSession(currSid);
+        }
+        if (prevSid && prevSid !== currSid) {
+          subagentSessionIds.delete(prevSid);
+          closeTrackedSession(prevSid);
+        }
         if (agentKey) agentSessionIds.delete(agentKey);
         return;
       }
+      if (onForegroundStop) onForegroundStop();
       if (agentKey) {
         activeMainAgents.delete(agentKey);
         agentSessionIds.delete(agentKey);
@@ -2550,10 +2805,17 @@ export default async function agyrsOmpExtension(pi) {
   const hostTui = await loadHostTui();
   let latestCtx = null;
   const trackedSessionIds = new Set();
+  const subagentSessionIds = new Set();
+  let activeTurnActivity = NOOP_TURN_ACTIVITY;
   let turnCounter = 0;
   // Per-session IPC delta cache: avoids re-serializing unchanged 1 MB tool schemas every turn.
   const sessionIpcCache = new Map();
   let permissionQueue = Promise.resolve();
+
+  const stopActiveTurnActivity = () => {
+    activeTurnActivity.stop();
+    activeTurnActivity = NOOP_TURN_ACTIVITY;
+  };
 
   const bridge = new RustBridgeClient(
     (msg) => {
@@ -2599,6 +2861,7 @@ export default async function agyrsOmpExtension(pi) {
       }
     },
     () => {
+      stopActiveTurnActivity();
       sessionIpcCache.clear();
       trackedSessionIds.clear();
     }
@@ -2676,7 +2939,14 @@ export default async function agyrsOmpExtension(pi) {
       bridge.notify("cancel_turn", { turnId });
     };
 
+    let turnActivity = NOOP_TURN_ACTIVITY;
+
     const cleanup = () => {
+      turnActivity.stop();
+      if (activeTurnActivity === turnActivity) {
+        activeTurnActivity = NOOP_TURN_ACTIVITY;
+      }
+      turnActivity = NOOP_TURN_ACTIVITY;
       bridge.offTurn(turnId);
       if (deadlineTimer) {
         clearTimeout(deadlineTimer);
@@ -2709,6 +2979,20 @@ export default async function agyrsOmpExtension(pi) {
       trackedSessionIds.add(sessionId);
     }
 
+    const mainSid = getContextSessionId(latestCtx);
+    const isForegroundTurn = Boolean(
+      hasExplicitSession &&
+        latestCtx &&
+        latestCtx.hasUI !== false &&
+        !subagentSessionIds.has(sessionId) &&
+        (!mainSid || sessionId === mainSid)
+    );
+    if (isForegroundTurn) {
+      stopActiveTurnActivity();
+      turnActivity = startTurnActivityMonitor(latestCtx, { hostTui });
+      activeTurnActivity = turnActivity;
+    }
+
     for (const sig of abortSignals) {
       sig.addEventListener("abort", onAbort, { once: true });
     }
@@ -2721,6 +3005,7 @@ export default async function agyrsOmpExtension(pi) {
       if (finished) return;
       switch (ev.kind) {
         case "thinking_delta": {
+          turnActivity.noteActivity("post_stream");
           markFirstToken();
           ensureStart();
           if (openKind !== "thinking") {
@@ -2745,6 +3030,7 @@ export default async function agyrsOmpExtension(pi) {
           break;
         }
         case "text_delta": {
+          turnActivity.noteActivity("post_stream");
           markFirstToken();
           ensureStart();
           if (openKind !== "text") {
@@ -2768,7 +3054,11 @@ export default async function agyrsOmpExtension(pi) {
           break;
         }
         case "tool_call": {
-          markFirstToken();
+          // ACP delivers buffered tool calls once complete (not streamed token-by-token).
+          // Do not mark TTFT at completion time and do not emit a synthetic single-tick
+          // `toolcall_delta` containing the entire serialized payload (which spikes live tok/s).
+          turnActivity.noteActivity("post_stream");
+          partial.duration = Math.max(0, performance.now() - turnStartMs);
           ensureStart();
           closeOpenBlock();
           const idx = partial.content.length;
@@ -2780,14 +3070,7 @@ export default async function agyrsOmpExtension(pi) {
             contentIndex: idx,
             partial: snapshotPartial(partial),
           });
-          const serialized = JSON.stringify(args);
           partial.content[idx] = tc;
-          stream.push({
-            type: "toolcall_delta",
-            contentIndex: idx,
-            delta: serialized,
-            partial: snapshotPartial(partial),
-          });
           stream.push({
             type: "toolcall_end",
             contentIndex: idx,
@@ -2805,7 +3088,9 @@ export default async function agyrsOmpExtension(pi) {
           finished = true;
           const elapsed = Math.max(0, performance.now() - turnStartMs);
           partial.duration = elapsed;
-          if (partial.ttft === undefined) {
+          // Only fall back to `ttft = elapsed` for empty turns; for buffered tool-only turns
+          // leave `ttft` unset so OMP computes `usage.output / duration` instead of dividing by ~0ms.
+          if (partial.ttft === undefined && partial.content.length === 0) {
             partial.ttft = elapsed;
           }
           ensureStart();
@@ -3277,11 +3562,13 @@ export default async function agyrsOmpExtension(pi) {
     bridge,
     trackedSessionIds,
     sessionIpcCache,
+    subagentSessionIds,
     getLatestCtx: () => latestCtx,
     setLatestCtx: (ctx) => {
       latestCtx = ctx;
     },
     defaultCwd: () => pi.cwd || process.cwd(),
+    onForegroundStop: stopActiveTurnActivity,
     onWarmupResult: (res, ctx) => {
       if (Array.isArray(res?.models) && res.models.length > 0) {
         registerWithModels(res.models);
