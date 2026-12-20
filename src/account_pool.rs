@@ -3,7 +3,9 @@ use crate::accounts::{
 };
 use crate::acp::client::{AcpBackend, BoxFuture, PermissionHandler};
 use crate::acp::protocol::PermissionOutcome;
-use crate::config::{PermissionMode, PluginConfig, ToolMode, clamp_idle_stall_timeout_secs};
+use crate::config::{
+    PermissionMode, PluginConfig, ToolMode, clamp_idle_stall_timeout_secs, config_path,
+};
 use crate::fs_util::ConfigFileLock;
 use crate::permissions::{PermissionDecision, PermissionPolicy};
 use crate::types::{ConfigPatch, OutboundEvent};
@@ -12,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -96,9 +98,28 @@ pub(crate) type BackendConnector = Arc<
         + Sync,
 >;
 
+#[cfg(unix)]
+type DiskStamp = (SystemTime, u64, u64);
+#[cfg(not(unix))]
+type DiskStamp = (SystemTime, u64);
+
+fn read_config_disk_stamp() -> Option<DiskStamp> {
+    let meta = std::fs::metadata(config_path()).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.modified().ok()?, meta.len(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((meta.modified().ok()?, meta.len()))
+    }
+}
+
 pub(crate) struct AccountPool {
     pub(crate) config: Arc<RwLock<PluginConfig>>,
     config_write_lock: Mutex<()>,
+    config_disk_stamp: Mutex<Option<DiskStamp>>,
     pub(crate) acp: Mutex<Option<ActiveBackend>>,
     backend_warmed: AtomicBool,
     connector: BackendConnector,
@@ -119,13 +140,17 @@ impl AccountPool {
         use_cli_oauth_login: bool,
     ) -> Self {
         config.normalize_accounts();
-        if persist_config {
+        let initial_stamp = if persist_config {
             sweep_stale_pending_account_dirs();
-        }
+            read_config_disk_stamp()
+        } else {
+            None
+        };
         let permission_broker = HostPermissionBroker::new(outbound_tx.clone());
         Self {
             config: Arc::new(RwLock::new(config)),
             config_write_lock: Mutex::new(()),
+            config_disk_stamp: Mutex::new(initial_stamp),
             acp: Mutex::new(None),
             backend_warmed: AtomicBool::new(false),
             connector,
@@ -225,14 +250,16 @@ impl AccountPool {
         };
 
         let cfg_to_save = disk_cfg.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        let saved_stamp = tokio::task::spawn_blocking(move || -> Result<Option<DiskStamp>> {
             let _lock = lock;
-            cfg_to_save.save_on_disk()
+            cfg_to_save.save_on_disk()?;
+            Ok(read_config_disk_stamp())
         })
         .await
         .context("config save worker panicked")??;
 
         *self.config.write().await = disk_cfg;
+        *self.config_disk_stamp.lock().await = saved_stamp;
         Ok(result)
     }
 
@@ -364,6 +391,7 @@ impl AccountPool {
         sessions: &impl SessionLifecycle,
     ) -> Result<(String, Arc<dyn AcpBackend>)> {
         for _attempt in 0..3 {
+            self.reload_config_from_disk_if_changed().await;
             let cfg_snapshot = self.config.read().await.clone();
             let desired_account = cfg_snapshot.active_account.clone();
 
@@ -568,12 +596,35 @@ impl AccountPool {
         }
         let _write_guard = self.config_write_lock.lock().await;
         let fallback = self.config.read().await.clone();
-        if let Ok(disk_cfg) =
-            tokio::task::spawn_blocking(move || PluginConfig::load_on_disk_for_update(&fallback))
-                .await
+        if let Ok((disk_cfg, stamp)) = tokio::task::spawn_blocking(move || {
+            let cfg = PluginConfig::load_on_disk_for_update(&fallback);
+            let stamp = read_config_disk_stamp();
+            (cfg, stamp)
+        })
+        .await
         {
+            let prev_active = self.config.read().await.active_account.clone();
+            let next_active = disk_cfg.active_account.clone();
             *self.config.write().await = disk_cfg;
+            *self.config_disk_stamp.lock().await = stamp;
+            if next_active != prev_active {
+                self.account_health.lock().await.clear(&next_active);
+            }
         }
+    }
+
+    /// Lightweight disk-change check (single `stat`) so external switches made via CLI
+    /// (`agyrs-omp account use ...`) or another OMP window take effect on the very next turn,
+    /// usage probe, or account list without re-reading `config.json` on hot turns.
+    pub(crate) async fn reload_config_from_disk_if_changed(&self) {
+        if !self.persist_config {
+            return;
+        }
+        let current_stamp = read_config_disk_stamp();
+        if current_stamp == *self.config_disk_stamp.lock().await {
+            return;
+        }
+        self.reload_config_from_disk_if_persisted().await;
     }
 
     /// Single-flight automatic failover from `failed_account_id` to the next eligible enabled account.
@@ -608,6 +659,10 @@ impl AccountPool {
         }
 
         if live_active != failed_account_id && !tried.contains(&live_active) {
+            let mut health = self.account_health.lock().await;
+            if health.cooldown_remaining_secs(failed_account_id, now) == 0 {
+                health.record_failure(failed_account_id, reason, err_msg, cooldown_default, now);
+            }
             return Some(live_active);
         }
 
@@ -880,5 +935,57 @@ mod tests {
             .await;
         assert!(!pool.has_active_backend().await);
         assert_eq!(b2.shutdown_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_switch_to_same_account_still_resets_stale_backend_and_clears_cooldown() {
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+        let backend = DummyBackend::new();
+        let (pool, mut rx) = make_pool(cfg, Arc::clone(&backend));
+        let sessions = StubSessionLifecycle::default();
+
+        // Populate a live backend and a cooldown on "default".
+        *pool.acp.lock().await = Some(ActiveBackend {
+            account_id: "default".to_string(),
+            backend: Arc::clone(&backend) as Arc<dyn AcpBackend>,
+        });
+        pool.health_mutex().lock().await.record_failure(
+            "default",
+            FailoverReason::QuotaOrRateLimit,
+            "429",
+            300,
+            Instant::now(),
+        );
+
+        let res = pool.switch_account("default", &sessions).await.unwrap();
+        assert_eq!(res["activeAccount"], "default");
+        assert_eq!(res["switched"], false);
+        assert!(!pool.has_active_backend().await);
+        assert_eq!(backend.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pool.health_mutex()
+                .lock()
+                .await
+                .cooldown_remaining_secs("default", Instant::now()),
+            0
+        );
+        assert!(rx.try_recv().is_err());
+
+        // If the running backend belonged to a DIFFERENT account than config.active_account,
+        // switching to "default" must report switched=true and emit AccountSwitched.
+        *pool.acp.lock().await = Some(ActiveBackend {
+            account_id: "work".to_string(),
+            backend: Arc::clone(&backend) as Arc<dyn AcpBackend>,
+        });
+        let res2 = pool.switch_account("default", &sessions).await.unwrap();
+        assert_eq!(res2["switched"], true);
+        assert_eq!(res2["from"], "work");
+        assert_eq!(backend.shutdown_calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutboundEvent::AccountSwitched { ref from, ref to, automatic: false, .. })
+                if from == "work" && to == "default"
+        ));
     }
 }

@@ -19,7 +19,7 @@ mod turn_loop;
 mod types;
 mod updater;
 
-use crate::account_fs::purge_isolated_account_tokens;
+use crate::account_fs::{purge_account_tokens, purge_isolated_account_tokens};
 use crate::account_probe::{
     build_account_list_row, build_account_usage_row, probe_accounts_concurrent,
 };
@@ -432,9 +432,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 None => cfg.active_account_profile(),
             };
             run_cli_logout(&cfg, &target).await?;
-            if target.isolated_home {
-                purge_isolated_account_tokens(&target.id, cfg.app_data_dir.as_deref())?;
-            }
+            purge_account_tokens(&target, cfg.app_data_dir.as_deref())?;
             cfg.update_on_disk(|c| {
                 c.clear_account_metadata(&target.id);
                 Ok(())

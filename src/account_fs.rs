@@ -9,19 +9,62 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-pub(crate) const ISOLATED_TOKEN_FILES: &[&str] = &[
+/// OAuth token, unified-session slot, and keyring-fallback marker files read/written by `agy`
+/// under `<gemini-dir>/<app_data_dir>`.
+pub(crate) const TOKEN_CREDENTIAL_FILES: &[&str] = &[
     "antigravity-oauth-token-unified",
     "antigravity-oauth-token-unified-session",
-    "cache/onboarding.json",
+    "antigravity-oauth-token",
+    "cache/antigravity-oauth-token-keyring-unavailable",
+    "cache/antigravity-oauth-token-unified-keyring-unavailable",
+];
+
+/// Non-credential onboarding cache mirrored for isolated accounts and seeded when absent on `default`.
+const AUXILIARY_ACCOUNT_FILES: &[&str] = &["cache/onboarding.json"];
+
+const PROFILE_SUBDIRS: [&str; 3] = [
+    "agy-gemini-bridged",
+    "agy-gemini-native",
+    "agy-gemini-image",
 ];
 
 fn account_token_dirs(account_root: &Path, app_dir_name: &str) -> [PathBuf; 4] {
     [
         account_root.join("home").join(".gemini").join(app_dir_name),
-        account_root.join("agy-gemini-bridged").join(app_dir_name),
-        account_root.join("agy-gemini-native").join(app_dir_name),
-        account_root.join("agy-gemini-image").join(app_dir_name),
+        account_root.join(PROFILE_SUBDIRS[0]).join(app_dir_name),
+        account_root.join(PROFILE_SUBDIRS[1]).join(app_dir_name),
+        account_root.join(PROFILE_SUBDIRS[2]).join(app_dir_name),
     ]
+}
+
+fn default_profile_token_dirs(state_root: &Path, app_dir_name: &str) -> [PathBuf; 3] {
+    [
+        state_root.join(PROFILE_SUBDIRS[0]).join(app_dir_name),
+        state_root.join(PROFILE_SUBDIRS[1]).join(app_dir_name),
+        state_root.join(PROFILE_SUBDIRS[2]).join(app_dir_name),
+    ]
+}
+
+/// Resolve the user's real home directory matching Go's `os.UserHomeDir()` (`%USERPROFILE%` on
+/// Windows, `$HOME` on Unix, falling back to `dirs::home_dir()`).
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(up) = std::env::var_os("USERPROFILE")
+            && !up.is_empty()
+        {
+            return Some(PathBuf::from(up));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return Some(PathBuf::from(home));
+        }
+    }
+    dirs::home_dir()
 }
 
 fn quote_hook_command_path(s: &str) -> String {
@@ -39,9 +82,17 @@ fn quote_hook_command_path(s: &str) -> String {
 /// accounts) so `agy acp` does not load unrelated user Antigravity MCP servers/skills/rules and
 /// installs our compiled Rust `PreToolUse` guard hook for 100% tool-exclusivity enforcement.
 ///
-/// For isolated accounts (`isolated_home == true`), also links `<gemini_dir>/<app_data_dir>` to
-/// `../home/.gemini/<app_data_dir>` so `agy acp` shares the exact file-based OAuth token written
-/// by `agy login` (and read by `agy login --status` / `agy usage` / `agy logout`).
+/// For isolated accounts (`isolated_home == true`), links `<gemini_dir>/<app_data_dir>` to
+/// `../home/.gemini/<app_data_dir>` (or syncs token files on Windows) so `agy acp` shares the
+/// exact file-based OAuth token written by `agy login` (and read by `agy login --status` /
+/// `agy usage` / `agy logout`).
+///
+/// For the built-in system account (`isolated_home == false`, `default`), mirrors only the OAuth
+/// token/session/keyring-marker files from `<user_home>/.gemini/<app_data_dir>` into
+/// `<gemini_dir>/<app_data_dir>` (never symlinking the whole directory, so user `settings.json`,
+/// plugins, MCP servers, and conversations stay isolated). This keeps `agy acp` in lockstep with
+/// `agy login` / `agy usage` / `agy logout` when file-based token storage or keyring fallback is
+/// active, and deletes stale token files left inside `agy-gemini-*` when OS keyring storage is used.
 pub fn ensure_isolated_gemini_dir_for_account(
     profile: GuardProfile,
     account: &AccountProfile,
@@ -62,9 +113,11 @@ pub fn ensure_isolated_gemini_dir_for_account(
     create_private_dir_all(&config_dir)
         .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
 
+    let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
     if account.isolated_home {
-        let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
         link_isolated_app_data_dir(&root, &account.id, &app_dir_name)?;
+    } else {
+        sync_default_account_token_files(&root, &app_dir_name)?;
     }
 
     let hooks_path = config_dir.join("hooks.json");
@@ -125,6 +178,77 @@ pub fn ensure_isolated_gemini_dir_for_account(
     Ok(root)
 }
 
+fn same_directory_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn copy_private_file_if_changed(src: &Path, dst: &Path) -> Result<()> {
+    let src_bytes = read_file_with_retry(src)
+        .with_context(|| format!("failed to read sensitive file {}", src.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(dst)
+        && meta.is_file()
+        && let Ok(dst_bytes) = read_file_with_retry(dst)
+        && dst_bytes == src_bytes
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("failed to tighten permissions on {}", dst.display()))?;
+            }
+        }
+        return Ok(());
+    }
+    write_private_file_atomic(dst, &src_bytes)
+}
+
+fn sync_token_files(
+    src_dir: &Path,
+    dst_dir: &Path,
+    overwrite: bool,
+    mirror_deletions: bool,
+    mirror_auxiliary: bool,
+) -> Result<()> {
+    if same_directory_path(src_dir, dst_dir) {
+        return Ok(());
+    }
+    for rel_file in TOKEN_CREDENTIAL_FILES {
+        let src = src_dir.join(rel_file);
+        let dst = dst_dir.join(rel_file);
+        if src.is_file() {
+            if overwrite || !dst.exists() {
+                copy_private_file_if_changed(&src, &dst)?;
+            }
+        } else if mirror_deletions && (dst.exists() || dst.symlink_metadata().is_ok()) {
+            let _ = remove_file_resilient(&dst);
+        }
+    }
+    for rel_file in AUXILIARY_ACCOUNT_FILES {
+        let src = src_dir.join(rel_file);
+        let dst = dst_dir.join(rel_file);
+        if src.is_file() {
+            if (overwrite && mirror_auxiliary) || !dst.exists() {
+                copy_private_file_if_changed(&src, &dst)?;
+            }
+        } else if mirror_deletions
+            && mirror_auxiliary
+            && (dst.exists() || dst.symlink_metadata().is_ok())
+        {
+            let _ = remove_file_resilient(&dst);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn copy_isolated_token_files(
     src_dir: &Path,
     dst_dir: &Path,
@@ -132,18 +256,7 @@ fn copy_isolated_token_files(
     mirror_deletions: bool,
 ) -> Result<()> {
     create_private_dir_all(dst_dir)?;
-    for rel_file in ISOLATED_TOKEN_FILES {
-        let src = src_dir.join(rel_file);
-        let dst = dst_dir.join(rel_file);
-        if src.is_file() {
-            if overwrite || !dst.exists() {
-                copy_private_file(&src, &dst)?;
-            }
-        } else if mirror_deletions && (dst.exists() || dst.symlink_metadata().is_ok()) {
-            let _ = remove_file_resilient(&dst);
-        }
-    }
-    Ok(())
+    sync_token_files(src_dir, dst_dir, overwrite, mirror_deletions, true)
 }
 
 /// Synchronize OAuth token files from `home_app_data` into `profile_app_data` (used on non-Unix
@@ -152,14 +265,39 @@ fn copy_isolated_token_files(
 /// `profile_app_data` is deleted so logged-out credentials can never survive or resurrect.
 #[cfg(any(not(unix), test))]
 pub fn sync_isolated_token_files(home_app_data: &Path, profile_app_data: &Path) -> Result<()> {
-    copy_isolated_token_files(home_app_data, profile_app_data, true, true)
+    create_private_dir_all(profile_app_data)?;
+    sync_token_files(home_app_data, profile_app_data, true, true, true)
 }
 
-pub(crate) fn purge_token_files_in_dir(dir: &Path, best_effort: bool) -> Result<()> {
+/// Mirror OAuth credential/session/keyring-marker files from the user's real
+/// `<home>/.gemini/<app_dir_name>` into `default`'s isolated `<gemini_dir>/<app_dir_name>`.
+///
+/// Crucially:
+/// - Copies live file-based tokens so `agy acp` authenticates as the exact same account as
+///   `agy login` / `agy login --status` / `agy usage`.
+/// - Deletes stale credential files and `keyring-unavailable` markers inside `profile_app_data`
+///   when absent from `home_app_data` (e.g. after switching accounts, logging out, or when OS
+///   keyring storage is active), preventing `agy acp` from sticking to an old account.
+/// - Preserves destination `cache/onboarding.json` when absent from `home_app_data`.
+fn sync_default_token_files_from_dirs(home_app_data: &Path, profile_app_data: &Path) -> Result<()> {
+    sync_token_files(home_app_data, profile_app_data, true, true, false)
+}
+
+fn sync_default_account_token_files(gemini_dir: &Path, app_dir_name: &str) -> Result<()> {
+    let app_dir_name = validate_app_data_dir_name(app_dir_name)?;
+    let Some(user_home) = resolve_user_home_dir() else {
+        return Ok(());
+    };
+    let home_app_data = user_home.join(".gemini").join(&app_dir_name);
+    let profile_app_data = gemini_dir.join(&app_dir_name);
+    sync_default_token_files_from_dirs(&home_app_data, &profile_app_data)
+}
+
+fn purge_files_in_dir(dir: &Path, files: &[&str], best_effort: bool) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
-    for rel_file in ISOLATED_TOKEN_FILES {
+    for rel_file in files {
         let target = dir.join(rel_file);
         if let Ok(meta) = std::fs::symlink_metadata(&target)
             && !meta.is_dir()
@@ -171,6 +309,11 @@ pub(crate) fn purge_token_files_in_dir(dir: &Path, best_effort: bool) -> Result<
         }
     }
     Ok(())
+}
+
+pub(crate) fn purge_token_files_in_dir(dir: &Path, best_effort: bool) -> Result<()> {
+    purge_files_in_dir(dir, TOKEN_CREDENTIAL_FILES, best_effort)?;
+    purge_files_in_dir(dir, AUXILIARY_ACCOUNT_FILES, best_effort)
 }
 
 fn purge_token_files_under_account_root(
@@ -191,6 +334,33 @@ pub fn purge_isolated_account_tokens(account_id: &str, app_data_dir: Option<&str
     let norm = validate_account_id(account_id)?;
     let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
     purge_token_files_under_account_root(&account_root_dir(&norm), &app_dir_name, false)
+}
+
+fn purge_default_profile_tokens_in_state_dir(
+    state_root: &Path,
+    app_dir_name: &str,
+) -> Result<()> {
+    for dir in default_profile_token_dirs(state_root, app_dir_name) {
+        purge_files_in_dir(&dir, TOKEN_CREDENTIAL_FILES, false)?;
+    }
+    Ok(())
+}
+
+/// Purge cached OAuth credential/session/keyring-marker files from `default`'s isolated
+/// `agy-gemini-{bridged,native,image}/<app_data_dir>` directories (without touching `~/.gemini`).
+pub fn purge_default_profile_tokens(app_data_dir: Option<&str>) -> Result<()> {
+    let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
+    purge_default_profile_tokens_in_state_dir(&state_dir(), &app_dir_name)
+}
+
+/// Purge stored OAuth token copies for either an isolated account or `default`'s isolated
+/// `--gemini-dir` profiles after logout.
+pub fn purge_account_tokens(account: &AccountProfile, app_data_dir: Option<&str>) -> Result<()> {
+    if account.isolated_home {
+        purge_isolated_account_tokens(&account.id, app_data_dir)
+    } else {
+        purge_default_profile_tokens(app_data_dir)
+    }
 }
 
 fn link_isolated_app_data_dir(
@@ -273,7 +443,10 @@ fn copy_staged_account_dir(
         // 1. Copy critical OAuth token files first; any error here must fail the promotion.
         let mut copied_critical = std::collections::HashSet::new();
         let mut copied_tokens = 0usize;
-        for rel_file in ISOLATED_TOKEN_FILES {
+        for rel_file in TOKEN_CREDENTIAL_FILES
+            .iter()
+            .chain(AUXILIARY_ACCOUNT_FILES.iter())
+        {
             let src = src_app_data.join(rel_file);
             if let Ok(meta) = std::fs::symlink_metadata(&src)
                 && meta.is_file()
@@ -486,12 +659,140 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        // After logout deletes home token, sync must delete the stale profile copy too.
+        // Legacy token and keyring-unavailable marker must also mirror and delete cleanly.
+        let legacy_src = home_app.join("antigravity-oauth-token");
+        let legacy_dst = prof_app.join("antigravity-oauth-token");
+        let marker_src = home_app
+            .join("cache")
+            .join("antigravity-oauth-token-unified-keyring-unavailable");
+        let marker_dst = prof_app
+            .join("cache")
+            .join("antigravity-oauth-token-unified-keyring-unavailable");
+        write_private_file_atomic(&legacy_src, b"legacy-token").unwrap();
+        write_private_file_atomic(&marker_src, b"2026-12-21T00:00:00Z").unwrap();
+        sync_isolated_token_files(&home_app, &prof_app).unwrap();
+        assert_eq!(std::fs::read(&legacy_dst).unwrap(), b"legacy-token");
+        assert_eq!(std::fs::read(&marker_dst).unwrap(), b"2026-12-21T00:00:00Z");
+
+        // After logout deletes home tokens, sync must delete all stale profile copies too.
         std::fs::remove_file(&tok_src).unwrap();
+        std::fs::remove_file(&legacy_src).unwrap();
+        std::fs::remove_file(&marker_src).unwrap();
         sync_isolated_token_files(&home_app, &prof_app).unwrap();
         assert!(!tok_dst.exists());
+        assert!(!legacy_dst.exists());
+        assert!(!marker_dst.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_default_token_files_overwrites_stale_account_clears_markers_and_preserves_onboarding() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-default-sync-{}", uuid::Uuid::new_v4()));
+        let home_app = base.join("user_home").join(".gemini").join(DEFAULT_APP_DATA_DIR);
+        let prof_app = base.join("agy-gemini-bridged").join(DEFAULT_APP_DATA_DIR);
+
+        // Pre-seed bridged profile with a stale different-account token, legacy token,
+        // keyring-unavailable marker, and its own onboarding.json.
+        write_private_file_atomic(
+            &prof_app.join("antigravity-oauth-token-unified"),
+            b"stale-other-account-token",
+        )
+        .unwrap();
+        write_private_file_atomic(
+            &prof_app.join("antigravity-oauth-token"),
+            b"stale-legacy-token",
+        )
+        .unwrap();
+        write_private_file_atomic(
+            &prof_app
+                .join("cache")
+                .join("antigravity-oauth-token-unified-keyring-unavailable"),
+            b"stale-marker",
+        )
+        .unwrap();
+        write_private_file_atomic(
+            &prof_app.join("cache").join("onboarding.json"),
+            b"{\"onboardingComplete\":true}",
+        )
+        .unwrap();
+
+        // Case 1: User signed in as a new default account using file storage.
+        write_private_file_atomic(
+            &home_app.join("antigravity-oauth-token-unified"),
+            b"fresh-default-account-token",
+        )
+        .unwrap();
+        write_private_file_atomic(
+            &home_app.join("antigravity-oauth-token-unified-session"),
+            b"",
+        )
+        .unwrap();
+
+        sync_default_token_files_from_dirs(&home_app, &prof_app).unwrap();
+
+        assert_eq!(
+            std::fs::read(prof_app.join("antigravity-oauth-token-unified")).unwrap(),
+            b"fresh-default-account-token"
+        );
+        assert!(prof_app.join("antigravity-oauth-token-unified-session").exists());
+        // Stale legacy token and stale keyring-unavailable marker must be deleted.
+        assert!(!prof_app.join("antigravity-oauth-token").exists());
+        assert!(!prof_app
+            .join("cache")
+            .join("antigravity-oauth-token-unified-keyring-unavailable")
+            .exists());
+        // Destination onboarding.json must remain intact when home_app does not have one.
+        assert_eq!(
+            std::fs::read(prof_app.join("cache").join("onboarding.json")).unwrap(),
+            b"{\"onboardingComplete\":true}"
+        );
+
+        // Case 2: User switches to OS keyring (or logs out) -> home file tokens absent ->
+        // bridged profile credential copies must be purged so agy acp reads live OS keyring.
+        std::fs::remove_file(home_app.join("antigravity-oauth-token-unified")).unwrap();
+        std::fs::remove_file(home_app.join("antigravity-oauth-token-unified-session")).unwrap();
+        sync_default_token_files_from_dirs(&home_app, &prof_app).unwrap();
+        assert!(!prof_app.join("antigravity-oauth-token-unified").exists());
+        assert!(!prof_app.join("antigravity-oauth-token-unified-session").exists());
+        assert!(prof_app.join("cache").join("onboarding.json").exists());
+
+        let _ = remove_dir_all_resilient(&base);
+    }
+
+    #[test]
+    fn purge_default_profile_tokens_clears_all_profiles_and_keeps_onboarding() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-default-purge-{}", uuid::Uuid::new_v4()));
+        for subdir in PROFILE_SUBDIRS {
+            let app = base.join(subdir).join(DEFAULT_APP_DATA_DIR);
+            write_private_file_atomic(&app.join("antigravity-oauth-token-unified"), b"tok")
+                .unwrap();
+            write_private_file_atomic(&app.join("antigravity-oauth-token"), b"legacy").unwrap();
+            write_private_file_atomic(
+                &app.join("cache")
+                    .join("antigravity-oauth-token-keyring-unavailable"),
+                b"marker",
+            )
+            .unwrap();
+            write_private_file_atomic(&app.join("cache").join("onboarding.json"), b"{}").unwrap();
+        }
+
+        purge_default_profile_tokens_in_state_dir(&base, DEFAULT_APP_DATA_DIR).unwrap();
+
+        for subdir in PROFILE_SUBDIRS {
+            let app = base.join(subdir).join(DEFAULT_APP_DATA_DIR);
+            assert!(!app.join("antigravity-oauth-token-unified").exists());
+            assert!(!app.join("antigravity-oauth-token").exists());
+            assert!(!app
+                .join("cache")
+                .join("antigravity-oauth-token-keyring-unavailable")
+                .exists());
+            assert!(app.join("cache").join("onboarding.json").exists());
+        }
+
+        let _ = remove_dir_all_resilient(&base);
     }
 
     #[test]

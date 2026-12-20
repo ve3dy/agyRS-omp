@@ -765,6 +765,19 @@ impl AccountHealthTracker {
         self.entries.remove(account_id);
     }
 
+    /// Clear cooldown state only when the recorded failure was `AuthFailure` (e.g. after a live
+    /// `agy login --status` probe confirms the account is signed in again externally).
+    pub fn clear_if_auth_failure(&mut self, account_id: &str) {
+        if self
+            .entries
+            .get(account_id)
+            .and_then(|e| e.last_reason)
+            == Some(FailoverReason::AuthFailure)
+        {
+            self.entries.remove(account_id);
+        }
+    }
+
     pub fn cooldown_remaining_secs(&self, account_id: &str, now: Instant) -> u64 {
         self.entries
             .get(account_id)
@@ -1579,6 +1592,18 @@ mod tests {
         assert_eq!(
             tracker.pick_next_candidate(&accounts, "rate_limited", &tried, now),
             None
+        );
+
+        // External sign-in confirmation clears AuthFailure cooldown without touching rate_limited.
+        tracker.clear_if_auth_failure("bad_auth");
+        tracker.clear_if_auth_failure("rate_limited");
+        assert_eq!(tracker.cooldown_remaining_secs("bad_auth", now), 0);
+        assert!(tracker.cooldown_remaining_secs("rate_limited", now) > 0);
+        assert_eq!(
+            tracker
+                .pick_next_candidate(&accounts, "rate_limited", &tried, now)
+                .as_deref(),
+            Some("bad_auth")
         );
     }
 }

@@ -263,6 +263,7 @@ impl Runtime {
         req: &ImageGenRequest,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<ImageGenResponse> {
+        self.accounts.reload_config_from_disk_if_changed().await;
         let cfg = self.accounts.snapshot_config().await;
         run_nano_banana_with_health(&cfg, req, cancel_rx, Some(self.accounts.health_mutex())).await
     }

@@ -1,4 +1,6 @@
-use crate::account_fs::{move_staged_account_dir, purge_isolated_account_tokens};
+use crate::account_fs::{
+    move_staged_account_dir, purge_account_tokens, purge_isolated_account_tokens,
+};
 use crate::account_pool::{AccountPool, SessionLifecycle};
 use crate::account_probe::{
     build_account_list_row, build_account_usage_row, probe_accounts_concurrent,
@@ -21,6 +23,7 @@ use uuid::Uuid;
 impl AccountPool {
     /// List all configured accounts with optional live auth & quota probes plus runtime cooldown health.
     pub(crate) async fn list_accounts(&self, probe_auth: bool, probe_usage: bool) -> Result<Value> {
+        self.reload_config_from_disk_if_changed().await;
         let cfg_snap = self.snapshot_config().await;
         let agy_bin = cfg_snap.resolve_agy_bin().ok();
         let now = Instant::now();
@@ -39,6 +42,14 @@ impl AccountPool {
                 .filter_map(|r| r.auth.as_ref().map(|p| (r.account.id.as_str(), p)))
                 .collect();
             if !auth_pairs.is_empty() {
+                {
+                    let mut health = self.account_health.lock().await;
+                    for (id, probe) in &auth_pairs {
+                        if probe.signed_in {
+                            health.clear_if_auth_failure(id);
+                        }
+                    }
+                }
                 self.sync_probes_metadata(auth_pairs).await;
             }
         }
@@ -355,7 +366,14 @@ impl AccountPool {
         raw_id: &str,
         sessions: &impl SessionLifecycle,
     ) -> Result<Value> {
-        let (from, target) = self
+        let prev_running_account = self
+            .acp
+            .lock()
+            .await
+            .as_ref()
+            .map(|a| a.account_id.clone());
+        let prev_mem_active = self.config.read().await.active_account.clone();
+        let (from_disk, target) = self
             .mutate_config(|cfg| {
                 let prev = cfg.active_account.clone();
                 let target = cfg.set_active_account(raw_id)?;
@@ -364,15 +382,30 @@ impl AccountPool {
             .await?;
 
         self.account_health.lock().await.clear(&target.id);
-        let changed = from != target.id;
+        let effective_from = if from_disk != target.id {
+            from_disk
+        } else if let Some(running) = prev_running_account
+            && running != target.id
+        {
+            running
+        } else if prev_mem_active != target.id {
+            prev_mem_active
+        } else {
+            from_disk
+        };
+        let changed = effective_from != target.id;
+
+        // Always reset any running ACP backend on an explicit manual switch so re-selecting the
+        // active account (e.g. after running `agy login` externally or changing `config.json` from
+        // another process) spawns a fresh `agy acp` with freshly synced credentials.
+        self.reset_acp_backend(sessions).await;
         if changed {
-            self.reset_acp_backend(sessions).await;
-            self.emit_account_switched(&from, &target.id, "manual switch", false, None);
+            self.emit_account_switched(&effective_from, &target.id, "manual switch", false, None);
         }
 
         Ok(json!({
             "switched": changed,
-            "from": from,
+            "from": effective_from,
             "activeAccount": target.id,
             "email": target.email,
             "tierName": target.tier_name,
@@ -735,15 +768,13 @@ impl AccountPool {
                 warn!(account = %target.id, "CLI logout failed: {err:#}");
                 warnings.push(format!("CLI logout failed: {err:#}"));
             }
-            if target.isolated_home {
-                let target_id = target.id.clone();
-                let app_dir = cfg_snap.app_data_dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    purge_isolated_account_tokens(&target_id, app_dir.as_deref())
-                })
-                .await
-                .context("token purge worker panicked")??;
-            }
+            let target_for_purge = target.clone();
+            let app_dir = cfg_snap.app_data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                purge_account_tokens(&target_for_purge, app_dir.as_deref())
+            })
+            .await
+            .context("token purge worker panicked")??;
         }
 
         let _ = self
@@ -765,6 +796,7 @@ impl AccountPool {
     }
 
     pub(crate) async fn probe_usage(&self, raw_id: Option<&str>) -> Result<Value> {
+        self.reload_config_from_disk_if_changed().await;
         let cfg = self.snapshot_config().await;
         let bin = cfg.resolve_agy_bin()?;
         let targets = match raw_id {
@@ -773,14 +805,35 @@ impl AccountPool {
         };
 
         let probed = probe_accounts_concurrent(Some(&bin), &targets, true, true).await;
+        let auth_pairs: Vec<(&str, &AccountAuthProbe)> = probed
+            .iter()
+            .filter_map(|r| r.auth.as_ref().map(|p| (r.account.id.as_str(), p)))
+            .collect();
+        if !auth_pairs.is_empty() {
+            {
+                let mut health = self.account_health.lock().await;
+                for (id, probe) in &auth_pairs {
+                    if probe.signed_in {
+                        health.clear_if_auth_failure(id);
+                    }
+                }
+            }
+            self.sync_probes_metadata(auth_pairs).await;
+        }
+
+        let cfg_latest = self.snapshot_config().await;
         let mut results = Vec::with_capacity(probed.len());
         for res in &probed {
-            results.push(build_account_usage_row(res, &cfg.active_account, true)?);
+            results.push(build_account_usage_row(
+                res,
+                &cfg_latest.active_account,
+                true,
+            )?);
         }
 
         Ok(json!({
-            "activeAccount": cfg.active_account,
-            "autoFailover": cfg.auto_failover,
+            "activeAccount": cfg_latest.active_account,
+            "autoFailover": cfg_latest.auto_failover,
             "accounts": results,
         }))
     }
