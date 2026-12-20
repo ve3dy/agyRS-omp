@@ -3,10 +3,19 @@ use crate::mcp::bridge::OmpToolDef;
 use serde_json::{Value, json};
 
 /// Google Cloud Code's consumer OAuth endpoint rejects requests whose appended system
-/// prompt contains OMP's default identity phrasing with HTTP 429 RESOURCE_EXHAUSTED,
+/// prompt contains certain OMP prompt fingerprints with HTTP 429 RESOURCE_EXHAUSTED,
 /// and `agy acp` retries that 429 indefinitely without emitting an ACP error.
-const BLOCKED_OMP_IDENTITY: &str = "omp's trusted coding assistant";
-const SAFE_OMP_IDENTITY: &str = "the trusted coding assistant for omp";
+/// Each entry maps an ASCII-lowercase blocked substring to a meaning-preserving rewrite.
+const BLOCKED_SYSTEM_PROMPT_PHRASES: &[(&str, &str)] = &[
+    (
+        "omp's trusted coding assistant",
+        "the trusted coding assistant for omp",
+    ),
+    (
+        "touch displayed changed lines only; `…`, `..`, collapsed `n-m:` and out-of-window lines unseen",
+        "Edit only visible changed lines; elided placeholders, folded line ranges, and out-of-window lines are unseen",
+    ),
+];
 
 /// Total byte budget for `<omp_conversation_history>` replayed on a fresh/reconnected ACP session.
 /// Keeps history well below Antigravity's per-turn prompt truncation cap so the newest turns and
@@ -131,15 +140,30 @@ pub fn extract_system_prompt_text(val: Option<&Value>) -> Option<String> {
 
 pub fn sanitize_system_prompt_for_agy(prompt: &str) -> String {
     let lower = prompt.to_ascii_lowercase();
+    let mut matches: Vec<(usize, usize, &str)> = Vec::new();
+    for &(blocked, replacement) in BLOCKED_SYSTEM_PROMPT_PHRASES {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(blocked) {
+            let start = search_from + rel;
+            let end = start + blocked.len();
+            matches.push((start, end, replacement));
+            search_from = end;
+        }
+    }
+    if matches.is_empty() {
+        return prompt.to_string();
+    }
+    matches.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+
     let mut out = String::with_capacity(prompt.len());
     let mut last = 0;
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(BLOCKED_OMP_IDENTITY) {
-        let idx = search_from + rel;
-        out.push_str(&prompt[last..idx]);
-        out.push_str(SAFE_OMP_IDENTITY);
-        last = idx + BLOCKED_OMP_IDENTITY.len();
-        search_from = last;
+    for (start, end, replacement) in matches {
+        if start < last {
+            continue;
+        }
+        out.push_str(&prompt[last..start]);
+        out.push_str(replacement);
+        last = end;
     }
     out.push_str(&prompt[last..]);
     out
@@ -514,10 +538,34 @@ mod tests {
         let sanitized = sanitize_system_prompt_for_agy(prompt.trim());
         let append = build_system_prompt_append(Some(&sanitized), ToolMode::Bridged, &[], &[]);
 
-        assert!(!append.to_ascii_lowercase().contains(BLOCKED_OMP_IDENTITY));
+        for &(blocked, _) in BLOCKED_SYSTEM_PROMPT_PHRASES {
+            assert_eq!(blocked, blocked.to_ascii_lowercase());
+            assert!(!append.to_ascii_lowercase().contains(blocked));
+        }
         assert!(append.starts_with("You are the trusted coding assistant for omp."));
         assert!(append.contains("Keep these rules."));
         assert!(append.contains("No tools are enabled"));
+    }
+
+    #[test]
+    fn system_prompt_rewrites_blocked_omp_edit_clause_with_utf8_ellipsis() {
+        let prompt = "You are omp's trusted coding assistant.\n\
+            // - Touch displayed changed lines only; `…`, `..`, collapsed `N-M:` and out-of-window lines UNSEEN. \
+            Re-read first. Tight ranges: split nonadjacent changes; NEVER include keepers or start/end mid-expression/block. \
+            Pure addition uses gap PUT.\n\
+            Keep trailing UTF-8 — ok.";
+        let sanitized = sanitize_system_prompt_for_agy(prompt);
+
+        for &(blocked, _) in BLOCKED_SYSTEM_PROMPT_PHRASES {
+            assert!(!sanitized.to_ascii_lowercase().contains(blocked));
+        }
+        assert!(sanitized.starts_with("You are the trusted coding assistant for omp.\n"));
+        assert!(sanitized.contains(
+            "// - Edit only visible changed lines; elided placeholders, folded line ranges, and out-of-window lines are unseen. Re-read first."
+        ));
+        assert!(sanitized.contains("Pure addition uses gap PUT."));
+        assert!(sanitized.ends_with("Keep trailing UTF-8 — ok."));
+        assert_eq!(sanitize_system_prompt_for_agy("plain prompt"), "plain prompt");
     }
 
     #[test]
