@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.2] - 2026-12-20
+
+### Fixes
+- **False-positive HTTP 429 stalls on OMP v19.8.4 `hashline` edit mode ([#1](https://github.com/ve3dy/agyRS-omp/issues/1)):** Generalized `sanitize_system_prompt_for_agy` to a single-pass multi-phrase table and added a meaning-preserving rewrite for OMP v19.8.4's `hashline` edit instruction clause (`Touch displayed changed lines only; …`) that triggered silent `RESOURCE_EXHAUSTED` retry backoff on Google Cloud Code's consumer OAuth endpoint.
+- **Windows self-update resilience & race protection:** Switched Windows executable swaps in `src/updater.rs` from a fixed `agyrs-omp.exe.old` filename to unique `<exe>.old-<token>` side-by-side backups (matching `install.ps1`) with opportunistic cleanup of stale unlocked backups, switched staged plugin/binary swaps to retry-backed filesystem helpers (`rename_with_retry` / `remove_dir_all_resilient`), guarded `perform_update` with `UpdateFileLock` so manual `/agyrs update` cannot race startup background auto-update, and short-circuited redundant re-downloads when the latest version is already installed awaiting an OMP restart (also reflected in `/agyrs doctor` and `/agyrs update --check`).
+
 ## [0.2.1] - 2026-12-20
 
 ### Fixes
