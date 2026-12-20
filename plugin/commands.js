@@ -124,9 +124,15 @@ export function registerAgyrsCommand({
             `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
           ];
           if (report.update?.updateAvailable && report.update?.latestVersion) {
-            lines.push(
-              `Update available: v${report.update.latestVersion} (current v${report.update.currentVersion}) — run /agyrs update`
-            );
+            if (report.update.installedVersion === report.update.latestVersion) {
+              lines.push(
+                `Update installed: v${report.update.latestVersion} (running v${report.update.currentVersion}) — restart OMP to load it`
+              );
+            } else {
+              lines.push(
+                `Update available: v${report.update.latestVersion} (current v${report.update.currentVersion}) — run /agyrs update`
+              );
+            }
           }
           notify(lines.join("\n"));
         } else if (sub === "account" || sub === "accounts" || sub === "acc") {
@@ -143,9 +149,15 @@ export function registerAgyrsCommand({
           if (checkOnly) {
             const res = await bridge.request("check_update", { force: true });
             if (res.updateAvailable && res.latestVersion) {
-              notify(
-                `Update available: agyrs-omp v${res.latestVersion} (current v${res.currentVersion}). Run /agyrs update to install.`
-              );
+              if (res.installedVersion === res.latestVersion) {
+                notify(
+                  `agyrs-omp v${res.latestVersion} is already installed (running v${res.currentVersion}). Restart OMP to load it.`
+                );
+              } else {
+                notify(
+                  `Update available: agyrs-omp v${res.latestVersion} (current v${res.currentVersion}). Run /agyrs update to install.`
+                );
+              }
             } else {
               notify(`agyrs-omp is up to date (v${res.currentVersion}).`);
             }

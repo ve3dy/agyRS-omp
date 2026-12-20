@@ -1,6 +1,7 @@
 use crate::config::{now_ms, update_check_path};
 use crate::fs_util::{
-    create_private_dir_all, state_dir, write_file_atomic, write_private_file_atomic,
+    create_private_dir_all, remove_dir_all_resilient, remove_file_resilient, rename_with_retry,
+    state_dir, write_file_atomic, write_private_file_atomic,
 };
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -620,8 +621,11 @@ pub async fn run_startup_auto_update(auto_update: bool) -> Option<BackgroundUpda
 /// Apply an update from GitHub Releases (verifying SHA-256 checksums) or via git/cargo for
 /// source checkouts if no prebuilt asset exists for this platform.
 pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
+    let _lock = UpdateFileLock::try_acquire().context(
+        "Another agyrs-omp update is already in progress. Wait a moment and try again.",
+    )?;
     let check = check_for_update(true).await?;
-    let Some(ref latest) = check.latest_version else {
+    let Some(latest) = &check.latest_version else {
         // No GitHub release published yet — try git pull + cargo build if inside a git checkout.
         if let Some(repo_root) = detect_git_repo_root() {
             return update_from_git_checkout(&repo_root).await;
@@ -644,6 +648,20 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
             method: "none".to_string(),
             restart_required: false,
             message: format!("Already up to date (v{}).", check.current_version),
+        });
+    }
+
+    if !force && check.installed_version.as_deref() == Some(latest.as_str()) {
+        return Ok(UpdateApplyResult {
+            updated: false,
+            current_version: check.current_version.clone(),
+            latest_version: Some(latest.clone()),
+            method: "already-installed".to_string(),
+            restart_required: true,
+            message: format!(
+                "agyrs-omp v{latest} is already installed (running v{}). Restart OMP to load the new version.",
+                check.current_version
+            ),
         });
     }
 
@@ -742,8 +760,30 @@ fn stage_plugin_directory(plugin_dir: &Path, files: &[(String, Bytes)]) -> Resul
 
 fn rollback_plugin_swap(plugin_dir: &Path, backup_dir: &Path) {
     if backup_dir.exists() {
-        let _ = std::fs::remove_dir_all(plugin_dir);
-        let _ = std::fs::rename(backup_dir, plugin_dir);
+        let _ = remove_dir_all_resilient(plugin_dir);
+        let _ = rename_with_retry(backup_dir, plugin_dir);
+    }
+}
+
+/// Best-effort cleanup of stale side-by-side backup binaries (`<exe>.old` and `<exe>.old-*`)
+/// left behind by previous Windows upgrades while another OMP session still held the old binary.
+fn cleanup_stale_old_binaries(exe_parent: &Path, exe_name: &str) {
+    let legacy_old = format!("{exe_name}.old");
+    let unique_prefix = format!("{exe_name}.old-");
+    let Ok(entries) = std::fs::read_dir(exe_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == legacy_old || name_str.starts_with(&unique_prefix) {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = remove_file_resilient(&path);
+            }
+        }
     }
 }
 
@@ -813,9 +853,9 @@ fn commit_staged_update(
             .context("plugin directory has no parent directory")?
             .join(format!(".plugin-backup-{token}"));
         let had_existing = plugin_dir.exists();
-        if had_existing && let Err(err) = std::fs::rename(plugin_dir, &backup_dir) {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            let _ = std::fs::remove_file(&exe_stage);
+        if had_existing && let Err(err) = rename_with_retry(plugin_dir, &backup_dir) {
+            let _ = remove_dir_all_resilient(&stage_dir);
+            let _ = remove_file_resilient(&exe_stage);
             return Err(err).with_context(|| {
                 format!(
                     "failed to move existing plugin dir {} aside",
@@ -823,12 +863,12 @@ fn commit_staged_update(
                 )
             });
         }
-        if let Err(err) = std::fs::rename(&stage_dir, plugin_dir) {
+        if let Err(err) = rename_with_retry(&stage_dir, plugin_dir) {
             if had_existing {
-                let _ = std::fs::rename(&backup_dir, plugin_dir);
+                let _ = rename_with_retry(&backup_dir, plugin_dir);
             }
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            let _ = std::fs::remove_file(&exe_stage);
+            let _ = remove_dir_all_resilient(&stage_dir);
+            let _ = remove_file_resilient(&exe_stage);
             return Err(err).with_context(|| {
                 format!("failed to move staged plugin dir into {}", plugin_dir.display())
             });
@@ -842,32 +882,41 @@ fn commit_staged_update(
     let mut pkg_committed: Option<&Path> = None;
     if let Some((pkg_path, pkg_bytes)) = package_json_update {
         if let Err(err) = write_file_atomic(pkg_path, pkg_bytes) {
-            if let Some((plugin_dir, ref backup_dir)) = plugin_backup {
+            if let Some((plugin_dir, backup_dir)) = &plugin_backup {
                 rollback_plugin_swap(plugin_dir, backup_dir);
             }
-            let _ = std::fs::remove_file(&exe_stage);
+            let _ = remove_file_resilient(&exe_stage);
             return Err(err)
                 .with_context(|| format!("failed to replace {}", pkg_path.display()));
         }
         pkg_committed = Some(pkg_path);
     }
 
+    if let Some(exe_name) = current_exe.file_name().and_then(|n| n.to_str()) {
+        cleanup_stale_old_binaries(exe_parent, exe_name);
+    }
+
     // Step 3: Replace the executable, rolling back `package.json` and `plugin/` on any error.
     let exe_swap_res: Result<Option<PathBuf>> = (|| {
         #[cfg(windows)]
         {
-            let backup = current_exe.with_extension("exe.old");
-            let _ = std::fs::remove_file(&backup);
+            // Use a unique backup name per swap (matching install.ps1) so an earlier running
+            // session holding an older `.exe.old-*` image lock never blocks a new update.
+            let exe_name = current_exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("agyrs-omp.exe");
+            let backup = exe_parent.join(format!("{exe_name}.old-{token}"));
             let had_exe = current_exe.exists();
             if had_exe {
-                std::fs::rename(current_exe, &backup)
+                rename_with_retry(current_exe, &backup)
                     .context("failed to move running Windows executable aside")?;
             }
-            if let Err(err) = std::fs::rename(&exe_stage, current_exe) {
+            if let Err(err) = rename_with_retry(&exe_stage, current_exe) {
                 if had_exe {
-                    let _ = std::fs::rename(&backup, current_exe);
+                    let _ = rename_with_retry(&backup, current_exe);
                 }
-                let _ = std::fs::remove_file(&exe_stage);
+                let _ = remove_file_resilient(&exe_stage);
                 return Err(err).context("failed to move new binary into place");
             }
             Ok(None)
@@ -878,14 +927,14 @@ fn commit_staged_update(
             let backup = exe_parent.join(format!(".agyrs-omp-backup-{token}"));
             let had_exe = current_exe.exists();
             if had_exe {
-                std::fs::rename(current_exe, &backup)
+                rename_with_retry(current_exe, &backup)
                     .with_context(|| format!("failed to back up {}", current_exe.display()))?;
             }
-            if let Err(err) = std::fs::rename(&exe_stage, current_exe) {
+            if let Err(err) = rename_with_retry(&exe_stage, current_exe) {
                 if had_exe {
-                    let _ = std::fs::rename(&backup, current_exe);
+                    let _ = rename_with_retry(&backup, current_exe);
                 }
-                let _ = std::fs::remove_file(&exe_stage);
+                let _ = remove_file_resilient(&exe_stage);
                 return Err(err)
                     .with_context(|| format!("failed to replace {}", current_exe.display()));
             }
@@ -896,10 +945,10 @@ fn commit_staged_update(
     match exe_swap_res {
         Ok(exe_backup) => {
             if let Some((_, backup_dir)) = plugin_backup {
-                let _ = std::fs::remove_dir_all(&backup_dir);
+                let _ = remove_dir_all_resilient(&backup_dir);
             }
             if let Some(backup_file) = exe_backup {
-                let _ = std::fs::remove_file(&backup_file);
+                let _ = remove_file_resilient(&backup_file);
             }
             Ok(())
         }
@@ -908,13 +957,13 @@ fn commit_staged_update(
                 if let Some(orig) = original_pkg_bytes.as_deref() {
                     let _ = write_file_atomic(pkg_path, orig);
                 } else {
-                    let _ = std::fs::remove_file(pkg_path);
+                    let _ = remove_file_resilient(pkg_path);
                 }
             }
-            if let Some((plugin_dir, ref backup_dir)) = plugin_backup {
+            if let Some((plugin_dir, backup_dir)) = &plugin_backup {
                 rollback_plugin_swap(plugin_dir, backup_dir);
             }
-            let _ = std::fs::remove_file(&exe_stage);
+            let _ = remove_file_resilient(&exe_stage);
             Err(err)
         }
     }
@@ -1668,6 +1717,32 @@ mod tests {
         assert_eq!(std::fs::read(&exe_path).unwrap(), b"old-bin");
         assert_eq!(std::fs::read(plugin_dir.join("index.js")).unwrap(), b"old-index");
         assert_eq!(std::fs::read(plugin_dir.join("legacy.js")).unwrap(), b"old-legacy");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_stale_old_binaries_removes_legacy_and_tokenized_backups_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-old-bin-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let current = tmp.join("agyrs-omp.exe");
+        let legacy = tmp.join("agyrs-omp.exe.old");
+        let tokenized = tmp.join("agyrs-omp.exe.old-abc123");
+        let unrelated = tmp.join("other-tool.exe.old");
+        std::fs::write(&current, b"cur").unwrap();
+        std::fs::write(&legacy, b"old1").unwrap();
+        std::fs::write(&tokenized, b"old2").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        cleanup_stale_old_binaries(&tmp, "agyrs-omp.exe");
+
+        assert!(current.exists());
+        assert!(!legacy.exists());
+        assert!(!tokenized.exists());
+        assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
