@@ -322,8 +322,11 @@ export function buildOmpUsageReport(data, now = Date.now()) {
   const autoFailover = data?.autoFailover !== false;
   const enabledWithRows = accountsWithRows.filter((a) => !a.disabled);
   const activeWithRows = accountsWithRows.find((a) => a.active);
+  if (!autoFailover && !activeWithRows) {
+    return null;
+  }
   const pooledAccounts = !autoFailover
-    ? [activeWithRows || enabledWithRows[0] || accountsWithRows[0]]
+    ? [activeWithRows]
     : enabledWithRows.length > 0
       ? enabledWithRows
       : accountsWithRows;

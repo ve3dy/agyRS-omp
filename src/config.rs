@@ -473,6 +473,17 @@ impl PluginConfig {
     }
 
     pub fn resolve_agy_bin(&self) -> Result<PathBuf> {
+        // Re-check `AGYRS_OMP_AGY_BIN` dynamically so disk reloads (`mutate_config` / external
+        // `config.json` changes) never drop an environment override mid-session.
+        if let Ok(env_bin) = std::env::var("AGYRS_OMP_AGY_BIN") {
+            let trimmed = env_bin.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
         if let Some(explicit) = &self.agy_bin {
             let p = PathBuf::from(explicit);
             if p.is_file() {

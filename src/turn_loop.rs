@@ -45,6 +45,7 @@ pub(crate) enum AttemptOutcome {
         emitted_visible_text: bool,
         idle_secs: u64,
     },
+    BackendReplaced,
 }
 
 pub(crate) enum CancelSettleOutcome {
@@ -567,10 +568,19 @@ fn strip_bridged_tool_prefix(raw: &str) -> &str {
     {
         return tool;
     }
-    if let Some(tool) = raw.strip_prefix("mcp_omp_")
-        && !tool.is_empty()
+    if let Some(rest) = raw.strip_prefix("mcp_omp_")
+        && !rest.is_empty()
     {
-        return tool;
+        if let Some((maybe_hex, tool)) = rest.split_once('_')
+            && !tool.is_empty()
+            && maybe_hex.len() >= 8
+            && maybe_hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && maybe_hex.bytes().any(|b| b.is_ascii_digit())
+            && is_bridged_omp_server_name(&format!("omp_{maybe_hex}"))
+        {
+            return tool;
+        }
+        return rest;
     }
     raw
 }
@@ -692,6 +702,16 @@ pub(crate) fn try_resume_in_flight(
     if !matched_results.is_empty() && !has_user_steering {
         for (tc_id, mcp_res) in matched_results {
             bridge.resolve_tool_result(&tc_id, mcp_res);
+        }
+        let dropped = bridge.fail_unresolved_emitted(
+            "Tool call was not resolved in the OMP resumption turn",
+        );
+        if dropped > 0 {
+            debug!(
+                session_id = %acp_session_id,
+                dropped,
+                "failed orphaned emitted MCP tool calls absent from OMP resumption batch"
+            );
         }
         true
     } else {
@@ -926,6 +946,15 @@ mod tests {
         // Eager and suffixed bridged prefixes strip cleanly.
         assert_eq!(
             extract_progress_tool_name(&tc("mcp_omp_read", None, Value::Null, Value::Null)),
+            Some("read".to_string())
+        );
+        assert_eq!(
+            extract_progress_tool_name(&tc(
+                "mcp_omp_b87e64e5_read",
+                None,
+                Value::Null,
+                Value::Null
+            )),
             Some("read".to_string())
         );
         assert_eq!(

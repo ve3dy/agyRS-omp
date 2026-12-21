@@ -2626,3 +2626,103 @@ test("ExtensionSessionStore queues early update_status notice and delivers it on
   assert.equal(store.notifiedUpdate, true);
   assert.equal(store.pendingUpdateNotice, null);
 });
+
+test("/agyrs doctor surfaces report.ok === false errors instead of reporting OK", async () => {
+  const store = new ExtensionSessionStore();
+  let registeredHandler = null;
+  const notices = [];
+
+  registerAgyrsCommand({
+    pi: {
+      cwd: process.cwd(),
+      registerCommand(_name, def) {
+        registeredHandler = def.handler;
+      },
+    },
+    bridge: {
+      async request(cmd) {
+        if (cmd === "doctor") {
+          return {
+            ok: false,
+            error: "Could not find `agy` binary in PATH",
+            agyBin: "not-found",
+            activeAccount: "default",
+            accountCount: 2,
+            enabledAccountCount: 2,
+            autoFailover: true,
+            toolMode: "bridged",
+            permissionMode: "yolo",
+            dangerouslySkipPermissions: true,
+            isolateGeminiDir: true,
+            activeSessions: 0,
+          };
+        }
+        return {};
+      },
+    },
+    store,
+    hostTui: null,
+    registerWithModels() {},
+    handleAuthOrPoolChanged() {},
+  });
+
+  await registeredHandler("doctor", {
+    hasUI: true,
+    ui: { notify: (msg) => notices.push(msg) },
+  });
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /^agyrs-omp ERROR: Could not find `agy` binary in PATH/);
+  assert.doesNotMatch(notices[0], /agyrs-omp OK/);
+  assert.doesNotMatch(notices[0], /undefined/);
+});
+
+test("handleAgyrsLogoutCommand surfaces warnings, resolveSidecarBinary rejects directories, and buildOmpUsageReport hides standby when failover is off", async () => {
+  // 1. `/agyrs logout default` surfaces non-empty warnings array from sidecar
+  const notices = [];
+  await handleAgyrsLogoutCommand(["logout", "default"], {
+    bridge: {
+      async request(cmd) {
+        if (cmd === "account_list") {
+          return { accounts: [{ id: "default", active: true, isolatedHome: false }] };
+        }
+        if (cmd === "logout") {
+          return { account: "default", warnings: ["CLI logout failed: offline"] };
+        }
+        return {};
+      },
+    },
+    ctx: { hasUI: false },
+    notify: (msg) => notices.push(msg),
+    onAuthChanged() {},
+  });
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /with warning: CLI logout failed: offline/);
+
+  // 2. resolveSidecarBinary rejects a directory path set in AGYRS_OMP_BIN
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-omp-dir-bin-"));
+  const prevBin = process.env.AGYRS_OMP_BIN;
+  try {
+    process.env.AGYRS_OMP_BIN = tmpDir;
+    assert.throws(() => resolveSidecarBinary(), /AGYRS_OMP_BIN is set to/);
+  } finally {
+    if (prevBin === undefined) delete process.env.AGYRS_OMP_BIN;
+    else process.env.AGYRS_OMP_BIN = prevBin;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. buildOmpUsageReport returns null when autoFailover is off and the active account failed
+  const noActive = buildOmpUsageReport({
+    activeAccount: "default",
+    autoFailover: false,
+    accounts: [
+      { id: "default", active: true, disabled: false, error: "not signed in" },
+      {
+        id: "alice",
+        active: false,
+        disabled: false,
+        usage: [{ modelGroup: "Gemini Models", window: "Five Hour Limit Remaining", remaining: "100%" }],
+      },
+    ],
+  });
+  assert.equal(noActive, null);
+});

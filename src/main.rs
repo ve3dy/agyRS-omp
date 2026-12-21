@@ -282,31 +282,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             let agy_bin = cfg.resolve_agy_bin().ok();
             let probed =
                 probe_accounts_concurrent(agy_bin.as_deref(), &cfg.accounts, true, usage).await;
-            let changed = probed.iter().any(|res| {
-                res.auth.as_ref().is_some_and(|p| {
-                    if p.signed_in && p.email.is_some() {
-                        res.account.email != p.email
-                    } else if !p.signed_in {
-                        res.account.email.is_some() || res.account.tier_name.is_some()
-                    } else {
-                        false
-                    }
-                })
-            });
-            if changed {
-                let _ = cfg.update_on_disk(|c| {
-                    for res in &probed {
-                        if let Some(p) = &res.auth {
-                            if p.signed_in && p.email.is_some() {
-                                c.update_account_metadata(&res.account.id, p.email.clone(), None);
-                            } else if !p.signed_in {
-                                c.clear_account_metadata(&res.account.id);
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-            }
+            sync_cli_probe_metadata(&mut cfg, &probed);
             let mut rows = Vec::with_capacity(probed.len());
             for res in &probed {
                 rows.push(build_account_list_row(
@@ -526,6 +502,7 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
                 None => cfg.accounts.clone(),
             };
             let probed = probe_accounts_concurrent(Some(&bin), &targets, true, true).await;
+            sync_cli_probe_metadata(&mut cfg, &probed);
             let mut rows = Vec::with_capacity(probed.len());
             for res in &probed {
                 rows.push(build_account_usage_row(res, &cfg.active_account, false)?);
@@ -558,5 +535,36 @@ async fn run_account_cli(mut cfg: PluginConfig, action: AccountCommand) -> Resul
             );
             Ok(())
         }
+    }
+}
+
+fn sync_cli_probe_metadata(
+    cfg: &mut PluginConfig,
+    probed: &[crate::account_probe::AccountProbeResult],
+) {
+    let changed = probed.iter().any(|res| {
+        res.auth.as_ref().is_some_and(|p| {
+            if p.signed_in && p.email.is_some() {
+                res.account.email != p.email
+            } else if !p.signed_in {
+                res.account.email.is_some() || res.account.tier_name.is_some()
+            } else {
+                false
+            }
+        })
+    });
+    if changed {
+        let _ = cfg.update_on_disk(|c| {
+            for res in probed {
+                if let Some(p) = &res.auth {
+                    if p.signed_in && p.email.is_some() {
+                        c.update_account_metadata(&res.account.id, p.email.clone(), None);
+                    } else if !p.signed_in {
+                        c.clear_account_metadata(&res.account.id);
+                    }
+                }
+            }
+            Ok(())
+        });
     }
 }

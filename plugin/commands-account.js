@@ -262,7 +262,15 @@ export async function handleAgyrsLogoutCommand(parts, deps) {
 
     const res = await bridge.request("logout", id ? { account: id } : {});
     onAuthChanged?.();
-    notify(`Logged out of Antigravity account '${res.account || id || "default"}'.`);
+    const warnings = Array.isArray(res?.warnings) ? res.warnings.filter(Boolean) : [];
+    const targetLabel = res?.account || id || "default";
+    if (warnings.length > 0) {
+      notify(
+        `Logged out of Antigravity account '${targetLabel}', with warning: ${warnings.join("; ")}.`
+      );
+    } else {
+      notify(`Logged out of Antigravity account '${targetLabel}'.`);
+    }
   };
 
   const keep = parts.includes("--keep");

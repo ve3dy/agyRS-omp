@@ -95,6 +95,7 @@ impl AccountPool {
         }
 
         let _op_guard = self.account_op_lock.lock().await;
+        self.reload_config_from_disk_if_persisted().await;
         let chosen_id = {
             let cfg = self.config.read().await;
             match explicit_id {
@@ -231,6 +232,7 @@ impl AccountPool {
             Some(id) => Some(validate_account_id(id)?),
             None => None,
         };
+        self.reload_config_from_disk_if_changed().await;
         let agy_bin = {
             let cfg = self.config.read().await;
             if let Some(id) = &validated_explicit
@@ -257,6 +259,7 @@ impl AccountPool {
 
         let (profile, prev_active) = {
             let _op_guard = self.account_op_lock.lock().await;
+            self.reload_config_from_disk_if_persisted().await;
             let (final_id, app_data_dir) = {
                 let cfg = self.config.read().await;
                 let existing_ids: HashSet<String> =
@@ -551,6 +554,7 @@ impl AccountPool {
         method: &str,
         sessions: &impl SessionLifecycle,
     ) -> Result<Value> {
+        self.reload_config_from_disk_if_changed().await;
         if self.use_cli_oauth_login && method == "oauth-personal" {
             let (target, agy_bin) = {
                 let cfg = self.config.read().await;
@@ -729,6 +733,7 @@ impl AccountPool {
         sessions: &impl SessionLifecycle,
     ) -> Result<Value> {
         let _op_guard = self.account_op_lock.lock().await;
+        self.reload_config_from_disk_if_persisted().await;
         let (target, is_active, cfg_snap) = {
             let cfg = self.config.read().await;
             let target = resolve_account(&cfg, raw_id)?;

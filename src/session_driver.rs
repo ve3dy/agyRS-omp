@@ -377,6 +377,7 @@ impl SessionDriver {
         let mut tried_accounts: HashSet<String> = HashSet::new();
         let mut attempt_errors: Vec<(String, String)> = Vec::new();
         let mut stalled_retried = false;
+        let mut backend_replaced_retries: u8 = 0;
 
         loop {
             if *cancel_rx.borrow() {
@@ -487,6 +488,40 @@ impl SessionDriver {
                         TurnStreamEvent::Error {
                             turn_id: req.turn_id.clone(),
                             message,
+                            aborted: false,
+                        },
+                    );
+                    return Ok(TurnOutcome::Completed);
+                }
+                Ok(AttemptOutcome::BackendReplaced) => {
+                    if *cancel_rx.borrow() {
+                        emit_aborted(&self.outbound_tx, &req.turn_id);
+                        return Ok(TurnOutcome::Aborted);
+                    }
+                    let live_active = accounts.active_account_id().await;
+                    let can_retry_same = live_active == account_id && backend_replaced_retries < 2;
+                    let can_retry_other =
+                        live_active != account_id && !tried_accounts.contains(&live_active);
+                    if can_retry_same || can_retry_other {
+                        if can_retry_same {
+                            backend_replaced_retries += 1;
+                        }
+                        emit_turn_event(
+                            &self.outbound_tx,
+                            TurnStreamEvent::TurnProgress {
+                                turn_id: req.turn_id.clone(),
+                                phase: "retrying".to_string(),
+                                tool_name: None,
+                            },
+                        );
+                        continue;
+                    }
+                    emit_turn_event(
+                        &self.outbound_tx,
+                        TurnStreamEvent::Error {
+                            turn_id: req.turn_id.clone(),
+                            message: "ACP backend was replaced repeatedly while creating session"
+                                .to_string(),
                             aborted: false,
                         },
                     );
@@ -790,7 +825,7 @@ impl SessionDriver {
                     model_confirmed,
                 );
             }
-            AttemptOutcome::Turn(TurnOutcome::Aborted) => {}
+            AttemptOutcome::Turn(TurnOutcome::Aborted) | AttemptOutcome::BackendReplaced => {}
         }
 
         Ok(outcome)
@@ -931,10 +966,9 @@ impl SessionDriver {
                     TurnOutcome::Aborted,
                 )));
             }
-            return Ok(SessionReadyOutcome::EarlyReturn(AttemptOutcome::Failed {
-                message: "Active account changed while creating ACP session".to_string(),
-                emitted_any_content: false,
-            }));
+            return Ok(SessionReadyOutcome::EarlyReturn(
+                AttemptOutcome::BackendReplaced,
+            ));
         }
 
         let (initial_model, initial_effort) =

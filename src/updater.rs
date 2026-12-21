@@ -1,7 +1,7 @@
 use crate::config::{now_ms, update_check_path};
 use crate::fs_util::{
     create_private_dir_all, remove_dir_all_resilient, remove_file_resilient, rename_with_retry,
-    state_dir, write_file_atomic, write_private_file_atomic,
+    resolve_live_executable_path, state_dir, write_file_atomic, write_private_file_atomic,
 };
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -490,8 +490,7 @@ async fn apply_release_archive_from_check(
         None
     };
 
-    let current_exe =
-        std::env::current_exe().context("failed to resolve current agyrs-omp binary path")?;
+    let current_exe = resolve_live_executable_path()?;
 
     let archive_bytes = download_verified_asset(
         &client,
@@ -628,7 +627,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
     let Some(latest) = &check.latest_version else {
         // No GitHub release published yet — try git pull + cargo build if inside a git checkout.
         if let Some(repo_root) = detect_git_repo_root() {
-            return update_from_git_checkout(&repo_root).await;
+            return update_from_git_checkout(&repo_root, None).await;
         }
         return Ok(UpdateApplyResult {
             updated: false,
@@ -665,12 +664,14 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
         });
     }
 
-    if let Some(archive_asset) = find_platform_release_asset(&check) {
-        return apply_release_archive_from_check(&check, latest, &archive_asset).await;
+    // Prefer git pull + cargo build for source checkouts so `/agyrs update` never overwrites
+    // tracked `plugin/*.js` files with a release archive and dirties the checkout.
+    if let Some(repo_root) = detect_git_repo_root() {
+        return update_from_git_checkout(&repo_root, Some(latest.clone())).await;
     }
 
-    if let Some(repo_root) = detect_git_repo_root() {
-        return update_from_git_checkout(&repo_root).await;
+    if let Some(archive_asset) = find_platform_release_asset(&check) {
+        return apply_release_archive_from_check(&check, latest, &archive_asset).await;
     }
 
     anyhow::bail!(
@@ -1260,7 +1261,7 @@ fn detect_installed_plugin_dir(current_exe: &Path) -> Option<PathBuf> {
 }
 
 fn detect_git_repo_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let exe = resolve_live_executable_path().ok()?;
     let repo_root = exe.parent()?.parent()?.parent()?;
     if repo_root.join(".git").exists() && repo_root.join("Cargo.toml").is_file() {
         Some(repo_root.to_path_buf())
@@ -1269,7 +1270,10 @@ fn detect_git_repo_root() -> Option<PathBuf> {
     }
 }
 
-async fn update_from_git_checkout(repo_root: &Path) -> Result<UpdateApplyResult> {
+async fn update_from_git_checkout(
+    repo_root: &Path,
+    latest_version: Option<String>,
+) -> Result<UpdateApplyResult> {
     let status = tokio::process::Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(repo_root)
@@ -1312,7 +1316,7 @@ async fn update_from_git_checkout(repo_root: &Path) -> Result<UpdateApplyResult>
     Ok(UpdateApplyResult {
         updated: true,
         current_version: current_version().to_string(),
-        latest_version: None,
+        latest_version,
         method: "git-cargo-build".to_string(),
         restart_required: true,
         message: format!(

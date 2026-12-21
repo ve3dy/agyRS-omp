@@ -6,6 +6,51 @@ pub(crate) const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+#[cfg(windows)]
+const CANONICAL_BIN_NAME: &str = "agyrs-omp.exe";
+#[cfg(not(windows))]
+const CANONICAL_BIN_NAME: &str = "agyrs-omp";
+
+/// Normalize an executable path returned by `std::env::current_exe()` so that after an in-place
+/// self-update (or external installer swap) while the sidecar is still running, hooks and follow-up
+/// updates target the live `agyrs-omp` binary rather than a renamed/unlinked `.agyrs-omp-backup-*`,
+/// `.exe.old-*`, or ` (deleted)` path.
+pub(crate) fn normalize_live_executable_path(exe: &Path) -> PathBuf {
+    let raw = exe.to_string_lossy();
+    let stripped_path = match raw.strip_suffix(" (deleted)") {
+        Some(prefix) => PathBuf::from(prefix),
+        None => exe.to_path_buf(),
+    };
+
+    let file_name = stripped_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let is_updater_backup = file_name.starts_with(".agyrs-omp-backup-")
+        || file_name.starts_with("agyrs-omp.exe.old")
+        || file_name.starts_with("agyrs-omp.old");
+
+    if (is_updater_backup || !stripped_path.is_file())
+        && let Some(parent) = stripped_path.parent()
+    {
+        let canonical = parent.join(CANONICAL_BIN_NAME);
+        if canonical.is_file() {
+            return canonical;
+        }
+    }
+
+    if stripped_path.exists() {
+        stripped_path
+    } else {
+        exe.to_path_buf()
+    }
+}
+
+pub(crate) fn resolve_live_executable_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("failed to resolve agyrs-omp executable path")?;
+    Ok(normalize_live_executable_path(&exe))
+}
+
 pub fn state_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR")
         && !override_dir.trim().is_empty()
@@ -358,5 +403,38 @@ mod tests {
         assert!(!base.exists());
         // Calling again on a non-existent path must succeed cleanly.
         remove_dir_all_resilient(&base).unwrap();
+    }
+
+    #[test]
+    fn normalize_live_executable_path_recovers_after_self_update_swap() {
+        let base = std::env::temp_dir().join(format!("agyrs-live-exe-{}", uuid::Uuid::new_v4()));
+        let bin_dir = base.join("bin");
+        let live_bin = bin_dir.join(CANONICAL_BIN_NAME);
+        write_private_file_atomic(&live_bin, b"new-binary").unwrap();
+
+        // Linux /proc/self/exe after backup rename + unlink:
+        let linux_deleted = bin_dir.join(".agyrs-omp-backup-abc123 (deleted)");
+        assert_eq!(normalize_live_executable_path(&linux_deleted), live_bin);
+
+        // macOS F_GETPATH / renamed backup still present on disk:
+        let mac_backup = bin_dir.join(".agyrs-omp-backup-abc123");
+        write_private_file_atomic(&mac_backup, b"old-binary").unwrap();
+        assert_eq!(normalize_live_executable_path(&mac_backup), live_bin);
+
+        // Windows side-by-side .old-* backup still present on disk:
+        let win_backup = bin_dir.join("agyrs-omp.exe.old-abc123");
+        write_private_file_atomic(&win_backup, b"old-win-binary").unwrap();
+        assert_eq!(normalize_live_executable_path(&win_backup), live_bin);
+
+        // Direct unlinked canonical path (`bin/agyrs-omp (deleted)`):
+        let direct_deleted = PathBuf::from(format!("{} (deleted)", live_bin.display()));
+        assert_eq!(normalize_live_executable_path(&direct_deleted), live_bin);
+
+        // Normal custom-named executable is left untouched when it exists:
+        let custom = bin_dir.join("custom-test-bin");
+        write_private_file_atomic(&custom, b"custom").unwrap();
+        assert_eq!(normalize_live_executable_path(&custom), custom);
+
+        let _ = remove_dir_all_resilient(&base);
     }
 }

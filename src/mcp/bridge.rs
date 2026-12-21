@@ -248,6 +248,30 @@ impl SessionBridge {
         }
     }
 
+    /// Fail any previously emitted calls that OMP did not return a `toolResult` for on resumption,
+    /// while preserving newly queued un-emitted calls (`emitted == false`) so sibling MCP calls
+    /// that arrived after the previous coalesce window can still be yielded immediately.
+    pub fn fail_unresolved_emitted(&self, reason: &str) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut remaining = Vec::with_capacity(inner.pending.len());
+        let mut failed = 0usize;
+        for mut entry in inner.pending.drain(..) {
+            if entry.emitted {
+                failed += 1;
+                if let Some(tx) = entry.responder.take() {
+                    let _ = tx.send(McpToolResult {
+                        content: vec![json!({ "type": "text", "text": reason })],
+                        is_error: true,
+                    });
+                }
+            } else {
+                remaining.push(entry);
+            }
+        }
+        inner.pending = remaining;
+        failed
+    }
+
     pub fn close(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
@@ -521,6 +545,56 @@ mod tests {
         drop(lease);
         assert!(!bridge.has_pending_call_id(&batch[0].id));
         assert_eq!(bridge.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn fail_unresolved_emitted_preserves_newly_queued_unemitted_calls() {
+        let tools = vec![OmpToolDef {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({}),
+        }];
+        let bridge = SessionBridge::new(&tools);
+        let (mut l1, rx1) = bridge.enqueue_mcp_call("read", json!({"path": "a"})).unwrap();
+        let (mut l2, rx2) = bridge.enqueue_mcp_call("read", json!({"path": "b"})).unwrap();
+        let batch1 = bridge.take_unemitted_calls();
+        assert_eq!(batch1.len(), 2);
+
+        // A 3rd sibling call arrives after batch1 was already emitted.
+        let (mut l3, rx3) = bridge.enqueue_mcp_call("read", json!({"path": "c"})).unwrap();
+
+        // OMP returns only batch1[0], omitting batch1[1].
+        assert!(bridge.resolve_tool_result(
+            &batch1[0].id,
+            McpToolResult {
+                content: vec![json!({"type": "text", "text": "ok-a"})],
+                is_error: false,
+            }
+        ));
+        assert_eq!(bridge.fail_unresolved_emitted("omitted by host"), 1);
+
+        let r1 = rx1.await.unwrap();
+        assert!(!r1.is_error);
+        let r2 = rx2.await.unwrap();
+        assert!(r2.is_error);
+        assert_eq!(r2.content[0]["text"], "omitted by host");
+
+        // Unemitted 3rd call must still be queued and yieldable.
+        let batch2 = bridge.take_unemitted_calls();
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].arguments["path"], "c");
+        assert!(bridge.resolve_tool_result(
+            &batch2[0].id,
+            McpToolResult {
+                content: vec![json!({"type": "text", "text": "ok-c"})],
+                is_error: false,
+            }
+        ));
+        let r3 = rx3.await.unwrap();
+        assert_eq!(r3.content[0]["text"], "ok-c");
+        l1.disarm();
+        l2.disarm();
+        l3.disarm();
     }
 
     #[test]

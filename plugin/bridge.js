@@ -122,18 +122,26 @@ export function loadModeSnapshotSync(stateDirOverride) {
   };
 }
 
+function isExecutableFile(candidate) {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveSidecarBinary() {
   const exeName = process.platform === "win32" ? "agyrs-omp.exe" : "agyrs-omp";
   const envBin = process.env.AGYRS_OMP_BIN?.trim();
   if (envBin) {
-    try {
-      fs.accessSync(envBin, fs.constants.X_OK);
+    if (isExecutableFile(envBin)) {
       return envBin;
-    } catch {
-      throw new Error(
-        `AGYRS_OMP_BIN is set to '${envBin}', but the file does not exist or is not executable.`
-      );
     }
+    throw new Error(
+      `AGYRS_OMP_BIN is set to '${envBin}', but the file does not exist or is not executable.`
+    );
   }
 
   const stateDir = resolveStateDir();
@@ -145,10 +153,9 @@ export function resolveSidecarBinary() {
   ];
 
   for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
+    if (isExecutableFile(candidate)) {
       return candidate;
-    } catch {}
+    }
   }
   return exeName;
 }

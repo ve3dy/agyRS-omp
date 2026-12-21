@@ -116,13 +116,21 @@ export function registerAgyrsCommand({
         if (sub === "doctor" || sub === "status") {
           const report = await bridge.request("doctor", { cwd: commandCwd });
           const acctEmail = report.activeAccountEmail ? ` (${report.activeAccountEmail})` : "";
-          const lines = [
-            `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
-            `Account: ${report.activeAccount || "default"}${acctEmail} | Pool: ${report.enabledAccountCount ?? 1}/${report.accountCount ?? 1} | Auto-failover: ${report.autoFailover === false ? "off" : "on"}`,
-            `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
-            `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, skipPermissions=${report.dangerouslySkipPermissions}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
-            `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
-          ];
+          const lines =
+            report?.ok === false
+              ? [
+                  `agyrs-omp ERROR: ${report.error || "failed to connect to Antigravity ACP"}`,
+                  `agy binary: ${report.agyBin || "not-found"}`,
+                  `Account: ${report.activeAccount || "default"}${acctEmail} | Pool: ${report.enabledAccountCount ?? 1}/${report.accountCount ?? 1} | Auto-failover: ${report.autoFailover === false ? "off" : "on"}`,
+                  `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, skipPermissions=${report.dangerouslySkipPermissions}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
+                ]
+              : [
+                  `agyrs-omp OK (${report.agentInfo?.name || "Antigravity ACP"} v${report.agentInfo?.version || "?"})`,
+                  `Account: ${report.activeAccount || "default"}${acctEmail} | Pool: ${report.enabledAccountCount ?? 1}/${report.accountCount ?? 1} | Auto-failover: ${report.autoFailover === false ? "off" : "on"}`,
+                  `Tier: ${report.tierName || "unknown"} | Models: ${report.modelCount}`,
+                  `Mode: tool=${report.toolMode}, permission=${report.permissionMode}, skipPermissions=${report.dangerouslySkipPermissions}, isolated=${report.isolateGeminiDir} | Active sessions: ${report.activeSessions}`,
+                  `Nano Banana: available via ${report.nanoBanana?.via} (dispatcher: ${report.nanoBanana?.dispatcherModel})`,
+                ];
           if (report.update?.updateAvailable && report.update?.latestVersion) {
             if (report.update.installedVersion === report.update.latestVersion) {
               lines.push(

@@ -423,6 +423,17 @@ impl RpcConnection {
     }
 }
 
+impl Drop for RpcConnection {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.try_lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        drain_pending(&self.pending, -32000, "ACP connection dropped");
+    }
+}
+
 /// Redact Bearer tokens, Google OAuth access/refresh tokens (`ya29.*`, `1//*`), and Google API
 /// keys (`AIza*`) from subprocess stderr before logging or surfacing in error messages.
 pub fn redact_secrets(input: &str) -> String {

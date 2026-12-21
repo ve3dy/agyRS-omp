@@ -174,6 +174,13 @@ impl Runtime {
             if let Some(bin) = agy_bin_opt
                 && let Ok(probe) = probe_account_status(&bin, &active_acct).await
             {
+                if probe.signed_in {
+                    self.accounts
+                        .health_mutex()
+                        .lock()
+                        .await
+                        .clear_if_auth_failure(&active_acct.id);
+                }
                 self.accounts
                     .sync_probe_metadata(&active_acct.id, &probe)
                     .await;
@@ -3220,5 +3227,153 @@ mod tests {
             2,
             "genuine rewind/edit must rebuild a fresh ACP session"
         );
+    }
+
+    #[tokio::test]
+    async fn backend_replaced_during_session_new_on_same_account_retries_cleanly() {
+        struct GatedSessionNewBackend {
+            inner: Arc<FakeBackend>,
+            entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl AcpBackend for GatedSessionNewBackend {
+            fn init_info(&self) -> &InitializeResult {
+                self.inner.init_info()
+            }
+            fn is_alive(&self) -> BoxFuture<'_, bool> {
+                self.inner.is_alive()
+            }
+            fn shutdown(&self) -> BoxFuture<'_, ()> {
+                self.inner.shutdown()
+            }
+            fn session_new<'a>(
+                &'a self,
+                cwd: &'a Path,
+                mcp_servers: Vec<McpHttpServer>,
+                system_prompt_append: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<SessionNewResult>> {
+                Box::pin(async move {
+                    if let Some(tx) = self.entered_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    self.inner
+                        .session_new(cwd, mcp_servers, system_prompt_append)
+                        .await
+                })
+            }
+            fn session_set_config_option<'a>(
+                &'a self,
+                session_id: &'a str,
+                config_id: &'a str,
+                value: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<ConfigOption>>> {
+                self.inner
+                    .session_set_config_option(session_id, config_id, value)
+            }
+            fn start_prompt(&self, session_id: String, prompt_blocks: Vec<Value>) -> PromptStream {
+                self.inner.start_prompt(session_id, prompt_blocks)
+            }
+            fn session_cancel(&self, session_id: &str) -> Result<()> {
+                self.inner.session_cancel(session_id)
+            }
+            fn session_close<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+                self.inner.session_close(session_id)
+            }
+            fn authenticate<'a>(&'a self, method_id: &'a str) -> BoxFuture<'a, Result<Value>> {
+                self.inner.authenticate(method_id)
+            }
+            fn logout(&self) -> BoxFuture<'_, Result<Value>> {
+                self.inner.logout()
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let b1: Arc<dyn AcpBackend> = Arc::new(GatedSessionNewBackend {
+            inner: FakeBackend::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let b1_for_reset = Arc::clone(&b1);
+        let b2_inner = FakeBackend::new(false);
+        let b2: Arc<dyn AcpBackend> = Arc::clone(&b2_inner) as Arc<dyn AcpBackend>;
+
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let call_num_clone = Arc::clone(&call_num);
+        let connector: BackendConnector = Arc::new(move |_cfg, _perm| {
+            let n = call_num_clone.fetch_add(1, Ordering::SeqCst);
+            let chosen = if n == 0 {
+                Arc::clone(&b1)
+            } else {
+                Arc::clone(&b2)
+            };
+            Box::pin(async move { Ok(chosen) })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(PluginConfig::default(), tx, connector)
+            .await
+            .unwrap();
+
+        let req = TurnRequest {
+            turn_id: "t-replace".into(),
+            session_id: "s-replace".into(),
+            model_id: "gemini-4-neon".into(),
+            reasoning: None,
+            disable_reasoning: false,
+            cwd: None,
+            system_prompt: None,
+            use_cached_system_prompt: false,
+            tools: Some(vec![]),
+            use_cached_tools: false,
+            tool_choice: None,
+            ephemeral: false,
+            messages: vec![json!({"role": "user", "content": [{"type": "text", "text": "hello"}]})],
+        };
+        let cancel_rx = rt.register_turn("t-replace").await;
+        let rt_clone = Arc::clone(&rt);
+        let turn_task = tokio::spawn(async move {
+            rt_clone.run_turn(req, cancel_rx).await;
+        });
+
+        // Wait until `session_new` on b1 is in flight, simulate a sibling stall reset on the SAME
+        // account (`default`), then release b1's `session_new`.
+        entered_rx.await.unwrap();
+        rt.accounts
+            .reset_acp_backend_if_same(&rt.sessions, "default", &b1_for_reset)
+            .await;
+        let _ = release_tx.send(());
+
+        turn_task.await.unwrap();
+
+        let mut saw_retry = false;
+        let mut saw_done = false;
+        let mut saw_error = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TurnProgress { phase, .. } if phase == "retrying" => {
+                        saw_retry = true;
+                    }
+                    TurnStreamEvent::Done { stop_reason, .. } if stop_reason == "stop" => {
+                        saw_done = true;
+                    }
+                    TurnStreamEvent::Error { message, .. } => {
+                        saw_error = Some(message);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(saw_retry, "expected TurnProgress retrying event");
+        assert!(saw_done, "expected turn to succeed on replacement backend; err={saw_error:?}");
+        assert!(saw_error.is_none(), "unexpected error: {saw_error:?}");
+        assert_eq!(call_num.load(Ordering::SeqCst), 2);
+        assert_eq!(b2_inner.session_counter.load(Ordering::SeqCst), 1);
     }
 }

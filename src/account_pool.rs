@@ -590,7 +590,7 @@ impl AccountPool {
         });
     }
 
-    async fn reload_config_from_disk_if_persisted(&self) {
+    pub(crate) async fn reload_config_from_disk_if_persisted(&self) {
         if !self.persist_config {
             return;
         }

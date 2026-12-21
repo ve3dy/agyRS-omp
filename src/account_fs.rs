@@ -3,7 +3,7 @@ use crate::config::{GuardProfile, resolve_safe_app_data_dir, validate_app_data_d
 use crate::fs_util::{
     copy_private_file, create_private_dir_all, is_fallback_eligible_rename_error,
     is_retryable_fs_error, read_file_with_retry, remove_dir_all_resilient, remove_file_resilient,
-    rename_with_retry, state_dir, write_private_file_atomic,
+    rename_with_retry, resolve_live_executable_path, state_dir, write_private_file_atomic,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -128,18 +128,8 @@ pub fn ensure_isolated_gemini_dir_for_account(
             }
         }
         GuardProfile::Bridged | GuardProfile::ImageRunner => {
-            let exe =
-                std::env::current_exe().context("failed to resolve agyrs-omp executable path")?;
-            let exe_str = {
-                let raw = exe.to_string_lossy();
-                if let Some(stripped) = raw.strip_suffix(" (deleted)")
-                    && Path::new(stripped).exists()
-                {
-                    stripped.to_string()
-                } else {
-                    raw.into_owned()
-                }
-            };
+            let exe = resolve_live_executable_path()?;
+            let exe_str = exe.to_string_lossy().into_owned();
             let mode_arg = match profile {
                 GuardProfile::Bridged => "bridged",
                 GuardProfile::ImageRunner => "image",
