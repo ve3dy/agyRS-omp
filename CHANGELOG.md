@@ -2,6 +2,14 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.3] - 2026-12-21
+
+### Fixes
+- **`default` account OAuth token & live account-switch synchronization:** Mirrored `default` account OAuth tokens and keyring-fallback markers from `<home>/.gemini/<app_data_dir>` into isolated `agy-gemini-{bridged,native,image}` profiles (mirroring deletions so stale tokens or keyring-unavailable markers never stick `agy acp` to a previous account while `agy usage` shows the new one), purged stale copies on logout, forced a fresh ACP backend on explicit manual account switches (including re-selecting the active account after external `agy login`), detected external `config.json` changes live across sidecar operations, and cleared stale `AuthFailure` cooldowns once live auth/usage/doctor probes confirm sign-in.
+- **Post-update hook-guard & source-checkout updater hardening:** Normalized `current_exe()` across Linux (`(deleted)`), macOS (`.agyrs-omp-backup-*`), and Windows (`agyrs-omp.exe.old-*`) so `hooks.json` and subsequent self-updates always target the live `agyrs-omp` binary even before restarting OMP; prioritized `git pull && cargo build --release` over release-archive extraction when running `/agyrs update` inside a git source checkout.
+- **Nano Banana image-editing accuracy & Windows path handling:** Excluded input `reference_images` from generated-path extraction so image-edit calls never copy an unmodified input file to `output_path` or suppress inline-quota failover when the model mentions the reference path; extracted unescaped JSON string leaves and normalized `file:///C:/...` URIs for Windows; made `session/new` cancellable and skipped redundant `session/close` delays after aborts.
+- **Multi-account concurrency, MCP bridge & CLI/plugin polish:** Reloaded disk `config.json` before `add`/`login`/`logout` account mutations so concurrent CLI or multi-window account additions cannot overwrite existing isolated directories; kept `AGYRS_OMP_AGY_BIN` active across disk reloads; failed orphaned emitted MCP tool calls on partial resumption batches instead of waiting until timeout; retried transparently when a concurrent backend reset replaces the active backend during `session/new`; aborted `RpcConnection` background tasks on drop; fixed `/agyrs doctor` to display `report.error` when `ok: false` instead of printing `agyrs-omp OK`; surfaced `/agyrs logout` warnings; rejected directory paths in `AGYRS_OMP_BIN`; and hid standby quota bars in `/usage` when auto-failover is off and the active account failed.
+
 ## [0.2.2] - 2026-12-20
 
 ### Fixes
