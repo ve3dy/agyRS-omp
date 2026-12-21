@@ -2,6 +2,14 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.4] - 2026-12-21
+
+### Fixes
+- **Transparent recovery from unexpected `agy acp` exits (`-32099`) & backend replacements (`-32000`):** Unified turn failure recovery across `session/new`, `session/set_config_option`, and `session/prompt` (plus Nano Banana image generation) so concurrent turns (main, advisor, and subagents) automatically respawn a single shared `agy acp` backend and retry transparently when the process exits or is replaced before visible output—while preserving bounded retry caps, quota/auth failover priority, and dead-backend cleanup after mid-stream crashes.
+- **Eliminated shutdown `-32099` races & post-close RPC hangs:** `RpcConnection::shutdown()` now marks the connection dead, aborts I/O tasks, and drains pending RPCs with `-32000: ACP connection shut down` *before* killing the child process; atomic `PendingState` prevents requests arriving after EOF/shutdown from hanging on `rx.await`, and `is_alive()` checks atomic liveness immediately on stdout EOF or stdin EPIPE.
+- **Faster, lock-free account failover & manual switching:** Added monotonic backend generation tracking (`backend_gen`) across `AccountPool` and `ManagedSession` so failover and manual switches unregister only stale-generation MCP bridges immediately without blocking on sibling `ManagedSession` mutexes, waiting on sequential `session/close` RPCs before `SIGKILL`, stalling up to 2s on `child.wait()`, or tearing down brand-new sessions on the replacement backend.
+- **Sibling-safe stall/cancel isolation & auth failover coverage:** Scoped first idle-stall and wedged-cancel teardowns to the affected session when healthy concurrent turns are active on the shared backend (escalating to a shared reset only when solo, dead, or stalled again on retry), and classified `"error getting token source"` as `AuthFailure`.
+
 ## [0.2.3] - 2026-12-21
 
 ### Fixes
