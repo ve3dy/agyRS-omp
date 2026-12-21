@@ -2,6 +2,12 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.5] - 2026-12-21
+
+### Fixes
+- **Source-checkout `/agyrs update` in GUI/minimal-`PATH` environments:** Resolved `cargo` (`$CARGO`, `PATH`, `$CARGO_HOME/bin`, `~/.cargo/bin`, and standard Unix system/Homebrew directories) and `git` explicitly and augmented child `PATH` before running `git pull --ff-only` and `cargo build --release`, fixing `failed to run cargo build --release: No such file or directory (os error 2)` when OMP is launched from GUI apps without `~/.cargo/bin` in `PATH`.
+- **Checkout update hardening (Windows, dirty-tree checks & cache sync):** Required `<repo>/target/(release|debug)/` layout in git checkout detection so standalone `bin/` installs never misdetect an ancestor repo; checked `git status --porcelain --untracked-files=no` exit status so untracked scratch files don't block updates while modified tracked files still abort cleanly; moved running Windows `target\release\agyrs-omp.exe` aside before `cargo build --release` (with rollback on build failure) to avoid `os error 5` file-lock errors; recorded the built `Cargo.toml` version into `update-check.json` (`installedVersion`) so `/agyrs doctor` and follow-up `/agyrs update` calls reflect the installed build immediately.
+
 ## [0.2.4] - 2026-12-21
 
 ### Fixes
