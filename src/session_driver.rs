@@ -1,5 +1,5 @@
-use crate::account_pool::{AccountPool, SessionLifecycle};
-use crate::accounts::classify_failover_error;
+use crate::account_pool::{AccountPool, ConnectedBackend, SessionLifecycle};
+use crate::accounts::{classify_failover_error, is_acp_transport_loss_error};
 use crate::acp::client::{AcpBackend, PromptStream, wait_for_cancel};
 use crate::acp::protocol::McpHttpServer;
 use crate::config::{PluginConfig, ToolMode};
@@ -48,6 +48,7 @@ impl Default for CachedTurnInputs {
 
 pub(crate) struct ManagedSession {
     pub(crate) account_id: String,
+    pub(crate) backend_gen: u64,
     pub(crate) acp_session_id: String,
     pub(crate) cwd: PathBuf,
     pub(crate) bridge: Option<Arc<SessionBridge>>,
@@ -66,13 +67,14 @@ impl ManagedSession {
     pub(crate) async fn teardown(
         &mut self,
         mcp_server: &LoopbackMcpServer,
-        backend: Option<(&str, &dyn AcpBackend)>,
+        backend: Option<(&str, u64, &dyn AcpBackend)>,
     ) {
         unregister_bridge(mcp_server, self.bridge.as_deref(), "ACP session closed").await;
         self.in_flight.take();
         self.cancelling_prompt.take();
-        if let Some((acct_id, b)) = backend
+        if let Some((acct_id, backend_gen, b)) = backend
             && acct_id == self.account_id
+            && backend_gen == self.backend_gen
         {
             let _ = b.session_cancel(&self.acp_session_id);
             let _ = tokio::time::timeout(
@@ -84,6 +86,13 @@ impl ManagedSession {
     }
 }
 
+#[derive(Clone)]
+struct SessionEntry {
+    backend_gen: u64,
+    bridge: Option<Arc<SessionBridge>>,
+    session: Arc<Mutex<ManagedSession>>,
+}
+
 enum SessionReadyOutcome {
     Ready(Arc<Mutex<ManagedSession>>),
     EarlyReturn(AttemptOutcome),
@@ -92,7 +101,7 @@ enum SessionReadyOutcome {
 pub(crate) type SessionDeltaCache = HashMap<String, CachedTurnInputs>;
 
 pub(crate) struct SessionDriver {
-    sessions: Mutex<HashMap<String, Arc<Mutex<ManagedSession>>>>,
+    sessions: Mutex<HashMap<String, SessionEntry>>,
     session_delta_cache: Mutex<SessionDeltaCache>,
     active_turns: Mutex<HashMap<String, watch::Sender<bool>>>,
     mcp_server: Arc<LoopbackMcpServer>,
@@ -109,36 +118,30 @@ impl SessionLifecycle for SessionDriver {
         }
     }
 
-    async fn teardown_all_sessions(&self, backend: Option<(&str, &dyn AcpBackend)>) {
-        let drained: Vec<Arc<Mutex<ManagedSession>>> = {
+    async fn teardown_sessions_up_to_generation(&self, max_generation: u64) {
+        let removed: Vec<SessionEntry> = {
             let mut map = self.sessions.lock().await;
-            map.drain().map(|(_, v)| v).collect()
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.backend_gen <= max_generation)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        for s_arc in drained {
-            let mut sess = s_arc.lock().await;
-            sess.teardown(&self.mcp_server, backend).await;
-        }
+        self.cleanup_detached_entries(removed).await;
     }
 
-    async fn teardown_sessions_for_account(
-        &self,
-        account_id: &str,
-        backend: Option<(&str, &dyn AcpBackend)>,
-    ) {
-        let entries: Vec<(String, Arc<Mutex<ManagedSession>>)> = {
-            let map = self.sessions.lock().await;
-            map.iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
+    async fn teardown_sessions_for_generation(&self, generation: u64) {
+        let removed: Vec<SessionEntry> = {
+            let mut map = self.sessions.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.backend_gen == generation)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
-        for (sid, s_arc) in entries {
-            let mut sess = s_arc.lock().await;
-            if sess.account_id == account_id {
-                sess.teardown(&self.mcp_server, backend).await;
-                drop(sess);
-                self.remove_session_if_same(&sid, &s_arc).await;
-            }
-        }
+        self.cleanup_detached_entries(removed).await;
     }
 
     fn set_tool_timeout_secs(&self, secs: u64) {
@@ -176,6 +179,23 @@ impl SessionDriver {
         self.sessions.lock().await.len()
     }
 
+    async fn active_turn_count(&self) -> usize {
+        self.active_turns.lock().await.len()
+    }
+
+    async fn cleanup_detached_entries(&self, removed: Vec<SessionEntry>) {
+        for entry in removed {
+            // Unregister the loopback MCP bridge immediately without waiting for `entry.session`
+            // so failover/reset never stalls behind a sibling turn's `ManagedSession` mutex.
+            unregister_bridge(&self.mcp_server, entry.bridge.as_deref(), "ACP session closed")
+                .await;
+            if let Ok(mut sess) = entry.session.try_lock() {
+                sess.in_flight.take();
+                sess.cancelling_prompt.take();
+            }
+        }
+    }
+
     pub(crate) async fn clear_delta_cache(&self) {
         self.session_delta_cache.lock().await.clear();
     }
@@ -207,7 +227,7 @@ impl SessionDriver {
         let mut map = self.sessions.lock().await;
         if map
             .get(omp_session_id)
-            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+            .is_some_and(|cur| Arc::ptr_eq(&cur.session, target))
         {
             map.remove(omp_session_id);
         }
@@ -215,14 +235,16 @@ impl SessionDriver {
 
     pub(crate) async fn close_session(&self, omp_session_id: &str, accounts: &AccountPool) {
         self.session_delta_cache.lock().await.remove(omp_session_id);
-        let sess_arc = self.sessions.lock().await.remove(omp_session_id);
-        let Some(sess_arc) = sess_arc else { return };
-        let mut sess = sess_arc.lock().await;
+        let entry = self.sessions.lock().await.remove(omp_session_id);
+        let Some(entry) = entry else { return };
+        let mut sess = entry.session.lock().await;
         let acct_id = sess.account_id.clone();
         let backend_opt = accounts.active_backend_for_account(&acct_id).await;
         sess.teardown(
             &self.mcp_server,
-            backend_opt.as_deref().map(|b| (acct_id.as_str(), b)),
+            backend_opt
+                .as_ref()
+                .map(|(backend_gen, b)| (acct_id.as_str(), *backend_gen, b.as_ref())),
         )
         .await;
     }
@@ -278,7 +300,11 @@ impl SessionDriver {
 
     async fn resolve_effective_inputs(&self, req: &mut TurnRequest) -> CachedTurnInputs {
         let existing_arc = if req.use_cached_tools || req.use_cached_system_prompt {
-            self.sessions.lock().await.get(&req.session_id).cloned()
+            self.sessions
+                .lock()
+                .await
+                .get(&req.session_id)
+                .map(|e| Arc::clone(&e.session))
         } else {
             None
         };
@@ -378,6 +404,7 @@ impl SessionDriver {
         let mut attempt_errors: Vec<(String, String)> = Vec::new();
         let mut stalled_retried = false;
         let mut backend_replaced_retries: u8 = 0;
+        let mut transport_loss_retries: u8 = 0;
 
         loop {
             if *cancel_rx.borrow() {
@@ -386,14 +413,18 @@ impl SessionDriver {
             }
 
             let attempted_account = accounts.active_account_id().await;
-            let (account_id, backend) = match accounts.ensure_acp_with_account(self).await {
-                Ok(pair) => pair,
+            let ConnectedBackend {
+                account_id,
+                generation: backend_gen,
+                backend,
+            } = match accounts.ensure_acp_with_account(self).await {
+                Ok(conn) => conn,
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    tried_accounts.insert(attempted_account.clone());
-                    attempt_errors.push((attempted_account.clone(), msg.clone()));
-                    if let Some(reason) = classify_failover_error(&msg)
-                        && accounts
+                    if let Some(reason) = classify_failover_error(&msg) {
+                        tried_accounts.insert(attempted_account.clone());
+                        attempt_errors.push((attempted_account.clone(), msg.clone()));
+                        if accounts
                             .failover_to_next_account(
                                 &attempted_account,
                                 reason,
@@ -403,17 +434,23 @@ impl SessionDriver {
                             )
                             .await
                             .is_some()
-                    {
-                        emit_turn_event(
-                            &self.outbound_tx,
-                            TurnStreamEvent::TurnProgress {
-                                turn_id: req.turn_id.clone(),
-                                phase: "retrying".to_string(),
-                                tool_name: None,
-                            },
+                        {
+                            emit_retrying(&self.outbound_tx, &req.turn_id);
+                            continue;
+                        }
+                        return Err(format_turn_errors(&attempt_errors));
+                    }
+                    if transport_loss_retries < 1 && is_acp_transport_loss_error(&msg) {
+                        transport_loss_retries += 1;
+                        warn!(
+                            turn_id = %req.turn_id,
+                            account = %attempted_account,
+                            "ACP connect failed with transient process exit; retrying once: {msg}"
                         );
+                        emit_retrying(&self.outbound_tx, &req.turn_id);
                         continue;
                     }
+                    attempt_errors.push((attempted_account, msg));
                     return Err(format_turn_errors(&attempt_errors));
                 }
             };
@@ -425,12 +462,13 @@ impl SessionDriver {
 
             tried_accounts.insert(account_id.clone());
 
-            match self
+            let (message, emitted_visible_text) = match self
                 .run_turn_attempt(
                     accounts,
                     models_cache,
                     Arc::clone(&backend),
                     &account_id,
+                    backend_gen,
                     &req,
                     &cwd,
                     &effective_inputs,
@@ -452,9 +490,17 @@ impl SessionDriver {
                     emitted_visible_text,
                     idle_secs,
                 }) => {
-                    accounts
-                        .reset_acp_backend_if_same(self, &account_id, &backend)
-                        .await;
+                    // Only reset the shared `agy acp` process when no healthy sibling turns are
+                    // active, when the retry also stalled, or when the process already died.
+                    // Otherwise only this stalled session is torn down so concurrent turns stay up.
+                    let should_reset_backend = self.active_turn_count().await <= 1
+                        || stalled_retried
+                        || !backend.is_alive().await;
+                    if should_reset_backend {
+                        accounts
+                            .reset_acp_backend_if_same(self, &account_id, backend_gen, &backend)
+                            .await;
+                    }
 
                     if *cancel_rx.borrow() {
                         emit_aborted(&self.outbound_tx, &req.turn_id);
@@ -463,14 +509,7 @@ impl SessionDriver {
 
                     if !emitted_visible_text && !stalled_retried {
                         stalled_retried = true;
-                        emit_turn_event(
-                            &self.outbound_tx,
-                            TurnStreamEvent::TurnProgress {
-                                turn_id: req.turn_id.clone(),
-                                phase: "retrying".to_string(),
-                                tool_name: None,
-                            },
-                        );
+                        emit_retrying(&self.outbound_tx, &req.turn_id);
                         continue;
                     }
 
@@ -506,14 +545,7 @@ impl SessionDriver {
                         if can_retry_same {
                             backend_replaced_retries += 1;
                         }
-                        emit_turn_event(
-                            &self.outbound_tx,
-                            TurnStreamEvent::TurnProgress {
-                                turn_id: req.turn_id.clone(),
-                                phase: "retrying".to_string(),
-                                tool_name: None,
-                            },
-                        );
+                        emit_retrying(&self.outbound_tx, &req.turn_id);
                         continue;
                     }
                     emit_turn_event(
@@ -529,107 +561,119 @@ impl SessionDriver {
                 }
                 Ok(AttemptOutcome::Failed {
                     message,
-                    emitted_any_content,
-                }) => {
-                    if *cancel_rx.borrow() {
-                        emit_aborted(&self.outbound_tx, &req.turn_id);
-                        return Ok(TurnOutcome::Aborted);
-                    }
+                    emitted_visible_text,
+                }) => (message, emitted_visible_text),
+                Err(err) => (format!("{err:#}"), false),
+            };
 
-                    if !emitted_any_content {
-                        let live_active = accounts.active_account_id().await;
-                        if live_active != account_id && !tried_accounts.contains(&live_active) {
-                            attempt_errors.push((account_id, message));
-                            continue;
-                        }
-                    }
+            if *cancel_rx.borrow() {
+                emit_aborted(&self.outbound_tx, &req.turn_id);
+                return Ok(TurnOutcome::Aborted);
+            }
 
-                    if let Some(reason) = classify_failover_error(&message) {
-                        let switched_to = accounts
-                            .failover_to_next_account(
-                                &account_id,
-                                reason,
-                                &message,
-                                &tried_accounts,
-                                self,
-                            )
-                            .await;
-                        if !emitted_any_content && switched_to.is_some() {
-                            attempt_errors.push((account_id, message));
-                            emit_turn_event(
-                                &self.outbound_tx,
-                                TurnStreamEvent::TurnProgress {
-                                    turn_id: req.turn_id.clone(),
-                                    phase: "retrying".to_string(),
-                                    tool_name: None,
-                                },
-                            );
-                            continue;
-                        }
-                        if emitted_any_content {
-                            let suffix = match switched_to {
-                                Some(next) => format!(
-                                    " (auto-failover armed next account '{next}' for subsequent turns)"
-                                ),
-                                None => String::new(),
-                            };
-                            emit_turn_event(
-                                &self.outbound_tx,
-                                TurnStreamEvent::Error {
-                                    turn_id: req.turn_id.clone(),
-                                    message: format!("{message}{suffix}"),
-                                    aborted: false,
-                                },
-                            );
-                            return Ok(TurnOutcome::Completed);
-                        }
-                    }
+            let backend_replaced = !accounts
+                .backend_matches(&account_id, backend_gen, &backend)
+                .await;
+            let transport_lost =
+                is_acp_transport_loss_error(&message) || !backend.is_alive().await;
 
+            // 1. If a concurrent turn already switched the active account before visible output,
+            //    immediately adopt the new account without double-failing over or polluting errors.
+            if !emitted_visible_text {
+                let live_active = accounts.active_account_id().await;
+                if live_active != account_id && !tried_accounts.contains(&live_active) {
+                    if !backend_replaced && !transport_lost {
+                        attempt_errors.push((account_id, message));
+                    }
+                    emit_retrying(&self.outbound_tx, &req.turn_id);
+                    continue;
+                }
+            }
+
+            // 2. Check quota / auth / overload failover BEFORE same-account transport retries so
+            //    an exit triggered by 429/401/503 in stderr fails over instead of retrying the same account.
+            let failover_reason = classify_failover_error(&message);
+            if let Some(reason) = failover_reason {
+                let switched_to = accounts
+                    .failover_to_next_account(
+                        &account_id,
+                        reason,
+                        &message,
+                        &tried_accounts,
+                        self,
+                    )
+                    .await;
+                if !emitted_visible_text && switched_to.is_some() {
                     attempt_errors.push((account_id, message));
-                    let final_err = format_turn_errors(&attempt_errors);
+                    emit_retrying(&self.outbound_tx, &req.turn_id);
+                    continue;
+                }
+                if emitted_visible_text {
+                    if transport_lost {
+                        accounts
+                            .reset_acp_backend_if_same(self, &account_id, backend_gen, &backend)
+                            .await;
+                    }
+                    let suffix = match switched_to {
+                        Some(next) => format!(
+                            " (auto-failover armed next account '{next}' for subsequent turns)"
+                        ),
+                        None => String::new(),
+                    };
                     emit_turn_event(
                         &self.outbound_tx,
                         TurnStreamEvent::Error {
                             turn_id: req.turn_id.clone(),
-                            message: format!("{final_err:#}"),
+                            message: format!("{message}{suffix}"),
                             aborted: false,
                         },
                     );
                     return Ok(TurnOutcome::Completed);
                 }
-                Err(err) => {
-                    if *cancel_rx.borrow() {
-                        emit_aborted(&self.outbound_tx, &req.turn_id);
-                        return Ok(TurnOutcome::Aborted);
-                    }
-                    let msg = format!("{err:#}");
-                    if let Some(reason) = classify_failover_error(&msg)
-                        && accounts
-                            .failover_to_next_account(
-                                &account_id,
-                                reason,
-                                &msg,
-                                &tried_accounts,
-                                self,
-                            )
-                            .await
-                            .is_some()
-                    {
-                        attempt_errors.push((account_id, msg));
-                        emit_turn_event(
-                            &self.outbound_tx,
-                            TurnStreamEvent::TurnProgress {
-                                turn_id: req.turn_id.clone(),
-                                phase: "retrying".to_string(),
-                                tool_name: None,
-                            },
+            }
+
+            // 3. Recover transparently when `agy acp` crashed/exited unexpectedly (`-32099`) or
+            //    was replaced/shut down underneath this turn (`-32000`) before any visible text.
+            if backend_replaced || transport_lost {
+                accounts
+                    .reset_acp_backend_if_same(self, &account_id, backend_gen, &backend)
+                    .await;
+
+                if !emitted_visible_text {
+                    let live_active = accounts.active_account_id().await;
+                    let can_retry_other =
+                        live_active != account_id && !tried_accounts.contains(&live_active);
+                    let can_retry_same = live_active == account_id
+                        && failover_reason.is_none()
+                        && transport_loss_retries < 2;
+                    if can_retry_other || can_retry_same {
+                        if can_retry_same {
+                            transport_loss_retries += 1;
+                        }
+                        warn!(
+                            turn_id = %req.turn_id,
+                            account = %account_id,
+                            backend_replaced,
+                            retry = transport_loss_retries,
+                            "ACP process lost before visible output; reconnecting and retrying turn: {message}"
                         );
+                        emit_retrying(&self.outbound_tx, &req.turn_id);
                         continue;
                     }
-                    attempt_errors.push((account_id, msg));
-                    return Err(format_turn_errors(&attempt_errors));
                 }
             }
+
+            attempt_errors.push((account_id, message));
+            let final_err = format_turn_errors(&attempt_errors);
+            emit_turn_event(
+                &self.outbound_tx,
+                TurnStreamEvent::Error {
+                    turn_id: req.turn_id.clone(),
+                    message: format!("{final_err:#}"),
+                    aborted: false,
+                },
+            );
+            return Ok(TurnOutcome::Completed);
         }
     }
 
@@ -640,6 +684,7 @@ impl SessionDriver {
         models_cache: &RwLock<Vec<DiscoveredModel>>,
         backend: Arc<dyn AcpBackend>,
         account_id: &str,
+        backend_gen: u64,
         req: &TurnRequest,
         cwd: &Path,
         effective_inputs: &CachedTurnInputs,
@@ -653,6 +698,7 @@ impl SessionDriver {
                 accounts,
                 &backend,
                 account_id,
+                backend_gen,
                 req,
                 cwd,
                 &cfg,
@@ -710,20 +756,18 @@ impl SessionDriver {
                 CancelSettleOutcome::TimedOut => {
                     warn!(
                         session_id = %sess.acp_session_id,
-                        "previous cancelled ACP prompt wedged past settle timeout; tearing down session and resetting backend"
+                        "previous cancelled ACP prompt wedged past settle timeout; tearing down session and recovering"
                     );
                     sess.teardown(&self.mcp_server, None).await;
                     drop(sess);
                     self.remove_session_if_same(&req.session_id, &sess_arc)
                         .await;
-                    accounts
-                        .reset_acp_backend_if_same(self, account_id, &backend)
-                        .await;
-                    return Ok(AttemptOutcome::Failed {
-                        message: "Previous cancelled ACP prompt did not settle; reset ACP backend"
-                            .to_string(),
-                        emitted_any_content: false,
-                    });
+                    if self.active_turn_count().await <= 1 || !backend.is_alive().await {
+                        accounts
+                            .reset_acp_backend_if_same(self, account_id, backend_gen, &backend)
+                            .await;
+                    }
+                    return Ok(AttemptOutcome::BackendReplaced);
                 }
             }
 
@@ -740,6 +784,16 @@ impl SessionDriver {
             .await
             {
                 ConfigSyncOutcome::Synced { model_set_err: err } => model_set_err = err,
+                ConfigSyncOutcome::TransportLost(err_msg) => {
+                    sess.teardown(&self.mcp_server, None).await;
+                    drop(sess);
+                    self.remove_session_if_same(&req.session_id, &sess_arc)
+                        .await;
+                    return Ok(AttemptOutcome::Failed {
+                        message: err_msg,
+                        emitted_visible_text: false,
+                    });
+                }
                 ConfigSyncOutcome::Aborted => {
                     emit_aborted(&self.outbound_tx, &req.turn_id);
                     return Ok(AttemptOutcome::Turn(TurnOutcome::Aborted));
@@ -788,15 +842,17 @@ impl SessionDriver {
         if wedged_cancel {
             warn!(
                 session_id = %sess.acp_session_id,
-                "ACP prompt remained in cancelling state after all retries; tearing down session and resetting backend"
+                "ACP prompt remained in cancelling state after all retries; tearing down session"
             );
             sess.teardown(&self.mcp_server, None).await;
             drop(sess);
             self.remove_session_if_same(&req.session_id, &sess_arc)
                 .await;
-            accounts
-                .reset_acp_backend_if_same(self, account_id, &backend)
-                .await;
+            if self.active_turn_count().await <= 1 || !backend.is_alive().await {
+                accounts
+                    .reset_acp_backend_if_same(self, account_id, backend_gen, &backend)
+                    .await;
+            }
             return Ok(outcome);
         }
 
@@ -837,13 +893,19 @@ impl SessionDriver {
         accounts: &AccountPool,
         backend: &Arc<dyn AcpBackend>,
         account_id: &str,
+        backend_gen: u64,
         req: &TurnRequest,
         cwd: &Path,
         cfg: &PluginConfig,
         effective_inputs: &CachedTurnInputs,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<SessionReadyOutcome> {
-        let existing_arc = self.sessions.lock().await.get(&req.session_id).cloned();
+        let existing_arc = self
+            .sessions
+            .lock()
+            .await
+            .get(&req.session_id)
+            .map(|e| Arc::clone(&e.session));
 
         if let Some(arc) = existing_arc {
             let existing = tokio::select! {
@@ -858,6 +920,8 @@ impl SessionDriver {
             };
             let reset_reason = if existing.account_id != account_id {
                 Some("account_changed")
+            } else if existing.backend_gen != backend_gen {
+                Some("backend_restarted")
             } else if existing.cwd != cwd {
                 Some("cwd_changed")
             } else if existing.tool_mode != cfg.tool_mode {
@@ -888,10 +952,13 @@ impl SessionDriver {
             }
         }
 
-        if let Some(old_arc) = self.sessions.lock().await.remove(&req.session_id) {
-            let mut old = old_arc.lock().await;
-            old.teardown(&self.mcp_server, Some((account_id, backend.as_ref())))
-                .await;
+        if let Some(old_entry) = self.sessions.lock().await.remove(&req.session_id) {
+            let mut old = old_entry.session.lock().await;
+            old.teardown(
+                &self.mcp_server,
+                Some((account_id, backend_gen, backend.as_ref())),
+            )
+            .await;
         }
 
         let effective_tools = effective_inputs.tools.as_slice();
@@ -947,7 +1014,9 @@ impl SessionDriver {
 
         // If cancelled or switched to another account while `session/new` was in flight,
         // unregister the bridge bearer token immediately instead of leaking a stale session.
-        let backend_still_matches = accounts.backend_matches(account_id, backend).await;
+        let backend_still_matches = accounts
+            .backend_matches(account_id, backend_gen, backend)
+            .await;
         if *cancel_rx.borrow() || !backend_still_matches {
             unregister_bridge(
                 &self.mcp_server,
@@ -955,11 +1024,13 @@ impl SessionDriver {
                 "ACP session discarded",
             )
             .await;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                backend.session_close(&created.session_id),
-            )
-            .await;
+            if backend_still_matches && backend.is_alive().await {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    backend.session_close(&created.session_id),
+                )
+                .await;
+            }
             if *cancel_rx.borrow() {
                 emit_aborted(&self.outbound_tx, &req.turn_id);
                 return Ok(SessionReadyOutcome::EarlyReturn(AttemptOutcome::Turn(
@@ -976,9 +1047,10 @@ impl SessionDriver {
 
         let managed = Arc::new(Mutex::new(ManagedSession {
             account_id: account_id.to_string(),
+            backend_gen,
             acp_session_id: created.session_id,
             cwd: cwd.to_path_buf(),
-            bridge: bridge_opt,
+            bridge: bridge_opt.clone(),
             cached_inputs: effective_inputs.clone(),
             tool_mode: cfg.tool_mode,
             current_model: initial_model,
@@ -988,13 +1060,27 @@ impl SessionDriver {
             cancelling_prompt: None,
         }));
 
-        self.sessions
-            .lock()
-            .await
-            .insert(req.session_id.clone(), Arc::clone(&managed));
+        self.sessions.lock().await.insert(
+            req.session_id.clone(),
+            SessionEntry {
+                backend_gen,
+                bridge: bridge_opt,
+                session: Arc::clone(&managed),
+            },
+        );
         Ok(SessionReadyOutcome::Ready(managed))
     }
+}
 
+fn emit_retrying(outbound_tx: &mpsc::UnboundedSender<OutboundEvent>, turn_id: &str) {
+    emit_turn_event(
+        outbound_tx,
+        TurnStreamEvent::TurnProgress {
+            turn_id: turn_id.to_string(),
+            phase: "retrying".to_string(),
+            tool_name: None,
+        },
+    );
 }
 
 async fn unregister_bridge(

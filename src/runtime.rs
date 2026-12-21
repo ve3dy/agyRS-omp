@@ -132,10 +132,10 @@ impl Runtime {
     /// Pre-connect the ACP process AND boot its Go language server + OAuth + model catalog
     /// in the background so the user's first prompt skips the ~1s cold start completely.
     pub async fn warmup(&self, cwd: &Path) -> Result<()> {
-        let (account_id, backend) = self.ensure_acp_with_account().await?;
+        let conn = self.accounts.ensure_acp_with_account(&self.sessions).await?;
         if self.accounts.try_claim_warmup()
             && let Err(err) = self
-                .discover_and_store_models(&account_id, backend.as_ref(), cwd)
+                .discover_and_store_models(&conn.account_id, conn.backend.as_ref(), cwd)
                 .await
         {
             self.accounts.mark_warmed(false);
@@ -144,19 +144,21 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn ensure_acp_with_account(&self) -> Result<(String, Arc<dyn AcpBackend>)> {
-        self.accounts.ensure_acp_with_account(&self.sessions).await
+        let conn = self.accounts.ensure_acp_with_account(&self.sessions).await?;
+        Ok((conn.account_id, conn.backend))
     }
 
     async fn refresh_models_with_backend(
         &self,
         cwd: &Path,
     ) -> Result<(Arc<dyn AcpBackend>, ModelsCache)> {
-        let (account_id, backend) = self.ensure_acp_with_account().await?;
+        let conn = self.accounts.ensure_acp_with_account(&self.sessions).await?;
         let cache = self
-            .discover_and_store_models(&account_id, backend.as_ref(), cwd)
+            .discover_and_store_models(&conn.account_id, conn.backend.as_ref(), cwd)
             .await?;
-        Ok((backend, cache))
+        Ok((conn.backend, cache))
     }
 
     pub async fn refresh_models(&self, cwd: &Path) -> Result<ModelsCache> {
@@ -3344,7 +3346,7 @@ mod tests {
         // account (`default`), then release b1's `session_new`.
         entered_rx.await.unwrap();
         rt.accounts
-            .reset_acp_backend_if_same(&rt.sessions, "default", &b1_for_reset)
+            .reset_acp_backend_if_same(&rt.sessions, "default", 1, &b1_for_reset)
             .await;
         let _ = release_tx.send(());
 
@@ -3375,5 +3377,510 @@ mod tests {
         assert!(saw_error.is_none(), "unexpected error: {saw_error:?}");
         assert_eq!(call_num.load(Ordering::SeqCst), 2);
         assert_eq!(b2_inner.session_counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_turns_recover_transparently_when_acp_exits_unexpectedly_32099() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_c = Arc::clone(&spawns);
+
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            let n = spawns_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if n == 0 {
+                    ScriptedAccountBackend::new(ScriptedBehavior::PromptError(
+                        "ACP RPC error on session/prompt (code -32099): agy acp process exited unexpectedly"
+                            .into(),
+                    ))
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply("recovered".into()))
+                };
+                Ok(backend)
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(PluginConfig::default(), tx, connector)
+            .await
+            .unwrap();
+
+        let c_main = rt.register_turn("main-crash").await;
+        let c_adv = rt.register_turn("advisor-crash").await;
+        let h_main = tokio::spawn(
+            Arc::clone(&rt).run_turn(simple_turn_req("main-crash", "s_main", "continue"), c_main),
+        );
+        let h_adv = tokio::spawn(
+            Arc::clone(&rt)
+                .run_turn(simple_turn_req("advisor-crash", "s_adv", "advise"), c_adv),
+        );
+        h_main.await.unwrap();
+        h_adv.await.unwrap();
+
+        let mut done_turns = Vec::new();
+        let mut retrying_turns = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TurnProgress { turn_id, phase, .. }
+                        if phase == "retrying" =>
+                    {
+                        retrying_turns.push(turn_id);
+                    }
+                    TurnStreamEvent::Done {
+                        turn_id,
+                        stop_reason,
+                        ..
+                    } if stop_reason == "stop" => done_turns.push(turn_id),
+                    TurnStreamEvent::Error { message, .. } => errors.push(message),
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(errors.is_empty(), "expected zero errors, got: {errors:?}");
+        assert_eq!(done_turns.len(), 2, "both main and advisor must complete");
+        assert!(
+            retrying_turns.len() >= 2,
+            "both turns should report retrying progress: {retrying_turns:?}"
+        );
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "single-flight respawn should spawn only one replacement backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_new_recovers_when_sibling_failover_shuts_down_old_backend() {
+        struct FailoverRaceBackend {
+            init: InitializeResult,
+            account: String,
+            session_new_gate: Arc<tokio::sync::Notify>,
+            release_session_new: Arc<tokio::sync::Notify>,
+            first_session_created: std::sync::atomic::AtomicBool,
+        }
+
+        impl AcpBackend for FailoverRaceBackend {
+            fn init_info(&self) -> &InitializeResult {
+                &self.init
+            }
+            fn is_alive(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+            fn shutdown(&self) -> BoxFuture<'_, ()> {
+                let rel = Arc::clone(&self.release_session_new);
+                Box::pin(async move {
+                    rel.notify_waiters();
+                })
+            }
+            fn session_new<'a>(
+                &'a self,
+                _cwd: &'a Path,
+                _mcp_servers: Vec<McpHttpServer>,
+                _system_prompt_append: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<SessionNewResult>> {
+                Box::pin(async move {
+                    if self.account == "default"
+                        && self
+                            .first_session_created
+                            .swap(true, Ordering::SeqCst)
+                    {
+                        // Second concurrent turn arrives in `session_new` while first turn is
+                        // triggering failover; shutdown wakes it with `-32000`.
+                        self.session_new_gate.notify_one();
+                        self.release_session_new.notified().await;
+                        anyhow::bail!(
+                            "ACP RPC error on session/new (code -32000): ACP connection shut down"
+                        );
+                    }
+                    Ok(SessionNewResult {
+                        session_id: format!("acp-{}", self.account),
+                        models: None,
+                        modes: None,
+                        config_options: vec![],
+                        meta: None,
+                    })
+                })
+            }
+            fn session_set_config_option<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _config_id: &'a str,
+                _value: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<ConfigOption>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn start_prompt(&self, session_id: String, _prompt: Vec<Value>) -> PromptStream {
+                let (utx, urx) = mpsc::unbounded_channel();
+                let (dtx, drx) = oneshot::channel();
+                let acct = self.account.clone();
+                let gate = Arc::clone(&self.session_new_gate);
+                tokio::spawn(async move {
+                    if acct == "default" {
+                        gate.notified().await;
+                        let _ = dtx.send(Err(
+                            "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded".to_string()
+                        ));
+                    } else {
+                        let _ = utx.send(SessionUpdateEvent::AgentMessageChunk {
+                            session_id,
+                            text: format!("from:{acct}"),
+                        });
+                        let _ = dtx.send(Ok(PromptResult {
+                            stop_reason: "end_turn".to_string(),
+                            usage: None,
+                            meta: None,
+                        }));
+                    }
+                });
+                PromptStream::from_channels(urx, drx, None)
+            }
+            fn session_cancel(&self, _session_id: &str) -> Result<()> {
+                Ok(())
+            }
+            fn session_close<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn authenticate<'a>(&'a self, _method_id: &'a str) -> BoxFuture<'a, Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn logout(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let mut cfg = PluginConfig::default();
+        cfg.add_account("work").unwrap();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let rel = Arc::new(tokio::sync::Notify::new());
+        let gate_c = Arc::clone(&gate);
+        let rel_c = Arc::clone(&rel);
+
+        let connector: BackendConnector = Arc::new(move |c, _| {
+            let acct = c.active_account.clone();
+            let g = Arc::clone(&gate_c);
+            let r = Arc::clone(&rel_c);
+            Box::pin(async move {
+                Ok(Arc::new(FailoverRaceBackend {
+                    init: InitializeResult {
+                        protocol_version: 1,
+                        agent_capabilities: json!({}),
+                        agent_info: None,
+                        auth_methods: vec![],
+                    },
+                    account: acct,
+                    session_new_gate: g,
+                    release_session_new: r,
+                    first_session_created: std::sync::atomic::AtomicBool::new(false),
+                }) as Arc<dyn AcpBackend>)
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(cfg, tx, connector).await.unwrap();
+
+        let c1 = rt.register_turn("fo-1").await;
+        let c2 = rt.register_turn("fo-2").await;
+        let h1 = tokio::spawn(Arc::clone(&rt).run_turn(simple_turn_req("fo-1", "s_fo1", "a"), c1));
+        let h2 = tokio::spawn(Arc::clone(&rt).run_turn(simple_turn_req("fo-2", "s_fo2", "b"), c2));
+        h1.await.unwrap();
+        h2.await.unwrap();
+
+        let mut replies = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TextDelta { delta, .. } => replies.push(delta),
+                    TurnStreamEvent::Error { message, .. } => errors.push(message),
+                    _ => {}
+                }
+            }
+        }
+        assert!(errors.is_empty(), "expected zero errors, got: {errors:?}");
+        assert_eq!(replies, vec!["from:work", "from:work"]);
+        assert_eq!(rt.config_snapshot().await.active_account, "work");
+    }
+
+    #[tokio::test]
+    async fn sibling_stall_does_not_kill_shared_backend_for_healthy_concurrent_turn() {
+        struct MixedStallBackend {
+            init: InitializeResult,
+            shutdown_calls: Arc<AtomicUsize>,
+            session_counter: AtomicUsize,
+            stalled_once: std::sync::atomic::AtomicBool,
+            healthy_done: Arc<tokio::sync::Notify>,
+        }
+
+        impl AcpBackend for MixedStallBackend {
+            fn init_info(&self) -> &InitializeResult {
+                &self.init
+            }
+            fn is_alive(&self) -> BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+            fn shutdown(&self) -> BoxFuture<'_, ()> {
+                let sd = Arc::clone(&self.shutdown_calls);
+                Box::pin(async move {
+                    sd.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+            fn session_new<'a>(
+                &'a self,
+                _cwd: &'a Path,
+                _mcp_servers: Vec<McpHttpServer>,
+                _system_prompt_append: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<SessionNewResult>> {
+                Box::pin(async move {
+                    let n = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(SessionNewResult {
+                        session_id: format!("mixed-{n}"),
+                        models: None,
+                        modes: None,
+                        config_options: vec![],
+                        meta: None,
+                    })
+                })
+            }
+            fn session_set_config_option<'a>(
+                &'a self,
+                _session_id: &'a str,
+                _config_id: &'a str,
+                _value: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<ConfigOption>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn start_prompt(&self, session_id: String, prompt: Vec<Value>) -> PromptStream {
+                let (utx, urx) = mpsc::unbounded_channel();
+                let (dtx, drx) = oneshot::channel();
+                let text = prompt
+                    .first()
+                    .and_then(|v| v.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let should_stall = text.contains("stall-me")
+                    && !self.stalled_once.swap(true, Ordering::SeqCst);
+                let healthy_done = Arc::clone(&self.healthy_done);
+                let worker = tokio::spawn(async move {
+                    if should_stall {
+                        std::future::pending::<()>().await;
+                    } else if text.contains("healthy") {
+                        // Stream steadily across the sibling's stall window.
+                        for chunk in ["part1-", "part2-", "part3"] {
+                            let _ = utx.send(SessionUpdateEvent::AgentMessageChunk {
+                                session_id: session_id.clone(),
+                                text: chunk.to_string(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        let _ = dtx.send(Ok(PromptResult {
+                            stop_reason: "end_turn".to_string(),
+                            usage: None,
+                            meta: None,
+                        }));
+                        healthy_done.notify_waiters();
+                    } else {
+                        let _ = utx.send(SessionUpdateEvent::AgentMessageChunk {
+                            session_id,
+                            text: "subagent-recovered".to_string(),
+                        });
+                        let _ = dtx.send(Ok(PromptResult {
+                            stop_reason: "end_turn".to_string(),
+                            usage: None,
+                            meta: None,
+                        }));
+                    }
+                });
+                PromptStream::from_channels(urx, drx, Some(worker))
+            }
+            fn session_cancel(&self, _session_id: &str) -> Result<()> {
+                Ok(())
+            }
+            fn session_close<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn authenticate<'a>(&'a self, _method_id: &'a str) -> BoxFuture<'a, Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn logout(&self) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let spawns_c = Arc::clone(&spawns);
+        let shutdowns_c = Arc::clone(&shutdowns);
+        let healthy_done = Arc::new(tokio::sync::Notify::new());
+        let healthy_done_c = Arc::clone(&healthy_done);
+
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            spawns_c.fetch_add(1, Ordering::SeqCst);
+            let sd = Arc::clone(&shutdowns_c);
+            let hd = Arc::clone(&healthy_done_c);
+            Box::pin(async move {
+                Ok(Arc::new(MixedStallBackend {
+                    init: InitializeResult {
+                        protocol_version: 1,
+                        agent_capabilities: json!({}),
+                        agent_info: None,
+                        auth_methods: vec![],
+                    },
+                    shutdown_calls: sd,
+                    session_counter: AtomicUsize::new(0),
+                    stalled_once: std::sync::atomic::AtomicBool::new(false),
+                    healthy_done: hd,
+                }) as Arc<dyn AcpBackend>)
+            })
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(PluginConfig::default(), tx, connector)
+            .await
+            .unwrap();
+        rt.set_idle_stall_timeout_for_test(Some(Duration::from_millis(45)));
+
+        let c_healthy = rt.register_turn("healthy-1").await;
+        let c_stall = rt.register_turn("stall-sub").await;
+        let h1 = tokio::spawn(
+            Arc::clone(&rt)
+                .run_turn(simple_turn_req("healthy-1", "s_h", "healthy"), c_healthy),
+        );
+        let h2 = tokio::spawn(
+            Arc::clone(&rt)
+                .run_turn(simple_turn_req("stall-sub", "s_sub", "stall-me"), c_stall),
+        );
+        h1.await.unwrap();
+        h2.await.unwrap();
+
+        let mut healthy_text = String::new();
+        let mut sub_text = String::new();
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TextDelta { turn_id, delta } => {
+                        if turn_id == "healthy-1" {
+                            healthy_text.push_str(&delta);
+                        } else {
+                            sub_text.push_str(&delta);
+                        }
+                    }
+                    TurnStreamEvent::Error { message, .. } => errors.push(message),
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(errors.is_empty(), "expected zero errors, got: {errors:?}");
+        assert_eq!(healthy_text, "part1-part2-part3");
+        assert_eq!(sub_text, "subagent-recovered");
+        assert_eq!(
+            shutdowns.load(Ordering::SeqCst),
+            0,
+            "single stalled subagent must not nuke shared backend while healthy sibling is active"
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn crash_loop_stops_after_bounded_retries_and_mid_text_crash_cleans_up() {
+        // Case 1: Persistent crash loop stops after 2 retries (3 total attempts) and reports -32099.
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_c = Arc::clone(&spawns);
+        let connector: BackendConnector = Arc::new(move |_, _| {
+            spawns_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(ScriptedAccountBackend::new(ScriptedBehavior::PromptError(
+                    "ACP RPC error on session/prompt (code -32099): agy acp process exited unexpectedly"
+                        .into(),
+                )) as Arc<dyn AcpBackend>)
+            })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rt = Runtime::with_connector(PluginConfig::default(), tx, connector)
+            .await
+            .unwrap();
+        let c1 = rt.register_turn("loop-1").await;
+        Arc::clone(&rt)
+            .run_turn(simple_turn_req("loop-1", "s_loop", "hi"), c1)
+            .await;
+
+        let mut errs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::Error { message, .. },
+            } = ev
+            {
+                errs.push(message);
+            }
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 3, "1 initial + 2 retries");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("-32099"), "got: {}", errs[0]);
+
+        // Case 2: Crash AFTER visible text does not duplicate output, resets dead backend,
+        // and the next turn succeeds on a fresh backend.
+        let spawns2 = Arc::new(AtomicUsize::new(0));
+        let spawns2_c = Arc::clone(&spawns2);
+        let connector2: BackendConnector = Arc::new(move |_, _| {
+            let n = spawns2_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let backend: Arc<dyn AcpBackend> = if n == 0 {
+                    ScriptedAccountBackend::new(ScriptedBehavior::MidStreamError {
+                        partial: "partial ".into(),
+                        error: "ACP RPC error on session/prompt (code -32099): agy acp process exited unexpectedly"
+                            .into(),
+                    })
+                } else {
+                    ScriptedAccountBackend::new(ScriptedBehavior::OkReply("next-turn-ok".into()))
+                };
+                Ok(backend)
+            })
+        });
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let rt2 = Runtime::with_connector(PluginConfig::default(), tx2, connector2)
+            .await
+            .unwrap();
+        let c2 = rt2.register_turn("mid-crash").await;
+        Arc::clone(&rt2)
+            .run_turn(simple_turn_req("mid-crash", "s_mc", "first"), c2)
+            .await;
+
+        let mut text1 = String::new();
+        let mut err1 = None;
+        while let Ok(ev) = rx2.try_recv() {
+            if let OutboundEvent::TurnEvent { payload } = ev {
+                match payload {
+                    TurnStreamEvent::TextDelta { delta, .. } => text1.push_str(&delta),
+                    TurnStreamEvent::Error { message, .. } => err1 = Some(message),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(text1, "partial ");
+        assert!(err1.as_deref().unwrap_or("").contains("-32099"));
+        assert!(
+            !rt2.accounts.has_active_backend().await,
+            "dead backend must be cleared even after mid-stream crash"
+        );
+
+        let c3 = rt2.register_turn("after-crash").await;
+        Arc::clone(&rt2)
+            .run_turn(simple_turn_req("after-crash", "s_mc", "retry"), c3)
+            .await;
+        let mut text2 = String::new();
+        while let Ok(ev) = rx2.try_recv() {
+            if let OutboundEvent::TurnEvent {
+                payload: TurnStreamEvent::TextDelta { delta, .. },
+            } = ev
+            {
+                text2.push_str(&delta);
+            }
+        }
+        assert_eq!(text2, "next-turn-ok");
+        assert_eq!(spawns2.load(Ordering::SeqCst), 2);
     }
 }

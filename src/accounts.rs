@@ -367,6 +367,32 @@ fn is_generic_transport_failure(lower: &str) -> bool {
         || contains_ascii_token(lower, "eof")
 }
 
+/// Detect whether an error indicates the underlying `agy acp` process or stdio RPC transport died
+/// or was shut down/replaced mid-request (e.g. `-32099: agy acp process exited unexpectedly`,
+/// `-32000: ACP connection shut down`, broken pipe, dropped channel).
+///
+/// Inspects only the primary error (before `\nRecent agy stderr:\n`) so unrelated stderr lines
+/// never misclassify normal API/client errors as transport loss.
+pub(crate) fn is_acp_transport_loss_error(message: &str) -> bool {
+    let primary = match message.split_once(RECENT_STDERR_MARKER) {
+        Some((head, _)) => head,
+        None => message,
+    };
+    let lower = primary.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    is_generic_transport_failure(&lower)
+        || [
+            "acp connection shut down",
+            "acp connection dropped",
+            "acp prompt worker terminated",
+            "(code -32099)",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
 fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
     if lower.is_empty() {
         return None;
@@ -455,6 +481,7 @@ fn classify_failover_text(lower: &str) -> Option<FailoverReason> {
         "status 403",
         "403 forbidden",
         "stored credentials are invalid",
+        "error getting token source",
     ] {
         if lower.contains(auth_pat) {
             return Some(FailoverReason::AuthFailure);
@@ -1604,6 +1631,44 @@ mod tests {
                 .pick_next_candidate(&accounts, "rate_limited", &tried, now)
                 .as_deref(),
             Some("bad_auth")
+        );
+    }
+
+    #[test]
+    fn transport_loss_classifier_matches_process_exit_and_shutdown_only() {
+        assert!(is_acp_transport_loss_error(
+            "ACP RPC error on session/prompt (code -32099): agy acp process exited unexpectedly"
+        ));
+        assert!(is_acp_transport_loss_error(
+            "ACP RPC error on session/new (code -32000): ACP connection shut down"
+        ));
+        assert!(is_acp_transport_loss_error(
+            "agy acp stdin closed while sending session/prompt"
+        ));
+        assert!(is_acp_transport_loss_error(
+            "ACP RPC channel dropped while awaiting session/prompt"
+        ));
+        assert!(is_acp_transport_loss_error(
+            "ACP prompt worker terminated unexpectedly"
+        ));
+
+        // Normal API / client errors must not match, even if stderr mentions broken pipe.
+        assert!(!is_acp_transport_loss_error(
+            "HTTP 400 INVALID_ARGUMENT\nRecent agy stderr:\nbroken pipe"
+        ));
+        assert!(!is_acp_transport_loss_error("Aborted"));
+        assert!(!is_acp_transport_loss_error(
+            "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded"
+        ));
+
+        // `error getting token source` classifies as AuthFailure (matching bare inline prefix).
+        assert_eq!(
+            classify_failover_error("Error getting token source: oauth refresh failed"),
+            Some(FailoverReason::AuthFailure)
+        );
+        assert!(
+            classify_inline_acp_error_chunk("Error getting token source: expired")
+                .is_some_and(|e| e.reason == FailoverReason::AuthFailure)
         );
     }
 }

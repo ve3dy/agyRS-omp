@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::{info, warn};
@@ -23,15 +23,14 @@ use uuid::Uuid;
 /// dependency on `session_driver` (eliminating the `AccountPool <-> SessionDriver` cycle).
 pub(crate) trait SessionLifecycle: Sync {
     fn cancel_all_turns(&self) -> impl Future<Output = ()> + Send;
-    fn teardown_all_sessions(
+    /// Remove and clean up all sessions whose backend generation is `<= max_generation`
+    /// without touching sessions created on newer generations or blocking on turn locks.
+    fn teardown_sessions_up_to_generation(
         &self,
-        backend: Option<(&str, &dyn AcpBackend)>,
+        max_generation: u64,
     ) -> impl Future<Output = ()> + Send;
-    fn teardown_sessions_for_account(
-        &self,
-        account_id: &str,
-        backend: Option<(&str, &dyn AcpBackend)>,
-    ) -> impl Future<Output = ()> + Send;
+    /// Remove and clean up all sessions belonging to a single exact backend generation.
+    fn teardown_sessions_for_generation(&self, generation: u64) -> impl Future<Output = ()> + Send;
     fn set_tool_timeout_secs(&self, secs: u64);
 }
 
@@ -89,6 +88,13 @@ impl HostPermissionBroker {
 
 pub(crate) struct ActiveBackend {
     pub(crate) account_id: String,
+    pub(crate) generation: u64,
+    pub(crate) backend: Arc<dyn AcpBackend>,
+}
+
+pub(crate) struct ConnectedBackend {
+    pub(crate) account_id: String,
+    pub(crate) generation: u64,
     pub(crate) backend: Arc<dyn AcpBackend>,
 }
 
@@ -121,6 +127,7 @@ pub(crate) struct AccountPool {
     config_write_lock: Mutex<()>,
     config_disk_stamp: Mutex<Option<DiskStamp>>,
     pub(crate) acp: Mutex<Option<ActiveBackend>>,
+    next_backend_gen: AtomicU64,
     backend_warmed: AtomicBool,
     connector: BackendConnector,
     pub(crate) account_health: Mutex<AccountHealthTracker>,
@@ -152,6 +159,7 @@ impl AccountPool {
             config_write_lock: Mutex::new(()),
             config_disk_stamp: Mutex::new(initial_stamp),
             acp: Mutex::new(None),
+            next_backend_gen: AtomicU64::new(1),
             backend_warmed: AtomicBool::new(false),
             connector,
             account_health: Mutex::new(AccountHealthTracker::default()),
@@ -185,28 +193,35 @@ impl AccountPool {
         self.backend_warmed.store(warmed, Ordering::SeqCst);
     }
 
+    fn last_issued_generation(&self) -> u64 {
+        self.next_backend_gen
+            .load(Ordering::SeqCst)
+            .saturating_sub(1)
+    }
+
     pub(crate) async fn backend_matches(
         &self,
         account_id: &str,
+        generation: u64,
         backend: &Arc<dyn AcpBackend>,
     ) -> bool {
-        self.acp
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|a| a.account_id == account_id && Arc::ptr_eq(&a.backend, backend))
+        self.acp.lock().await.as_ref().is_some_and(|a| {
+            a.account_id == account_id
+                && a.generation == generation
+                && Arc::ptr_eq(&a.backend, backend)
+        })
     }
 
     pub(crate) async fn active_backend_for_account(
         &self,
         account_id: &str,
-    ) -> Option<Arc<dyn AcpBackend>> {
+    ) -> Option<(u64, Arc<dyn AcpBackend>)> {
         self.acp
             .lock()
             .await
             .as_ref()
             .filter(|active| active.account_id == account_id)
-            .map(|active| Arc::clone(&active.backend))
+            .map(|active| (active.generation, Arc::clone(&active.backend)))
     }
 
     #[cfg(test)]
@@ -389,19 +404,22 @@ impl AccountPool {
     pub(crate) async fn ensure_acp_with_account(
         &self,
         sessions: &impl SessionLifecycle,
-    ) -> Result<(String, Arc<dyn AcpBackend>)> {
+    ) -> Result<ConnectedBackend> {
         for _attempt in 0..3 {
             self.reload_config_from_disk_if_changed().await;
             let cfg_snapshot = self.config.read().await.clone();
             let desired_account = cfg_snapshot.active_account.clone();
 
             let mut guard = self.acp.lock().await;
-            let mut reconnected = false;
-            let mut stale_backend: Option<Arc<dyn AcpBackend>> = None;
+            let mut stale_active: Option<ActiveBackend> = None;
 
             if let Some(active) = guard.as_ref() {
                 if active.account_id == desired_account && active.backend.is_alive().await {
-                    return Ok((active.account_id.clone(), Arc::clone(&active.backend)));
+                    return Ok(ConnectedBackend {
+                        account_id: active.account_id.clone(),
+                        generation: active.generation,
+                        backend: Arc::clone(&active.backend),
+                    });
                 }
                 if active.account_id != desired_account {
                     info!(
@@ -412,8 +430,7 @@ impl AccountPool {
                 } else {
                     warn!("existing agy acp process is no longer alive; reconnecting");
                 }
-                stale_backend = guard.take().map(|a| a.backend);
-                reconnected = true;
+                stale_active = guard.take();
             }
 
             let cfg_arc = Arc::clone(&self.config);
@@ -459,31 +476,34 @@ impl AccountPool {
             let current_active = self.config.read().await.active_account.clone();
             if current_active != desired_account {
                 drop(guard);
+                if let Some(old) = stale_active {
+                    sessions.teardown_sessions_for_generation(old.generation).await;
+                    old.backend.shutdown().await;
+                }
                 backend.shutdown().await;
-                if let Some(old) = stale_backend {
-                    old.shutdown().await;
-                }
-                if reconnected {
-                    sessions.teardown_all_sessions(None).await;
-                }
                 continue;
             }
 
+            let generation = self.next_backend_gen.fetch_add(1, Ordering::SeqCst);
             *guard = Some(ActiveBackend {
                 account_id: desired_account.clone(),
+                generation,
                 backend: Arc::clone(&backend),
             });
             self.backend_warmed.store(false, Ordering::SeqCst);
             drop(guard);
 
-            if let Some(old) = stale_backend {
-                old.shutdown().await;
+            if let Some(old) = stale_active {
+                // Clean up ONLY sessions from the replaced generation so concurrent turns that
+                // already obtained `generation` never have their brand-new sessions torn down.
+                sessions.teardown_sessions_for_generation(old.generation).await;
+                old.backend.shutdown().await;
             }
-            if reconnected {
-                // Clear stale ACP session IDs from the dead/old process so the next turn starts cleanly.
-                sessions.teardown_all_sessions(None).await;
-            }
-            return Ok((desired_account, backend));
+            return Ok(ConnectedBackend {
+                account_id: desired_account,
+                generation,
+                backend,
+            });
         }
 
         anyhow::bail!("Active account changed repeatedly while connecting ACP backend")
@@ -506,70 +526,59 @@ impl AccountPool {
             sessions.cancel_all_turns().await;
             self.permission_broker.cancel_all().await;
         }
-        let old_active = self.acp.lock().await.take();
-        self.backend_warmed.store(false, Ordering::SeqCst);
+        let (old_active, max_gen) = {
+            let mut guard = self.acp.lock().await;
+            self.backend_warmed.store(false, Ordering::SeqCst);
+            let old = guard.take();
+            let max_gen = old
+                .as_ref()
+                .map(|a| a.generation)
+                .unwrap_or_else(|| self.last_issued_generation());
+            (old, max_gen)
+        };
 
-        // During auto-failover (`cancel_turns == false`), shut down the old backend FIRST so any
-        // concurrent turn holding a `ManagedSession` lock on `old_backend` wakes up immediately
-        // instead of blocking failover cleanup.
-        if !cancel_turns {
-            if let Some(active) = old_active {
-                active.backend.shutdown().await;
-            }
-            sessions.teardown_all_sessions(None).await;
-            return;
+        // Immediately remove and unregister ONLY sessions from `<= max_gen` (without waiting on any
+        // `ManagedSession` mutex or sending pointless `session/close` RPCs to a process about to be
+        // killed), then shut down `old_active` so concurrent turns wake up in microseconds and
+        // never lose brand-new sessions created on `> max_gen`.
+        if max_gen > 0 {
+            sessions.teardown_sessions_up_to_generation(max_gen).await;
         }
-
-        match old_active {
-            Some(active) => {
-                sessions
-                    .teardown_all_sessions(Some((
-                        active.account_id.as_str(),
-                        active.backend.as_ref(),
-                    )))
-                    .await;
-                active.backend.shutdown().await;
-            }
-            None => {
-                sessions.teardown_all_sessions(None).await;
-            }
+        if let Some(active) = old_active {
+            active.backend.shutdown().await;
         }
     }
 
     /// Tear down and replace the cached ACP backend only if it is still the exact same instance
-    /// (used by stall watchdog and hard-cancel escalation so wedged `agy acp` processes are replaced
-    /// without clobbering a freshly reconnected backend).
+    /// (used by crash recovery, stall watchdog, and hard-cancel escalation so dead/wedged `agy acp`
+    /// processes are replaced without clobbering a freshly reconnected backend).
     pub(crate) async fn reset_acp_backend_if_same(
         &self,
         sessions: &impl SessionLifecycle,
         account_id: &str,
+        generation: u64,
         backend: &Arc<dyn AcpBackend>,
     ) {
-        let (old_backend, should_teardown_account) = {
+        let old_backend = {
             let mut guard = self.acp.lock().await;
             match guard.as_ref() {
-                Some(a) if a.account_id == account_id && Arc::ptr_eq(&a.backend, backend) => {
+                Some(a)
+                    if a.account_id == account_id
+                        && a.generation == generation
+                        && Arc::ptr_eq(&a.backend, backend) =>
+                {
                     self.backend_warmed.store(false, Ordering::SeqCst);
-                    (guard.take().map(|a| a.backend), true)
+                    guard.take().map(|a| a.backend)
                 }
-                Some(a) if a.account_id == account_id => {
-                    // A newer backend for this same account is already active; do not clobber its sessions.
-                    (None, false)
-                }
-                _ => {
-                    // No active backend for `account_id`; ensure any orphaned sessions are cleaned up.
-                    (None, true)
-                }
+                _ => None,
             }
         };
 
+        // Always tear down orphaned sessions belonging ONLY to this exact generation (safe no-op
+        // for any newer backend generation already installed).
+        sessions.teardown_sessions_for_generation(generation).await;
         if let Some(old) = old_backend {
             old.shutdown().await;
-        }
-        if should_teardown_account {
-            sessions
-                .teardown_sessions_for_account(account_id, None)
-                .await;
         }
     }
 
@@ -730,8 +739,8 @@ mod tests {
     #[derive(Default)]
     struct StubSessionLifecycle {
         cancel_calls: AtomicUsize,
-        teardown_all_calls: AtomicUsize,
-        teardown_account_calls: Mutex<Vec<String>>,
+        teardown_up_to_gen_calls: Mutex<Vec<u64>>,
+        teardown_gen_calls: Mutex<Vec<u64>>,
         tool_timeout_secs: AtomicUsize,
     }
 
@@ -740,19 +749,15 @@ mod tests {
             self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         }
 
-        async fn teardown_all_sessions(&self, _backend: Option<(&str, &dyn AcpBackend)>) {
-            self.teardown_all_calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        async fn teardown_sessions_for_account(
-            &self,
-            account_id: &str,
-            _backend: Option<(&str, &dyn AcpBackend)>,
-        ) {
-            self.teardown_account_calls
+        async fn teardown_sessions_up_to_generation(&self, max_generation: u64) {
+            self.teardown_up_to_gen_calls
                 .lock()
                 .await
-                .push(account_id.to_string());
+                .push(max_generation);
+        }
+
+        async fn teardown_sessions_for_generation(&self, generation: u64) {
+            self.teardown_gen_calls.lock().await.push(generation);
         }
 
         fn set_tool_timeout_secs(&self, secs: u64) {
@@ -912,29 +917,25 @@ mod tests {
         let b1_dyn: Arc<dyn AcpBackend> = Arc::clone(&b1) as Arc<dyn AcpBackend>;
         let b2_dyn: Arc<dyn AcpBackend> = Arc::clone(&b2) as Arc<dyn AcpBackend>;
 
-        // Install b2 as active backend; calling reset_acp_backend_if_same(b1) must NOT clobber b2.
+        // Install b2 (gen 2) as active backend; calling reset_acp_backend_if_same(b1, gen 1) must
+        // NOT clobber b2, and only tears down orphaned sessions from gen 1.
         *pool.acp.lock().await = Some(ActiveBackend {
             account_id: "default".to_string(),
+            generation: 2,
             backend: Arc::clone(&b2_dyn),
         });
-        pool.reset_acp_backend_if_same(&sessions, "default", &b1_dyn)
+        pool.reset_acp_backend_if_same(&sessions, "default", 1, &b1_dyn)
             .await;
         assert!(pool.has_active_backend().await);
-        assert!(sessions.teardown_account_calls.lock().await.is_empty());
+        assert_eq!(sessions.teardown_gen_calls.lock().await.as_slice(), &[1]);
+        assert_eq!(b2.shutdown_calls.load(Ordering::SeqCst), 0);
 
-        // When no backend is cached for "work", orphaned sessions for "work" ARE torn down.
-        pool.reset_acp_backend_if_same(&sessions, "work", &b1_dyn)
-            .await;
-        assert_eq!(
-            sessions.teardown_account_calls.lock().await.as_slice(),
-            &["work".to_string()]
-        );
-
-        // Matching backend is shut down and torn down.
-        pool.reset_acp_backend_if_same(&sessions, "default", &b2_dyn)
+        // Matching backend (gen 2) is shut down and its generation is torn down.
+        pool.reset_acp_backend_if_same(&sessions, "default", 2, &b2_dyn)
             .await;
         assert!(!pool.has_active_backend().await);
         assert_eq!(b2.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sessions.teardown_gen_calls.lock().await.as_slice(), &[1, 2]);
     }
 
     #[tokio::test]
@@ -948,6 +949,7 @@ mod tests {
         // Populate a live backend and a cooldown on "default".
         *pool.acp.lock().await = Some(ActiveBackend {
             account_id: "default".to_string(),
+            generation: 1,
             backend: Arc::clone(&backend) as Arc<dyn AcpBackend>,
         });
         pool.health_mutex().lock().await.record_failure(
@@ -976,6 +978,7 @@ mod tests {
         // switching to "default" must report switched=true and emit AccountSwitched.
         *pool.acp.lock().await = Some(ActiveBackend {
             account_id: "work".to_string(),
+            generation: 2,
             backend: Arc::clone(&backend) as Arc<dyn AcpBackend>,
         });
         let res2 = pool.switch_account("default", &sessions).await.unwrap();

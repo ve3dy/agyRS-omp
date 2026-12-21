@@ -1,5 +1,6 @@
 use crate::accounts::{
     AccountHealthTracker, AccountProfile, classify_failover_error, classify_inline_acp_error_chunk,
+    is_acp_transport_loss_error,
 };
 use crate::acp::client::{AcpBackend, PermissionHandler, StdioAcpBackend};
 use crate::acp::protocol::SessionUpdateEvent;
@@ -112,6 +113,7 @@ where
 
     let mut tried: HashSet<String> = HashSet::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut transport_retried = false;
     let mut current = pick_initial_candidate(&cfg_norm, health).await;
 
     loop {
@@ -161,6 +163,13 @@ where
                         current = next_account;
                         continue;
                     }
+                } else if !transport_retried && is_acp_transport_loss_error(&msg) {
+                    transport_retried = true;
+                    tracing::warn!(
+                        account = %current.id,
+                        "ACP image process exited unexpectedly; retrying once on fresh process: {msg}"
+                    );
+                    continue;
                 }
 
                 if !errors.is_empty() {
@@ -883,6 +892,46 @@ mod tests {
             0,
             "succeeded backup account should be healthy"
         );
+    }
+
+    #[tokio::test]
+    async fn transient_acp_process_exit_retries_once_and_succeeds() {
+        let dir = std::env::temp_dir().join(format!("agyrs-nb-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("recovered.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let cfg = PluginConfig::default();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let img_str = img.display().to_string();
+
+        let res = run_nano_banana_with_connector(
+            &cfg,
+            &simple_image_req(&dir),
+            None,
+            None,
+            move |_cfg, _acct, _perm| {
+                let n = attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let img_str = img_str.clone();
+                async move {
+                    if n == 0 {
+                        Ok(FakeImageBackend::new(Err(
+                            "ACP RPC error on session/prompt (code -32099): agy acp process exited unexpectedly"
+                                .to_string(),
+                        )) as Arc<dyn AcpBackend>)
+                    } else {
+                        Ok(FakeImageBackend::new(Ok(img_str)) as Arc<dyn AcpBackend>)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("should recover from one transient -32099 exit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(res.saved_paths, vec![img.display().to_string()]);
     }
 
     #[tokio::test]

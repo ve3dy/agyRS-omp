@@ -1,5 +1,6 @@
 use crate::accounts::{
     InlineAcpError, InlineAcpErrorKind, classify_failover_error, classify_inline_acp_error_chunk,
+    is_acp_transport_loss_error,
 };
 use crate::acp::client::{AcpBackend, PromptStream, wait_for_cancel};
 use crate::acp::protocol::{AcpToolCallInfo, AcpUsage, ConfigOption, SessionUpdateEvent};
@@ -21,6 +22,7 @@ const ADAPTIVE_COALESCE_TAIL_MS: u64 = 8;
 
 pub(crate) enum ConfigSyncOutcome {
     Synced { model_set_err: Option<String> },
+    TransportLost(String),
     Aborted,
 }
 
@@ -39,7 +41,7 @@ pub(crate) enum AttemptOutcome {
     Turn(TurnOutcome),
     Failed {
         message: String,
-        emitted_any_content: bool,
+        emitted_visible_text: bool,
     },
     Stalled {
         emitted_visible_text: bool,
@@ -207,7 +209,7 @@ pub(crate) async fn pump_prompt_stream(
         }
         return AttemptOutcome::Failed {
             message: msg.to_string(),
-            emitted_any_content: false,
+            emitted_visible_text: false,
         };
     };
 
@@ -303,7 +305,7 @@ pub(crate) async fn pump_prompt_stream(
                                 }
                                 return AttemptOutcome::Failed {
                                     message: pending.parsed.message,
-                                    emitted_any_content: emission.any_content,
+                                    emitted_visible_text: emission.visible_text,
                                 };
                             }
                             emit_turn_event(
@@ -336,7 +338,7 @@ pub(crate) async fn pump_prompt_stream(
                         }
                         return AttemptOutcome::Failed {
                             message: err_msg,
-                            emitted_any_content: emission.any_content,
+                            emitted_visible_text: emission.visible_text,
                         };
                     }
                     Err(_) => {
@@ -350,7 +352,7 @@ pub(crate) async fn pump_prompt_stream(
                         }
                         return AttemptOutcome::Failed {
                             message: msg,
-                            emitted_any_content: emission.any_content,
+                            emitted_visible_text: emission.visible_text,
                         };
                     }
                 }
@@ -769,6 +771,9 @@ pub(crate) async fn sync_session_config(
                 warn!(model = %req.model_id, "failed to set ACP model: {err_text}");
                 *current_model = None;
                 *current_effort = None;
+                if is_acp_transport_loss_error(&err_text) {
+                    return ConfigSyncOutcome::TransportLost(err_text);
+                }
                 model_set_err = Some(err_text);
             }
         }
@@ -795,8 +800,12 @@ pub(crate) async fn sync_session_config(
                 *current_effort = e;
             }
             Err(err) => {
-                warn!(effort = %eff, "failed to set ACP thought_level: {err:#}");
+                let err_text = format!("{err:#}");
+                warn!(effort = %eff, "failed to set ACP thought_level: {err_text}");
                 *current_effort = None;
+                if is_acp_transport_loss_error(&err_text) {
+                    return ConfigSyncOutcome::TransportLost(err_text);
+                }
             }
         }
     }
@@ -841,7 +850,7 @@ pub(crate) async fn drive_with_cancel_retries(
                 &attempt,
                 AttemptOutcome::Failed {
                     message,
-                    emitted_any_content: false,
+                    emitted_visible_text: false,
                 } if is_prompt_cancelling_error(message)
             );
 

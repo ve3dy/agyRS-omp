@@ -658,7 +658,9 @@ impl AccountPool {
         };
 
         let login_res: Result<Value> = async {
-            let (account_id, backend) = self.ensure_acp_with_account(sessions).await?;
+            let conn = self.ensure_acp_with_account(sessions).await?;
+            let account_id = conn.account_id;
+            let backend = conn.backend;
             if let Some(want) = &expected_id
                 && &account_id != want
             {

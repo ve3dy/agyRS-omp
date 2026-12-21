@@ -8,7 +8,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -28,8 +28,13 @@ pub struct IncomingNotification {
     pub params: Arc<Value>,
 }
 
-type PendingMap =
-    Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
+#[derive(Default)]
+struct PendingState {
+    closed: Option<(i64, String)>,
+    map: HashMap<u64, oneshot::Sender<Result<Value, JsonRpcError>>>,
+}
+
+type PendingMap = Arc<std::sync::Mutex<PendingState>>;
 
 struct PendingGuard {
     pending: PendingMap,
@@ -41,19 +46,25 @@ impl Drop for PendingGuard {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .remove(&self.id);
     }
 }
 
-fn drain_pending(pending: &PendingMap, code: i64, message: &str) {
-    let drained: Vec<_> = {
-        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-        map.drain().collect()
+fn close_and_drain_pending(pending: &PendingMap, alive: &AtomicBool, code: i64, message: &str) {
+    alive.store(false, Ordering::SeqCst);
+    let (err_code, err_msg, drained): (i64, String, Vec<_>) = {
+        let mut state = pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (c, m) = state
+            .closed
+            .get_or_insert_with(|| (code, message.to_string()))
+            .clone();
+        (c, m, state.map.drain().collect())
     };
     for (_, tx) in drained {
         let _ = tx.send(Err(JsonRpcError {
-            code,
-            message: message.to_string(),
+            code: err_code,
+            message: err_msg.clone(),
             data: None,
         }));
     }
@@ -71,6 +82,7 @@ fn format_timeout(dur: Duration) -> String {
 
 pub struct RpcConnection {
     next_id: AtomicU64,
+    alive: Arc<AtomicBool>,
     write_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     notifications_tx: broadcast::Sender<IncomingNotification>,
@@ -104,25 +116,31 @@ impl RpcConnection {
         let stdout = child.stdout.take().context("missing child stdout")?;
         let stderr = child.stderr.take().context("missing child stderr")?;
 
+        let alive = Arc::new(AtomicBool::new(true));
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
         let (notifications_tx, _) = broadcast::channel::<IncomingNotification>(4096);
-        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(PendingState::default()));
         let request_handler: Arc<Mutex<Option<IncomingRequestHandler>>> =
             Arc::new(Mutex::new(None));
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(64)));
 
         // Writer task
+        let alive_writer = Arc::clone(&alive);
+        let pending_writer = Arc::clone(&pending);
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = write_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
+                let write_failed = stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err();
+                if write_failed {
+                    close_and_drain_pending(
+                        &pending_writer,
+                        &alive_writer,
+                        -32099,
+                        "agy acp stdin closed unexpectedly",
+                    );
                     break;
                 }
             }
@@ -157,6 +175,7 @@ impl RpcConnection {
         });
 
         // Stdout reader task
+        let alive_reader = Arc::clone(&alive);
         let pending_reader = Arc::clone(&pending);
         let handler_reader = Arc::clone(&request_handler);
         let write_tx_reader = write_tx.clone();
@@ -252,6 +271,7 @@ impl RpcConnection {
                         let tx = pending_reader
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
+                            .map
                             .remove(&id_num);
                         if let Some(tx) = tx {
                             if let Some(err_val) = err_val {
@@ -273,8 +293,9 @@ impl RpcConnection {
                 }
             }
 
-            drain_pending(
+            close_and_drain_pending(
                 &pending_reader,
+                &alive_reader,
                 -32099,
                 "agy acp process exited unexpectedly",
             );
@@ -282,6 +303,7 @@ impl RpcConnection {
 
         Ok(Arc::new(Self {
             next_id: AtomicU64::new(1),
+            alive,
             write_tx,
             pending,
             notifications_tx,
@@ -313,10 +335,27 @@ impl RpcConnection {
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        let already_closed = {
+            let mut state = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((code, msg)) = &state.closed {
+                Some((*code, msg.clone()))
+            } else if !self.alive.load(Ordering::SeqCst) {
+                Some((-32000, "ACP connection shut down".to_string()))
+            } else {
+                state.map.insert(id, tx);
+                None
+            }
+        };
+        if let Some((code, msg)) = already_closed {
+            let stderr = self.recent_stderr().await;
+            if stderr.is_empty() {
+                anyhow::bail!("ACP RPC error on {method} (code {code}): {msg}");
+            } else {
+                anyhow::bail!(
+                    "ACP RPC error on {method} (code {code}): {msg}\nRecent agy stderr:\n{stderr}"
+                );
+            }
+        }
         let _guard = PendingGuard {
             pending: Arc::clone(&self.pending),
             id,
@@ -385,6 +424,9 @@ impl RpcConnection {
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if !self.alive.load(Ordering::SeqCst) {
+            anyhow::bail!("ACP connection shut down while notifying {method}");
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -402,35 +444,58 @@ impl RpcConnection {
     }
 
     pub async fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
         let mut guard = self.child.lock().await;
-        match guard.as_mut() {
+        let running = match guard.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
+        };
+        if !running {
+            self.alive.store(false, Ordering::SeqCst);
         }
+        running
     }
 
     pub async fn shutdown(&self) {
-        let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
+        // Flip liveness, stop reader/writer tasks, and drain pending RPCs FIRST so concurrent
+        // turns wake immediately with `-32000: ACP connection shut down` instead of racing with
+        // `stdout_task` EOF emitting `-32099: agy acp process exited unexpectedly` or blocking
+        // behind `child.wait()`.
+        self.alive.store(false, Ordering::SeqCst);
+        {
+            let mut tasks = self.tasks.lock().await;
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        close_and_drain_pending(&self.pending, &self.alive, -32000, "ACP connection shut down");
+
+        let child_opt = self.child.lock().await.take();
+        if let Some(mut child) = child_opt {
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if tokio::time::timeout(Duration::from_millis(250), child.wait())
+                .await
+                .is_err()
+            {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                });
+            }
         }
-        let mut tasks = self.tasks.lock().await;
-        for handle in tasks.drain(..) {
-            handle.abort();
-        }
-        drain_pending(&self.pending, -32000, "ACP connection shut down");
     }
 }
 
 impl Drop for RpcConnection {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut tasks) = self.tasks.try_lock() {
             for handle in tasks.drain(..) {
                 handle.abort();
             }
         }
-        drain_pending(&self.pending, -32000, "ACP connection dropped");
+        close_and_drain_pending(&self.pending, &self.alive, -32000, "ACP connection dropped");
     }
 }
 
@@ -521,23 +586,118 @@ mod tests {
 
     #[test]
     fn pending_guard_removes_entry_on_drop() {
-        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(PendingState::default()));
         let (tx1, _rx1) = oneshot::channel();
         let (tx2, _rx2) = oneshot::channel();
         {
-            let mut map = pending.lock().unwrap();
-            map.insert(1, tx1);
-            map.insert(2, tx2);
+            let mut state = pending.lock().unwrap();
+            state.map.insert(1, tx1);
+            state.map.insert(2, tx2);
         }
         {
             let _guard = PendingGuard {
                 pending: Arc::clone(&pending),
                 id: 1,
             };
-            assert!(pending.lock().unwrap().contains_key(&1));
+            assert!(pending.lock().unwrap().map.contains_key(&1));
         }
-        let map = pending.lock().unwrap();
-        assert!(!map.contains_key(&1));
-        assert!(map.contains_key(&2));
+        let state = pending.lock().unwrap();
+        assert!(!state.map.contains_key(&1));
+        assert!(state.map.contains_key(&2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_drains_pending_with_32000_not_32099_and_marks_dead() {
+        let conn = RpcConnection::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 30".to_string()],
+            &[],
+        )
+        .expect("spawn sleep");
+        assert!(conn.is_alive().await);
+
+        let conn_req = Arc::clone(&conn);
+        let req_task =
+            tokio::spawn(async move { conn_req.request("session/prompt", json!({})).await });
+
+        // Wait briefly until request is registered in `pending`.
+        for _ in 0..50 {
+            if !conn.pending.lock().unwrap().map.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!conn.pending.lock().unwrap().map.is_empty());
+
+        conn.shutdown().await;
+        assert!(!conn.is_alive().await);
+
+        let err = req_task
+            .await
+            .expect("join")
+            .expect_err("pending request must fail on shutdown");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("-32000") && msg.contains("ACP connection shut down"),
+            "expected clean -32000 shutdown error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("-32099"),
+            "intentional shutdown must never race with -32099 unexpected exit: {msg}"
+        );
+
+        // A request arriving *after* shutdown must fail fast instead of hanging on `rx.await`.
+        let post_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            conn.request("session/prompt", json!({})),
+        )
+        .await
+        .expect("post-shutdown request must not hang")
+        .expect_err("post-shutdown request must return error");
+        let post_msg = format!("{post_err:#}");
+        assert!(
+            post_msg.contains("-32000") && post_msg.contains("ACP connection shut down"),
+            "expected fast -32000 error after shutdown, got: {post_msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_child_exit_marks_dead_and_drains_32099() {
+        let conn = RpcConnection::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 0.05; exit 1".to_string()],
+            &[],
+        )
+        .expect("spawn short-lived process");
+
+        let err = conn
+            .request("session/prompt", json!({}))
+            .await
+            .expect_err("request must fail when child exits");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("-32099") && msg.contains("exited unexpectedly"),
+            "expected -32099 unexpected exit, got: {msg}"
+        );
+        assert!(
+            !conn.is_alive().await,
+            "is_alive must immediately report false after stdout EOF"
+        );
+
+        // A request arriving *after* stdout EOF must also fail fast instead of hanging.
+        let post_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            conn.request("session/prompt", json!({})),
+        )
+        .await
+        .expect("post-exit request must not hang")
+        .expect_err("post-exit request must return error");
+        let post_msg = format!("{post_err:#}");
+        assert!(
+            post_msg.contains("-32099") && post_msg.contains("exited unexpectedly"),
+            "expected fast -32099 error after exit, got: {post_msg}"
+        );
     }
 }
