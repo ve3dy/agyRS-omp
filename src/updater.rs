@@ -1,13 +1,15 @@
 use crate::config::{now_ms, update_check_path};
 use crate::fs_util::{
-    create_private_dir_all, remove_dir_all_resilient, remove_file_resilient, rename_with_retry,
-    resolve_live_executable_path, state_dir, write_file_atomic, write_private_file_atomic,
+    create_private_dir_all, is_executable, remove_dir_all_resilient, remove_file_resilient,
+    rename_with_retry, resolve_live_executable_path, state_dir, write_file_atomic,
+    write_private_file_atomic,
 };
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -627,7 +629,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
     let Some(latest) = &check.latest_version else {
         // No GitHub release published yet — try git pull + cargo build if inside a git checkout.
         if let Some(repo_root) = detect_git_repo_root() {
-            return update_from_git_checkout(&repo_root, None).await;
+            return update_from_git_checkout(&repo_root, Some(&check)).await;
         }
         return Ok(UpdateApplyResult {
             updated: false,
@@ -667,7 +669,7 @@ pub async fn perform_update(force: bool) -> Result<UpdateApplyResult> {
     // Prefer git pull + cargo build for source checkouts so `/agyrs update` never overwrites
     // tracked `plugin/*.js` files with a release archive and dirties the checkout.
     if let Some(repo_root) = detect_git_repo_root() {
-        return update_from_git_checkout(&repo_root, Some(latest.clone())).await;
+        return update_from_git_checkout(&repo_root, Some(&check)).await;
     }
 
     if let Some(archive_asset) = find_platform_release_asset(&check) {
@@ -1260,9 +1262,17 @@ fn detect_installed_plugin_dir(current_exe: &Path) -> Option<PathBuf> {
     None
 }
 
-fn detect_git_repo_root() -> Option<PathBuf> {
-    let exe = resolve_live_executable_path().ok()?;
-    let repo_root = exe.parent()?.parent()?.parent()?;
+fn detect_git_repo_root_for_exe(exe: &Path) -> Option<PathBuf> {
+    let profile_dir = exe.parent()?;
+    let profile_name = profile_dir.file_name()?.to_str()?;
+    if !matches!(profile_name, "release" | "debug") {
+        return None;
+    }
+    let target_dir = profile_dir.parent()?;
+    if target_dir.file_name()?.to_str()? != "target" {
+        return None;
+    }
+    let repo_root = target_dir.parent()?;
     if repo_root.join(".git").exists() && repo_root.join("Cargo.toml").is_file() {
         Some(repo_root.to_path_buf())
     } else {
@@ -1270,16 +1280,293 @@ fn detect_git_repo_root() -> Option<PathBuf> {
     }
 }
 
+fn detect_git_repo_root() -> Option<PathBuf> {
+    let exe = resolve_live_executable_path().ok()?;
+    detect_git_repo_root_for_exe(&exe)
+}
+
+fn find_executable_in_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_executable_in_path(path_env: Option<&OsStr>, names: &[&str]) -> Option<PathBuf> {
+    let path_var = path_env?;
+    for entry in std::env::split_paths(path_var) {
+        if let Some(found) = find_executable_in_dir(&entry, names) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_cargo_bin_from(
+    cargo_env: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    cargo_home: Option<&Path>,
+    home_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names: &[&str] = &["cargo.exe", "cargo"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["cargo"];
+
+    if let Some(raw) = cargo_env
+        && !raw.is_empty()
+    {
+        let candidate = PathBuf::from(raw);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(found) = find_executable_in_path(path_env, names) {
+        return Some(found);
+    }
+    if let Some(home) = cargo_home
+        && let Some(found) = find_executable_in_dir(&home.join("bin"), names)
+    {
+        return Some(found);
+    }
+    if let Some(home) = home_dir
+        && let Some(found) = find_executable_in_dir(&home.join(".cargo").join("bin"), names)
+    {
+        return Some(found);
+    }
+    for dir in extra_dirs {
+        if let Some(found) = find_executable_in_dir(dir, names) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_cargo_bin() -> Result<PathBuf> {
+    let cargo_env = std::env::var_os("CARGO");
+    let path_env = std::env::var_os("PATH");
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_dir = dirs::home_dir();
+    #[cfg(unix)]
+    let extra_dirs: Vec<PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    #[cfg(not(unix))]
+    let extra_dirs: Vec<PathBuf> = Vec::new();
+
+    resolve_cargo_bin_from(
+        cargo_env.as_deref(),
+        path_env.as_deref(),
+        cargo_home.as_deref(),
+        home_dir.as_deref(),
+        &extra_dirs,
+    )
+    .context(
+        "Could not find `cargo` in PATH or ~/.cargo/bin. Install Rust (https://rustup.rs) or set CARGO to the cargo executable.",
+    )
+}
+
+fn resolve_git_bin_from(path_env: Option<&OsStr>, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names: &[&str] = &["git.exe", "git"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["git"];
+
+    if let Some(found) = find_executable_in_path(path_env, names) {
+        return Some(found);
+    }
+    for dir in extra_dirs {
+        if let Some(found) = find_executable_in_dir(dir, names) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_git_bin() -> Result<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let mut extra_dirs = Vec::new();
+    #[cfg(unix)]
+    {
+        extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
+        extra_dirs.push(PathBuf::from("/usr/bin"));
+        if let Some(home) = dirs::home_dir() {
+            extra_dirs.push(home.join(".local").join("bin"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let root = PathBuf::from(base).join("Git");
+                extra_dirs.push(root.join("cmd"));
+                extra_dirs.push(root.join("bin"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(local).join("Programs").join("Git");
+            extra_dirs.push(root.join("cmd"));
+            extra_dirs.push(root.join("bin"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            extra_dirs.push(home.join("scoop").join("shims"));
+        }
+    }
+
+    resolve_git_bin_from(path_env.as_deref(), &extra_dirs).context(
+        "Could not find `git` in PATH or standard install locations. Install Git or add it to PATH.",
+    )
+}
+
+/// Prepend existing directories (such as `~/.cargo/bin`) to `PATH`, preserving order and
+/// deduplicating entries, so GUI-launched OMP processes can spawn `cargo`/`rustc`/`git` reliably.
+fn build_augmented_path(existing_path: Option<&OsStr>, extra_dirs: &[PathBuf]) -> Option<OsString> {
+    let mut combined: Vec<PathBuf> = Vec::new();
+    for dir in extra_dirs {
+        if dir.is_dir() && !combined.iter().any(|existing| existing == dir) {
+            combined.push(dir.clone());
+        }
+    }
+    if let Some(raw) = existing_path {
+        for entry in std::env::split_paths(raw) {
+            if !entry.as_os_str().is_empty() && !combined.iter().any(|existing| existing == &entry) {
+                combined.push(entry);
+            }
+        }
+    }
+    if combined.is_empty() {
+        return None;
+    }
+    std::env::join_paths(combined).ok()
+}
+
+fn read_cargo_package_version(repo_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(repo_root.join("Cargo.toml")).ok()?;
+    parse_cargo_toml_package_version(&raw)
+}
+
+fn parse_cargo_toml_package_version(raw: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = trimmed
+                .split('#')
+                .next()
+                .unwrap_or(trimmed)
+                .trim();
+            in_package = header == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((key, rest)) = trimmed.split_once('=')
+            && key.trim() == "version"
+        {
+            let value_part = rest.split('#').next().unwrap_or(rest).trim();
+            if let Some(unquoted) = value_part
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    value_part
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+            {
+                let ver = unquoted.trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_command_output(stderr: &[u8], stdout: &[u8]) -> String {
+    let primary = String::from_utf8_lossy(stderr);
+    let text = if !primary.trim().is_empty() {
+        primary.trim()
+    } else {
+        let fallback = String::from_utf8_lossy(stdout);
+        return truncate_tail_lines(fallback.trim(), 12, 1200);
+    };
+    truncate_tail_lines(text, 12, 1200)
+}
+
+fn truncate_tail_lines(text: &str, max_lines: usize, max_chars: usize) -> String {
+    if text.is_empty() {
+        return "command exited with non-zero status".to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = if lines.len() > max_lines {
+        lines[lines.len() - max_lines..].join("\n")
+    } else {
+        text.to_string()
+    };
+    if tail.chars().count() <= max_chars {
+        return tail;
+    }
+    let skip = tail.chars().count().saturating_sub(max_chars);
+    let byte_start = tail
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    format!("…{}", &tail[byte_start..])
+}
+
 async fn update_from_git_checkout(
     repo_root: &Path,
-    latest_version: Option<String>,
+    check: Option<&UpdateCheckResult>,
 ) -> Result<UpdateApplyResult> {
-    let status = tokio::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(repo_root)
+    let git_bin = resolve_git_bin()?;
+    let cargo_bin = resolve_cargo_bin()?;
+
+    let existing_path = std::env::var_os("PATH");
+    let mut git_extra_dirs = Vec::new();
+    if let Some(parent) = git_bin.parent() {
+        git_extra_dirs.push(parent.to_path_buf());
+    }
+    #[cfg(unix)]
+    {
+        git_extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        git_extra_dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = dirs::home_dir() {
+            git_extra_dirs.push(home.join(".local").join("bin"));
+        }
+    }
+    let git_path = build_augmented_path(existing_path.as_deref(), &git_extra_dirs);
+
+    let mut status_cmd = tokio::process::Command::new(&git_bin);
+    status_cmd
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(repo_root);
+    if let Some(p) = &git_path {
+        status_cmd.env("PATH", p);
+    }
+    let status = status_cmd
         .output()
         .await
-        .context("failed to run git status")?;
+        .with_context(|| format!("failed to run {} status", git_bin.display()))?;
+    if !status.status.success() {
+        anyhow::bail!(
+            "git status failed: {}",
+            summarize_command_output(&status.stderr, &status.stdout)
+        );
+    }
     if !status.stdout.is_empty() {
         anyhow::bail!(
             "Git checkout at {} has uncommitted changes; commit or stash them before running update.",
@@ -1287,42 +1574,134 @@ async fn update_from_git_checkout(
         );
     }
 
-    let pull = tokio::process::Command::new("git")
+    let mut pull_cmd = tokio::process::Command::new(&git_bin);
+    pull_cmd
         .args(["pull", "--ff-only"])
-        .current_dir(repo_root)
+        .current_dir(repo_root);
+    if let Some(p) = &git_path {
+        pull_cmd.env("PATH", p);
+    }
+    let pull = pull_cmd
         .output()
         .await
-        .context("failed to run git pull --ff-only")?;
+        .with_context(|| format!("failed to run {} pull --ff-only", git_bin.display()))?;
     if !pull.status.success() {
         anyhow::bail!(
             "git pull failed: {}",
-            String::from_utf8_lossy(&pull.stderr).trim()
+            summarize_command_output(&pull.stderr, &pull.stdout)
         );
     }
 
-    let build = tokio::process::Command::new("cargo")
+    let mut cargo_extra_dirs = Vec::new();
+    if let Some(parent) = cargo_bin.parent() {
+        cargo_extra_dirs.push(parent.to_path_buf());
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        cargo_extra_dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        cargo_extra_dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(unix)]
+    {
+        cargo_extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        cargo_extra_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    let cargo_path = build_augmented_path(existing_path.as_deref(), &cargo_extra_dirs);
+
+    // On Windows, a running `target\release\agyrs-omp.exe` holds an image lock that prevents
+    // `cargo build --release` from overwriting it in place; move it aside first and restore on error.
+    #[cfg(windows)]
+    let windows_moved_exe: Option<(PathBuf, PathBuf)> = {
+        let release_dir = repo_root.join("target").join("release");
+        let target_exe = release_dir.join("agyrs-omp.exe");
+        cleanup_stale_old_binaries(&release_dir, "agyrs-omp.exe");
+        if target_exe.is_file() {
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let backup = release_dir.join(format!("agyrs-omp.exe.old-{token}"));
+            rename_with_retry(&target_exe, &backup)
+                .context("failed to move running Windows release binary aside before cargo build")?;
+            Some((target_exe, backup))
+        } else {
+            None
+        }
+    };
+
+    let mut build_cmd = tokio::process::Command::new(&cargo_bin);
+    build_cmd
         .args(["build", "--release"])
-        .current_dir(repo_root)
+        .current_dir(repo_root);
+    if let Some(p) = &cargo_path {
+        build_cmd.env("PATH", p);
+    }
+    let build_res = build_cmd
         .output()
         .await
-        .context("failed to run cargo build --release")?;
-    if !build.status.success() {
-        anyhow::bail!(
-            "cargo build --release failed: {}",
-            String::from_utf8_lossy(&build.stderr).trim()
-        );
+        .with_context(|| format!("failed to run {} build --release", cargo_bin.display()));
+
+    let build = match build_res {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            #[cfg(windows)]
+            if let Some((target_exe, backup)) = &windows_moved_exe
+                && !target_exe.is_file()
+                && backup.is_file()
+            {
+                let _ = rename_with_retry(backup, target_exe);
+            }
+            anyhow::bail!(
+                "cargo build --release failed: {}",
+                summarize_command_output(&output.stderr, &output.stdout)
+            );
+        }
+        Err(err) => {
+            #[cfg(windows)]
+            if let Some((target_exe, backup)) = &windows_moved_exe
+                && !target_exe.is_file()
+                && backup.is_file()
+            {
+                let _ = rename_with_retry(backup, target_exe);
+            }
+            return Err(err);
+        }
+    };
+    let _ = build;
+
+    let built_version = read_cargo_package_version(repo_root);
+    let current = current_version().to_string();
+    let installed_newer = built_version
+        .as_deref()
+        .filter(|v| compare_semver(v, &current) == std::cmp::Ordering::Greater)
+        .map(str::to_string);
+
+    if let Some(installed) = &installed_newer
+        && let Some(mut updated_cache) = check.cloned().or_else(load_cached_check)
+    {
+        updated_cache.installed_version = Some(installed.clone());
+        save_cached_check(&updated_cache);
     }
+
+    let reported_latest = check
+        .and_then(|c| c.latest_version.clone())
+        .or_else(|| built_version.clone());
+    let message = match built_version.as_deref() {
+        Some(ver) => format!(
+            "Pulled latest changes and rebuilt agyrs-omp v{ver} in {}. Restart OMP to load the new binary.",
+            repo_root.display()
+        ),
+        None => format!(
+            "Pulled latest changes and rebuilt release binary in {}. Restart OMP to load the new binary.",
+            repo_root.display()
+        ),
+    };
 
     Ok(UpdateApplyResult {
         updated: true,
-        current_version: current_version().to_string(),
-        latest_version,
+        current_version: current,
+        latest_version: reported_latest,
         method: "git-cargo-build".to_string(),
         restart_required: true,
-        message: format!(
-            "Pulled latest main and rebuilt release binary in {}. Restart OMP to load the new binary.",
-            repo_root.display()
-        ),
+        message,
     })
 }
 
@@ -1749,5 +2128,162 @@ mod tests {
         assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_dummy_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_cargo_and_git_find_binaries_even_with_empty_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-tool-resolve-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(windows)]
+        let (cargo_name, git_name) = ("cargo.exe", "git.exe");
+        #[cfg(not(windows))]
+        let (cargo_name, git_name) = ("cargo", "git");
+
+        let home_dir = tmp.join("home");
+        let home_cargo = home_dir.join(".cargo").join("bin").join(cargo_name);
+        write_dummy_executable(&home_cargo);
+
+        // Minimal/empty PATH (GUI app launch): falls back to ~/.cargo/bin/cargo.
+        let found = resolve_cargo_bin_from(
+            None,
+            Some(OsStr::new("")),
+            None,
+            Some(&home_dir),
+            &[],
+        );
+        assert_eq!(found, Some(home_cargo.clone()));
+
+        // CARGO_HOME takes precedence over ~/.cargo/bin when PATH lacks cargo.
+        let cargo_home = tmp.join("custom-cargo-home");
+        let custom_cargo = cargo_home.join("bin").join(cargo_name);
+        write_dummy_executable(&custom_cargo);
+        let found_custom = resolve_cargo_bin_from(
+            None,
+            Some(OsStr::new("")),
+            Some(&cargo_home),
+            Some(&home_dir),
+            &[],
+        );
+        assert_eq!(found_custom, Some(custom_cargo.clone()));
+
+        // Explicit CARGO env var wins over PATH and CARGO_HOME.
+        let explicit_cargo = tmp.join("explicit").join(cargo_name);
+        write_dummy_executable(&explicit_cargo);
+        let found_explicit = resolve_cargo_bin_from(
+            Some(explicit_cargo.as_os_str()),
+            Some(cargo_home.join("bin").as_os_str()),
+            Some(&cargo_home),
+            Some(&home_dir),
+            &[],
+        );
+        assert_eq!(found_explicit, Some(explicit_cargo));
+
+        // Git fallback resolves from extra_dirs when PATH is empty.
+        let extra_git_dir = tmp.join("git-install").join("bin");
+        let extra_git = extra_git_dir.join(git_name);
+        write_dummy_executable(&extra_git);
+        assert_eq!(
+            resolve_git_bin_from(Some(OsStr::new("")), &[extra_git_dir]),
+            Some(extra_git)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_augmented_path_prepends_existing_dirs_and_deduplicates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-path-aug-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cargo_bin = tmp.join("cargo-bin");
+        let sys_bin = tmp.join("sys-bin");
+        let missing_bin = tmp.join("does-not-exist");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        std::fs::create_dir_all(&sys_bin).unwrap();
+
+        let existing = std::env::join_paths([&sys_bin, &cargo_bin]).unwrap();
+        let augmented = build_augmented_path(
+            Some(existing.as_os_str()),
+            &[cargo_bin.clone(), missing_bin, sys_bin.clone()],
+        )
+        .unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert_eq!(parts, vec![cargo_bin, sys_bin]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_git_repo_root_requires_target_profile_layout() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agyrs-git-root-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join(".git")).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"agyrs-omp\"\n").unwrap();
+
+        let release_exe = tmp.join("target").join("release").join("agyrs-omp");
+        let debug_exe = tmp.join("target").join("debug").join("agyrs-omp");
+        let standalone_exe = tmp.join("nested").join("bin").join("agyrs-omp");
+
+        assert_eq!(detect_git_repo_root_for_exe(&release_exe), Some(tmp.clone()));
+        assert_eq!(detect_git_repo_root_for_exe(&debug_exe), Some(tmp.clone()));
+        assert_eq!(detect_git_repo_root_for_exe(&standalone_exe), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_cargo_toml_package_version_reads_only_package_section() {
+        let toml = r#"
+[workspace]
+version = "9.9.9"
+
+[package]
+name = "agyrs-omp"
+version = "0.2.5" # release version
+edition = "2024"
+
+[dependencies]
+version = "1.0.0"
+"#;
+        assert_eq!(
+            parse_cargo_toml_package_version(toml).as_deref(),
+            Some("0.2.5")
+        );
+    }
+
+    #[test]
+    fn summarize_command_output_prefers_stderr_and_keeps_tail() {
+        assert_eq!(
+            summarize_command_output(b"fatal: error\n", b"ignored"),
+            "fatal: error"
+        );
+        assert_eq!(
+            summarize_command_output(b"   ", b"stdout fallback\n"),
+            "stdout fallback"
+        );
+        let long = (1..=20)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary = summarize_command_output(long.as_bytes(), b"");
+        assert!(!summary.contains("line-1\n"));
+        assert!(summary.contains("line-20"));
     }
 }

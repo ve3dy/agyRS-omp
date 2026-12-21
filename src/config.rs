@@ -1,11 +1,13 @@
 use crate::accounts::{
     AccountProfile, DEFAULT_ACCOUNT_ID, DEFAULT_FAILOVER_COOLDOWN_SECS, validate_account_id,
 };
-use crate::fs_util::{ConfigFileLock, WINDOWS_RESERVED_NAMES, write_private_file_atomic};
+use crate::fs_util::{
+    ConfigFileLock, WINDOWS_RESERVED_NAMES, is_executable, write_private_file_atomic,
+};
 pub use crate::fs_util::state_dir;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -549,23 +551,6 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
-    }
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        if !path.is_file() {
-            return false;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
     }
 }
 

@@ -51,6 +51,23 @@ pub(crate) fn resolve_live_executable_path() -> Result<PathBuf> {
     Ok(normalize_live_executable_path(&exe))
 }
 
+pub(crate) fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if !path.is_file() {
+            return false;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 pub fn state_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("AGYRS_OMP_STATE_DIR")
         && !override_dir.trim().is_empty()
