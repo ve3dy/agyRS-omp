@@ -2,6 +2,13 @@
 
 All notable changes to `agyRS-omp` are documented in this file.
 
+## [0.2.6] - 2026-12-22
+
+### What's New
+- **Full native Antigravity tool permissions in `bridged` mode (no blocking guardrails):** Removed the `PreToolUse` `hooks.json` native-tool block so `bridged` mode keeps all OMP tools bridged over loopback MCP while also allowing built-in Antigravity tools with full permissions (`permission_mode` defaults to `yolo` with `--dangerously-skip-permissions`, or honors `auto-edit` / `default` when explicitly set). Native `read_file` multimodal inspection (`VideoOptions`, `AudioOptions`, `DocumentOptions`, `SpreadsheetOptions`, `ImageOptions`) and reading offloaded MCP step outputs (`.system_generated/steps/*/media_*.webp`, `output.txt`) now work directly inside `bridged` mode without switching to `native-acp`.
+- **Automatic cleanup of stale `hooks.json` & faster tool execution:** Isolated `--gemini-dir` setup now removes any stale `config/hooks.json` written by earlier versions across `bridged`, `native-acp`, and `image` profiles (eliminating per-tool-call hook subprocess spawns), while keeping `agyrs-omp hook-guard` as a synchronous allow-all compatibility shim.
+- **Unrestricted Nano Banana `ImageRunner` permissions & prompt updates:** Granted full permissions to `ImageRunner` (with `--dangerously-skip-permissions` when enabled) while preserving reference-image filtering on returned paths; updated `[OMP Host Tool Bridge Directives]` and `/agyrs mode` descriptions to reflect bridged OMP + native Antigravity tool availability, and restarted ACP on `permission_mode` changes in `bridged` mode as well.
+
 ## [0.2.5] - 2026-12-21
 
 ### Fixes
