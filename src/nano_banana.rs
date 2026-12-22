@@ -100,9 +100,7 @@ where
         .map(|p| resolve_path(&cwd, p))
         .collect();
 
-    let policy = Arc::new(PermissionPolicy::ImageRunner {
-        allowed_refs: allowed_refs.clone(),
-    });
+    let policy = Arc::new(PermissionPolicy::ImageRunner);
     let perm_handler: PermissionHandler = Arc::new(move |params| {
         let policy = Arc::clone(&policy);
         Box::pin(async move { decision_to_outcome_no_prompt(policy.evaluate(&params)) })

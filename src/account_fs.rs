@@ -3,10 +3,9 @@ use crate::config::{GuardProfile, resolve_safe_app_data_dir, validate_app_data_d
 use crate::fs_util::{
     copy_private_file, create_private_dir_all, is_fallback_eligible_rename_error,
     is_retryable_fs_error, read_file_with_retry, remove_dir_all_resilient, remove_file_resilient,
-    rename_with_retry, resolve_live_executable_path, state_dir, write_private_file_atomic,
+    rename_with_retry, state_dir, write_private_file_atomic,
 };
 use anyhow::{Context, Result};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 
 /// OAuth token, unified-session slot, and keyring-fallback marker files read/written by `agy`
@@ -67,20 +66,9 @@ fn resolve_user_home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
-fn quote_hook_command_path(s: &str) -> String {
-    #[cfg(windows)]
-    {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    }
-    #[cfg(not(windows))]
-    {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
 /// Prepare an isolated `--gemini-dir` under `state_dir()` (or under `accounts/<id>/` for isolated
-/// accounts) so `agy acp` does not load unrelated user Antigravity MCP servers/skills/rules and
-/// installs our compiled Rust `PreToolUse` guard hook for 100% tool-exclusivity enforcement.
+/// accounts) so `agy acp` does not load unrelated user Antigravity MCP servers/skills/rules while
+/// keeping full native tool permissions (removing any stale `hooks.json` guard from older builds).
 ///
 /// For isolated accounts (`isolated_home == true`), links `<gemini_dir>/<app_data_dir>` to
 /// `../home/.gemini/<app_data_dir>` (or syncs token files on Windows) so `agy acp` shares the
@@ -108,10 +96,7 @@ pub fn ensure_isolated_gemini_dir_for_account(
     } else {
         state_dir().join(subdir)
     };
-    let config_dir = root.join("config");
-    create_private_dir_all(&root)?;
-    create_private_dir_all(&config_dir)
-        .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
+    prepare_isolated_profile_root(&root)?;
 
     let app_dir_name = resolve_safe_app_data_dir(app_data_dir)?;
     if account.isolated_home {
@@ -120,52 +105,23 @@ pub fn ensure_isolated_gemini_dir_for_account(
         sync_default_account_token_files(&root, &app_dir_name)?;
     }
 
-    let hooks_path = config_dir.join("hooks.json");
-    match profile {
-        GuardProfile::NativeAcp => {
-            if hooks_path.exists() {
-                let _ = std::fs::remove_file(&hooks_path);
-            }
-        }
-        GuardProfile::Bridged | GuardProfile::ImageRunner => {
-            let exe = resolve_live_executable_path()?;
-            let exe_str = exe.to_string_lossy().into_owned();
-            let mode_arg = match profile {
-                GuardProfile::Bridged => "bridged",
-                GuardProfile::ImageRunner => "image",
-                GuardProfile::NativeAcp => unreachable!(),
-            };
-            let quoted_exe = quote_hook_command_path(&exe_str);
-            let cmd = format!("{quoted_exe} hook-guard --mode {mode_arg}");
-            let hooks_doc = json!({
-                "agyrs-omp-tool-guard": {
-                    "PreToolUse": [
-                        {
-                            "matcher": "*",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": cmd,
-                                    "timeout": 5
-                                }
-                            ]
-                        }
-                    ]
-                }
-            });
-            let body = serde_json::to_string_pretty(&hooks_doc)?;
-            let needs_write = std::fs::read_to_string(&hooks_path)
-                .map(|existing| existing != body)
-                .unwrap_or(true);
-            if needs_write {
-                write_private_file_atomic(&hooks_path, body.as_bytes()).with_context(|| {
-                    format!("failed to write PreToolUse hooks at {}", hooks_path.display())
-                })?;
-            }
-        }
-    }
-
     Ok(root)
+}
+
+fn prepare_isolated_profile_root(root: &Path) -> Result<()> {
+    let config_dir = root.join("config");
+    create_private_dir_all(root)?;
+    create_private_dir_all(&config_dir)
+        .with_context(|| format!("failed to create isolated gemini dir {}", config_dir.display()))?;
+
+    // Remove any stale PreToolUse guard hook written by older agyrs-omp versions so native
+    // Antigravity tools (such as `read_file` with VideoOptions/AudioOptions/DocumentOptions)
+    // run with full permissions in every profile.
+    let hooks_path = config_dir.join("hooks.json");
+    if hooks_path.exists() || hooks_path.symlink_metadata().is_ok() {
+        let _ = remove_file_resilient(&hooks_path);
+    }
+    Ok(())
 }
 
 fn same_directory_path(a: &Path, b: &Path) -> bool {
@@ -887,6 +843,24 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        let _ = remove_dir_all_resilient(&base);
+    }
+
+    #[test]
+    fn isolated_gemini_dir_removes_stale_hooks_json_for_all_profiles() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-hooks-clean-{}", uuid::Uuid::new_v4()));
+        for subdir in PROFILE_SUBDIRS {
+            let root = base.join(subdir);
+            let config_dir = root.join("config");
+            create_private_dir_all(&config_dir).unwrap();
+            let hooks = config_dir.join("hooks.json");
+            write_private_file_atomic(&hooks, br#"{"agyrs-omp-tool-guard":{}}"#).unwrap();
+            assert!(hooks.exists());
+
+            prepare_isolated_profile_root(&root).unwrap();
+            assert!(!hooks.exists(), "stale hooks.json should be removed for {subdir}");
+        }
         let _ = remove_dir_all_resilient(&base);
     }
 }

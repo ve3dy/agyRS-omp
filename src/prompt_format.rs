@@ -196,13 +196,17 @@ pub fn build_system_prompt_append(
             } else {
                 out.push_str(
                     "[OMP Host Tool Bridge Directives]\n\
-                     You are acting as a model inside Oh-My-Pi (OMP). ALL built-in Antigravity tools \
-                     (`read_file`, `edit_file`, `write_file`, `run_command`, `search_web`, `invoke_subagent`, \
-                     `ask_question`, `update_steps`, etc.) are hard-blocked by the host.\n\
-                     Perform EVERY tool action exclusively via the bridged OMP MCP server listed in `<mcp_servers>` \
-                     (named `omp` or suffixed such as `omp_<id>` — always pass that exact server name as `ServerName`) \
-                     using `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"<omp_tool_name>\", Arguments={...})` \
-                     (or eager `mcp_omp_*` tools if exposed). Tool names on that server match the OMP tool names documented above verbatim.\n",
+                     You are acting as a model inside Oh-My-Pi (OMP). OMP's tools are exposed on the bridged OMP MCP \
+                     server listed in `<mcp_servers>` (named `omp` or suffixed such as `omp_<id>` — always pass that \
+                     exact server name as `ServerName`) via \
+                     `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"<omp_tool_name>\", Arguments={...})` \
+                     (or eager `mcp_omp_*` tools if exposed). Tool names on that server match the OMP tool names documented above verbatim.\n\
+                     Prefer bridged OMP tools for standard workspace actions (`edit`, `write`, `bash`, `grep`, `glob`, \
+                     `find`, `lsp`, `ast_grep`, `eval`, `task`, `ask`, `todo`) so OMP's UI and session state stay in sync. \
+                     Built-in Antigravity tools are also enabled with full permissions — use them directly whenever they \
+                     offer native capabilities OMP's tools do not (for example, `read_file` with `VideoOptions`, \
+                     `AudioOptions`, `DocumentOptions`, `SpreadsheetOptions`, or `ImageOptions` for native video/audio/document/image \
+                     inspection, or reading offloaded MCP step outputs such as `.system_generated/steps/*/media_*.webp` or `output.txt`).\n",
                 );
                 if !renamed_tools.is_empty() {
                     out.push_str(
@@ -597,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn bridged_system_prompt_mentions_suffixed_omp_server_name() {
+    fn bridged_system_prompt_mentions_suffixed_omp_server_name_and_native_tools() {
         let tools = vec![OmpToolDef {
             name: "read".into(),
             description: "Read file".into(),
@@ -606,6 +610,9 @@ mod tests {
         let append = build_system_prompt_append(None, ToolMode::Bridged, &tools, &[]);
         assert!(append.contains("<mcp_servers>"));
         assert!(append.contains("omp_<id>"));
+        assert!(!append.contains("hard-blocked"));
+        assert!(append.contains("read_file"));
+        assert!(append.contains("VideoOptions"));
     }
 
     #[test]

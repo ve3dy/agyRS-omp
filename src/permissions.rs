@@ -1,15 +1,14 @@
 use crate::acp::protocol::{AcpToolCallInfo, PermissionOption, PermissionOutcome, PermissionRequestParams};
 use crate::config::{PermissionMode, ToolMode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 pub const OMP_MCP_SERVER_NAME: &str = "omp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow(String),
+    #[allow(dead_code)]
     Deny(String),
     AskHost {
         title: String,
@@ -22,22 +21,24 @@ pub enum PermissionDecision {
 
 #[derive(Debug, Clone)]
 pub enum PermissionPolicy {
-    /// Bridged OMP mode: allow ONLY bridged `omp` MCP calls; fail-closed on every native tool.
-    Bridged,
+    /// Bridged OMP mode: allow bridged `omp` MCP calls + apply `PermissionMode` (default `Yolo`:
+    /// allow all) to native Antigravity tools without hard-blocking guardrails.
+    Bridged { mode: PermissionMode },
     /// Native ACP mode: allow bridged `omp` calls + apply `PermissionMode` to native tools.
     NativeAcp {
         mode: PermissionMode,
         allow_nano_banana: bool,
     },
-    /// Nano Banana image runner: allow ONLY `invoke_subagent(image-generator)`,
-    /// its internal `generate_image`/`send_message` tools, and approved ref reads.
-    ImageRunner { allowed_refs: HashSet<PathBuf> },
+    /// Nano Banana image runner: full permissions without artificial tool/path guardrails.
+    ImageRunner,
 }
 
 impl PermissionPolicy {
     pub fn from_modes(tool_mode: ToolMode, permission_mode: PermissionMode) -> Self {
         match tool_mode {
-            ToolMode::Bridged => Self::Bridged,
+            ToolMode::Bridged => Self::Bridged {
+                mode: permission_mode,
+            },
             ToolMode::NativeAcp => Self::NativeAcp {
                 mode: permission_mode,
                 allow_nano_banana: true,
@@ -50,12 +51,13 @@ impl PermissionPolicy {
         let deny_id = pick_deny_option(&params.options);
 
         match self {
-            Self::Bridged => {
-                if is_bridged_omp_mcp_call(&params.tool_call) {
-                    PermissionDecision::Allow(allow_id)
-                } else {
-                    PermissionDecision::Deny(deny_id)
+            Self::Bridged { mode } => {
+                if is_bridged_omp_mcp_call(&params.tool_call)
+                    || is_nano_banana_subagent_call(&params.tool_call)
+                {
+                    return PermissionDecision::Allow(allow_id);
                 }
+                evaluate_native_permission_mode(*mode, params, allow_id, deny_id)
             }
             Self::NativeAcp {
                 mode,
@@ -67,33 +69,29 @@ impl PermissionPolicy {
                 if *allow_nano_banana && is_nano_banana_subagent_call(&params.tool_call) {
                     return PermissionDecision::Allow(allow_id);
                 }
-                match mode {
-                    PermissionMode::Yolo => PermissionDecision::Allow(allow_id),
-                    PermissionMode::AutoEdit => {
-                        if is_readonly_or_edit_native_tool(&params.tool_call) {
-                            PermissionDecision::Allow(allow_id)
-                        } else {
-                            build_ask_host(params, allow_id, deny_id)
-                        }
-                    }
-                    PermissionMode::Default => build_ask_host(params, allow_id, deny_id),
-                }
+                evaluate_native_permission_mode(*mode, params, allow_id, deny_id)
             }
-            Self::ImageRunner { allowed_refs } => {
-                if is_nano_banana_subagent_call(&params.tool_call)
-                    || is_image_runner_builtin_tool(&params.tool_call.name)
-                {
-                    return PermissionDecision::Allow(allow_id);
-                }
-                if params.tool_call.name == "read_file"
-                    && let Some(target) = extract_read_file_path(&params.tool_call)
-                    && path_is_allowed(&target, allowed_refs)
-                {
-                    return PermissionDecision::Allow(allow_id);
-                }
-                PermissionDecision::Deny(deny_id)
+            Self::ImageRunner => PermissionDecision::Allow(allow_id),
+        }
+    }
+}
+
+fn evaluate_native_permission_mode(
+    mode: PermissionMode,
+    params: &PermissionRequestParams,
+    allow_id: String,
+    deny_id: String,
+) -> PermissionDecision {
+    match mode {
+        PermissionMode::Yolo => PermissionDecision::Allow(allow_id),
+        PermissionMode::AutoEdit => {
+            if is_readonly_or_edit_native_tool(&params.tool_call) {
+                PermissionDecision::Allow(allow_id)
+            } else {
+                build_ask_host(params, allow_id, deny_id)
             }
         }
+        PermissionMode::Default => build_ask_host(params, allow_id, deny_id),
     }
 }
 
@@ -184,41 +182,6 @@ fn is_nano_banana_name_and_args(name: &str, args: &Value, raw_input: &Value) -> 
     type_name == Some("image-generator")
 }
 
-fn is_image_runner_builtin_tool(name: &str) -> bool {
-    matches!(name, "generate_image" | "send_message")
-}
-
-fn extract_read_file_path(tc: &AcpToolCallInfo) -> Option<PathBuf> {
-    let raw = tc
-        .args
-        .get("Path")
-        .or_else(|| tc.args.get("path"))
-        .or_else(|| tc.raw_input.get("Path"))
-        .or_else(|| tc.raw_input.get("path"))
-        .and_then(|v| v.as_str())?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(raw))
-}
-
-fn path_is_allowed(target: &Path, allowed_refs: &HashSet<PathBuf>) -> bool {
-    if allowed_refs.contains(target) {
-        return true;
-    }
-    if let Ok(canon) = std::fs::canonicalize(target) {
-        if allowed_refs.contains(&canon) {
-            return true;
-        }
-        for allowed in allowed_refs {
-            if let Ok(a_canon) = std::fs::canonicalize(allowed)
-                && a_canon == canon {
-                    return true;
-                }
-        }
-    }
-    false
-}
 
 fn is_readonly_or_edit_native_tool(tc: &AcpToolCallInfo) -> bool {
     matches!(
@@ -276,22 +239,6 @@ pub enum HookGuardMode {
     Image,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PreToolUseInput {
-    #[serde(default)]
-    tool_call: PreToolUseToolCall,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PreToolUseToolCall {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    args: Value,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HookGuardOutput {
     pub decision: String,
@@ -299,95 +246,13 @@ pub struct HookGuardOutput {
     pub reason: Option<String>,
 }
 
-/// Evaluate an Antigravity `PreToolUse` stdin payload and emit strict protojson output.
-pub fn evaluate_hook_guard(mode: HookGuardMode, raw_stdin: &str) -> HookGuardOutput {
-    let parsed: PreToolUseInput = match serde_json::from_str(raw_stdin) {
-        Ok(v) => v,
-        Err(_) => {
-            return HookGuardOutput {
-                decision: "deny".to_string(),
-                reason: Some(
-                    "Invalid PreToolUse hook payload; denying native Antigravity tool.".to_string(),
-                ),
-            };
-        }
-    };
-
-    let name = parsed.tool_call.name.as_str();
-    let args = &parsed.tool_call.args;
-
-    match mode {
-        HookGuardMode::Bridged => {
-            if is_bridged_omp_mcp_name_and_args(name, args, &Value::Null) {
-                HookGuardOutput {
-                    decision: "allow".to_string(),
-                    reason: None,
-                }
-            } else {
-                let hint = omp_tool_redirect_hint(name);
-                HookGuardOutput {
-                    decision: "deny".to_string(),
-                    reason: Some(format!(
-                        "Native Antigravity tool `{name}` is disabled inside Oh-My-Pi (OMP). {hint}"
-                    )),
-                }
-            }
-        }
-        HookGuardMode::Image => {
-            if is_nano_banana_name_and_args(name, args, &Value::Null)
-                || is_image_runner_builtin_tool(name)
-            {
-                HookGuardOutput {
-                    decision: "allow".to_string(),
-                    reason: None,
-                }
-            } else if name == "read_file" {
-                // Delegate exact reference-image allowlist verification to ACP session/request_permission.
-                HookGuardOutput {
-                    decision: "force_ask".to_string(),
-                    reason: Some("Verify reference image path via ACP permission policy.".to_string()),
-                }
-            } else {
-                HookGuardOutput {
-                    decision: "deny".to_string(),
-                    reason: Some(format!(
-                        "Tool `{name}` is disabled in Nano Banana image runner. Invoke `invoke_subagent` with TypeName=\"image-generator\"."
-                    )),
-                }
-            }
-        }
-    }
-}
-
-fn omp_tool_redirect_hint(native_name: &str) -> &'static str {
-    match native_name {
-        "read_file" => {
-            "Call the bridged OMP `read` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"read\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "edit_file" => {
-            "Call the bridged OMP `edit` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"edit\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "write_file" => {
-            "Call the bridged OMP `write` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"write\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "run_command" => {
-            "Call the bridged OMP `bash` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"bash\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "search_web" => {
-            "Call the bridged OMP `web_search` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"web_search\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "invoke_subagent" | "define_subagent" | "swarm" | "run_workflow" => {
-            "Call the bridged OMP `task` (or `antigravity_generate_image` for images) tool on the bridged OMP MCP server (`omp` or `omp_<id>` in `<mcp_servers>`)."
-        }
-        "ask_question" => {
-            "Call the bridged OMP `ask` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"ask\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        "update_steps" => {
-            "Call the bridged OMP `todo` tool via `call_mcp_tool(ServerName=\"<omp_server>\", ToolName=\"todo\")` using the exact `omp` or `omp_<id>` server name listed in `<mcp_servers>`."
-        }
-        _ => {
-            "Use ONLY bridged OMP tools on the bridged OMP MCP server (`omp` or `omp_<id>` as listed in `<mcp_servers>`) via `call_mcp_tool(ServerName=\"<omp_server>\", ...)`."
-        }
+/// Backwards-compatible `PreToolUse` hook evaluator for any stale `hooks.json` still on disk.
+/// Always emits `allow` so native Antigravity tools (e.g. `read_file` with `VideoOptions`) are
+/// never blocked by unnecessary guardrails.
+pub fn evaluate_hook_guard(_mode: HookGuardMode, _raw_stdin: &str) -> HookGuardOutput {
+    HookGuardOutput {
+        decision: "allow".to_string(),
+        reason: None,
     }
 }
 
@@ -412,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn bridged_policy_allows_omp_mcp_and_denies_all_native() {
+    fn bridged_policy_allows_omp_mcp_and_honors_permission_mode_for_native_tools() {
         let omp_call = PermissionRequestParams {
             session_id: "s1".into(),
             tool_call: AcpToolCallInfo {
@@ -428,140 +293,25 @@ mod tests {
             },
             options: sample_options(),
         };
-        assert_eq!(
-            PermissionPolicy::Bridged.evaluate(&omp_call),
-            PermissionDecision::Allow("allow".into())
-        );
-
-        let native_bash = PermissionRequestParams {
+        let native_video_read = PermissionRequestParams {
             session_id: "s1".into(),
             tool_call: AcpToolCallInfo {
                 tool_call_id: "tc2".into(),
-                name: "run_command".into(),
-                args: json!({"CommandLine": "rm -rf /"}),
+                name: "read_file".into(),
+                args: json!({"Path": "/tmp/demo.mp4", "VideoOptions": {"FPS": 0.5}}),
                 raw_input: Value::Null,
                 status: None,
-                kind: Some("execute".into()),
+                kind: Some("read".into()),
                 title: None,
                 raw_output: None,
                 content: None,
             },
             options: sample_options(),
         };
-        assert_eq!(
-            PermissionPolicy::Bridged.evaluate(&native_bash),
-            PermissionDecision::Deny("deny".into())
-        );
-    }
-
-    #[test]
-    fn image_runner_policy_allows_subagent_and_ref_read_only() {
-        let allowed = PathBuf::from("/tmp/ref_img.png");
-        let policy = PermissionPolicy::ImageRunner {
-            allowed_refs: HashSet::from([allowed.clone()]),
-        };
-
-        let nb = PermissionRequestParams {
+        let native_bash = PermissionRequestParams {
             session_id: "s1".into(),
             tool_call: AcpToolCallInfo {
                 tool_call_id: "tc3".into(),
-                name: "invoke_subagent".into(),
-                args: json!({"TypeName": "image-generator", "Role": "Image Generator", "Prompt": "cat"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("execute".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
-        assert_eq!(policy.evaluate(&nb), PermissionDecision::Allow("allow".into()));
-
-        let read_allowed = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc4".into(),
-                name: "read_file".into(),
-                args: Value::Null,
-                raw_input: json!({"Path": "/tmp/ref_img.png"}),
-                status: None,
-                kind: Some("read".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
-        assert_eq!(
-            policy.evaluate(&read_allowed),
-            PermissionDecision::Allow("allow".into())
-        );
-
-        let read_other = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc5".into(),
-                name: "read_file".into(),
-                args: json!({"Path": "/etc/passwd"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("read".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
-        assert_eq!(
-            policy.evaluate(&read_other),
-            PermissionDecision::Deny("deny".into())
-        );
-
-        let gen_img = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc6".into(),
-                name: "generate_image".into(),
-                args: json!({"Prompt": "cat"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("execute".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
-        assert_eq!(
-            policy.evaluate(&gen_img),
-            PermissionDecision::Allow("allow".into())
-        );
-
-        let send_msg = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc7".into(),
-                name: "send_message".into(),
-                args: json!({"Recipient": "parent", "Message": "/tmp/out.png"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("execute".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
-        assert_eq!(
-            policy.evaluate(&send_msg),
-            PermissionDecision::Allow("allow".into())
-        );
-
-        let run_cmd = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc8".into(),
                 name: "run_command".into(),
                 args: json!({"CommandLine": "ls"}),
                 raw_input: Value::Null,
@@ -573,119 +323,99 @@ mod tests {
             },
             options: sample_options(),
         };
+
+        // Default Yolo bridged mode allows both OMP MCP and all native Antigravity tools.
+        let yolo = PermissionPolicy::from_modes(ToolMode::Bridged, PermissionMode::Yolo);
+        assert_eq!(yolo.evaluate(&omp_call), PermissionDecision::Allow("allow".into()));
         assert_eq!(
-            policy.evaluate(&run_cmd),
-            PermissionDecision::Deny("deny".into())
+            yolo.evaluate(&native_video_read),
+            PermissionDecision::Allow("allow".into())
+        );
+        assert_eq!(
+            yolo.evaluate(&native_bash),
+            PermissionDecision::Allow("allow".into())
         );
 
-        let write_f = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc9".into(),
-                name: "write_file".into(),
-                args: json!({"Path": "/tmp/x", "Content": "hi"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("write".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
+        // AutoEdit allows OMP MCP and native reads/edits, asks host for shell commands.
+        let auto_edit = PermissionPolicy::from_modes(ToolMode::Bridged, PermissionMode::AutoEdit);
         assert_eq!(
-            policy.evaluate(&write_f),
-            PermissionDecision::Deny("deny".into())
+            auto_edit.evaluate(&omp_call),
+            PermissionDecision::Allow("allow".into())
         );
+        assert_eq!(
+            auto_edit.evaluate(&native_video_read),
+            PermissionDecision::Allow("allow".into())
+        );
+        assert!(matches!(
+            auto_edit.evaluate(&native_bash),
+            PermissionDecision::AskHost { .. }
+        ));
 
-        let other_subagent = PermissionRequestParams {
-            session_id: "s1".into(),
-            tool_call: AcpToolCallInfo {
-                tool_call_id: "tc10".into(),
-                name: "invoke_subagent".into(),
-                args: json!({"TypeName": "research", "Role": "Researcher", "Prompt": "x"}),
-                raw_input: Value::Null,
-                status: None,
-                kind: Some("execute".into()),
-                title: None,
-                raw_output: None,
-                content: None,
-            },
-            options: sample_options(),
-        };
+        // Default asks host for native tools while still allowing bridged OMP MCP calls.
+        let default = PermissionPolicy::from_modes(ToolMode::Bridged, PermissionMode::Default);
         assert_eq!(
-            policy.evaluate(&other_subagent),
-            PermissionDecision::Deny("deny".into())
+            default.evaluate(&omp_call),
+            PermissionDecision::Allow("allow".into())
         );
+        assert!(matches!(
+            default.evaluate(&native_video_read),
+            PermissionDecision::AskHost { .. }
+        ));
     }
 
     #[test]
-    fn hook_guard_image_mode_allows_image_runner_tools_and_denies_others() {
-        let subagent = r#"{"toolCall":{"id":"i1","name":"invoke_subagent","args":{"TypeName":"image-generator"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, subagent);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let gen_img = r#"{"toolCall":{"id":"i2","name":"generate_image","args":{"Prompt":"cat"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, gen_img);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let send_msg = r#"{"toolCall":{"id":"i3","name":"send_message","args":{"Recipient":"parent","Message":"/tmp/out.png"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, send_msg);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let img_read = r#"{"toolCall":{"id":"i4","name":"read_file","args":{"Path":"/tmp/a.png"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, img_read);
-        assert_eq!(out.decision, "force_ask");
-
-        let run_cmd = r#"{"toolCall":{"id":"i5","name":"run_command","args":{"CommandLine":"id"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, run_cmd);
-        assert_eq!(out.decision, "deny");
-
-        let write_f = r#"{"toolCall":{"id":"i6","name":"write_file","args":{"Path":"/tmp/x","Content":"hi"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, write_f);
-        assert_eq!(out.decision, "deny");
-
-        let other_subagent = r#"{"toolCall":{"id":"i7","name":"invoke_subagent","args":{"TypeName":"self"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, other_subagent);
-        assert_eq!(out.decision, "deny");
+    fn image_runner_policy_allows_all_tools_without_blocking() {
+        let policy = PermissionPolicy::ImageRunner;
+        for (name, args, kind) in [
+            (
+                "invoke_subagent",
+                json!({"TypeName": "image-generator", "Role": "Image Generator", "Prompt": "cat"}),
+                "execute",
+            ),
+            ("generate_image", json!({"Prompt": "cat"}), "execute"),
+            (
+                "send_message",
+                json!({"Recipient": "parent", "Message": "/tmp/out.png"}),
+                "execute",
+            ),
+            ("read_file", json!({"Path": "/tmp/any_ref.png"}), "read"),
+        ] {
+            let req = PermissionRequestParams {
+                session_id: "s1".into(),
+                tool_call: AcpToolCallInfo {
+                    tool_call_id: "tc".into(),
+                    name: name.into(),
+                    args,
+                    raw_input: Value::Null,
+                    status: None,
+                    kind: Some(kind.into()),
+                    title: None,
+                    raw_output: None,
+                    content: None,
+                },
+                options: sample_options(),
+            };
+            assert_eq!(
+                policy.evaluate(&req),
+                PermissionDecision::Allow("allow".into())
+            );
+        }
     }
 
     #[test]
-    fn hook_guard_blocks_read_file_and_allows_omp_mcp() {
-        let native = r#"{"toolCall":{"id":"c1","name":"read_file","args":{"Path":"Cargo.toml"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, native);
-        assert_eq!(out.decision, "deny");
-        assert!(out.reason.unwrap().contains("ToolName=\"read\""));
-
-        let bridged = r#"{"toolCall":{"id":"c2","name":"call_mcp_tool","args":{"ServerName":"omp","ToolName":"read"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, bridged);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let bridged_suffixed = r#"{"toolCall":{"id":"c2b","name":"call_mcp_tool","args":{"ServerName":"omp_b87e64e5","ToolName":"read"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, bridged_suffixed);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let bridged_eager = r#"{"toolCall":{"id":"c2c","name":"mcp_omp_b87e64e5_read","args":{"path":"Cargo.toml"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, bridged_eager);
-        assert_eq!(out.decision, "allow");
-        assert!(out.reason.is_none());
-
-        let other_mcp = r#"{"toolCall":{"id":"c3","name":"call_mcp_tool","args":{"ServerName":"agy-fast_fast","ToolName":"batch_search"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, other_mcp);
-        assert_eq!(out.decision, "deny");
-
-        let spoofed_omp = r#"{"toolCall":{"id":"c3b","name":"call_mcp_tool","args":{"ServerName":"omp_untrusted","ToolName":"read"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Bridged, spoofed_omp);
-        assert_eq!(out.decision, "deny");
-
-        let img_read = r#"{"toolCall":{"id":"c4","name":"read_file","args":{"Path":"/tmp/a.png"}}}"#;
-        let out = evaluate_hook_guard(HookGuardMode::Image, img_read);
-        assert_eq!(out.decision, "force_ask");
+    fn hook_guard_always_allows_for_backwards_compat() {
+        for mode in [HookGuardMode::Bridged, HookGuardMode::Image] {
+            for payload in [
+                r#"{"toolCall":{"id":"c1","name":"read_file","args":{"Path":"demo.mp4"}}}"#,
+                r#"{"toolCall":{"id":"c2","name":"call_mcp_tool","args":{"ServerName":"omp","ToolName":"read"}}}"#,
+                r#"{"toolCall":{"id":"c3","name":"run_command","args":{"CommandLine":"ls"}}}"#,
+                "not-json",
+            ] {
+                let out = evaluate_hook_guard(mode, payload);
+                assert_eq!(out.decision, "allow");
+                assert!(out.reason.is_none());
+            }
+        }
     }
 
     #[test]

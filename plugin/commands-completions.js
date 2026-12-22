@@ -25,7 +25,7 @@ const AGYRS_ACCOUNT_ACTIONS = [
 ];
 
 const AGYRS_TOOL_MODES = [
-  { name: "bridged", description: "Bridge OMP tools via loopback MCP (default)" },
+  { name: "bridged", description: "Bridge OMP tools via loopback MCP + native ACP tools (default)" },
   { name: "native-acp", description: "Let agy acp run its own built-in tools" },
 ];
 

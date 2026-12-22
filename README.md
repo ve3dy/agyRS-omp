@@ -19,14 +19,14 @@
 </p>
 
 <p align="center">
-  Run Google Antigravity models inside <a href="https://github.com/can1357/oh-my-pi">Oh-My-Pi</a> with exclusive OMP tool execution and Nano Banana image generation.
+  Run Google Antigravity models inside <a href="https://github.com/can1357/oh-my-pi">Oh-My-Pi</a> with bridged OMP tools, full native Antigravity tool permissions, and Nano Banana image generation.
   <br>
   Mirrors: <a href="https://github.com/ve3dy/agyRS-omp">GitHub</a> · <a href="https://gitlab.com/ve3dy/agyRS-omp">GitLab</a>
 </p>
 
 ## Features
 
-- **Exclusive OMP tools:** Bridges every OMP tool (`read`, `edit`, `write`, `bash`, `grep`, `find`, `glob`, `lsp`, `ast_edit`, `task`, `todo`, `web_search`, extensions, and MCP tools) over an authenticated loopback HTTP MCP server, while a fast Rust `PreToolUse` hook (`agyrs-omp hook-guard`) blocks native Antigravity tools including read-only `read_file`.
+- **Bridged OMP + full native Antigravity tools:** Bridges every OMP tool (`read`, `edit`, `write`, `bash`, `grep`, `find`, `glob`, `lsp`, `ast_edit`, `task`, `todo`, `web_search`, extensions, and MCP tools) over an authenticated loopback HTTP MCP server without blocking built-in Antigravity tools (such as native `read_file` with `VideoOptions`, `AudioOptions`, `DocumentOptions`, `SpreadsheetOptions`, and `ImageOptions`).
 - **Fast boot, warm sessions & smooth streaming:** Isolates `agy acp` in a dedicated `--gemini-dir` with `--include-default-customizations=false`, warms up on `session_start`, caches unchanged tool schemas, preserves warm ACP sessions across OMP pruning, and paces text/thinking output smoothly.
 - **Idle-stall watchdog & live progress:** Detects silent upstream hangs (`idleStallTimeoutSecs`), safely auto-retries once before visible text is emitted, and shows unwrapped tool names (`Preparing bash…`) on OMP's working line.
 - **No permission stalls:** Passes `--dangerously-skip-permissions` to `agy acp` by default so OMP stays in charge of tool approvals.
@@ -144,7 +144,7 @@ agyrs-omp update [--check] [--force]
 
 ## Modes
 
-- **`bridged`** *(default)*: OMP executes every workspace, shell, search, subagent, memory, and extension tool. `agyrs-omp` runs `agy acp` with `--dangerously-skip-permissions`, `--include-default-customizations=false`, and an isolated `--gemini-dir` whose `PreToolUse` hook (`agyrs-omp hook-guard`) blocks all native Antigravity tools.
+- **`bridged`** *(default)*: Bridges all OMP tools over loopback MCP while keeping built-in Antigravity tools enabled with full permissions (`permission_mode` defaults to `yolo` with `--dangerously-skip-permissions`, or can be set to `auto-edit` / `default`). Runs `agy acp` with `--include-default-customizations=false` and a clean isolated `--gemini-dir` (no blocking `PreToolUse` guardrails).
 - **`native-acp`**: Antigravity executes its own built-in tools. `permission_mode` can be `yolo` *(default)*, `auto-edit`, or `default`.
 
 ## Configuration
@@ -161,7 +161,7 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `failover_cooldown_secs` | `300` | Default cooldown seconds before retrying a rate-limited account (15 to 3600 s) |
 | `tool_mode` | `"bridged"` | `"bridged"` or `"native-acp"` |
 | `permission_mode` | `"yolo"` | `"yolo"`, `"auto-edit"`, or `"default"` |
-| `dangerously_skip_permissions` | `true` | Pass `--dangerously-skip-permissions` to `agy acp` (`hook-guard` still blocks native tools in `bridged` mode) |
+| `dangerously_skip_permissions` | `true` | Pass `--dangerously-skip-permissions` to `agy acp` when `permission_mode` is `"yolo"` (and for Nano Banana image runs) |
 | `batch_coalesce_ms` | `20` | Parallel tool-call batching window (5 to 500 ms) |
 | `tool_call_timeout_secs` | `600` | Bridged tool timeout (minimum 10 s) |
 | `idleStallTimeoutSecs` | `180` | Silent upstream stall watchdog timeout (`15` to `3600` s, or `0` to disable; alias `idle_stall_timeout_secs`) |
@@ -169,7 +169,7 @@ State lives in `~/.omp/agent/agyrs-omp/` (`config.json`, `models-cache.json`, `u
 | `image_effort` | `"low"` | Thinking effort for Nano Banana |
 | `sandbox` | `false` | Pass `--sandbox` to `agy acp` |
 | `disable_telemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |
-| `isolate_gemini_dir` | `true` | Isolate `--gemini-dir` and install `PreToolUse` `hook-guard` |
+| `isolate_gemini_dir` | `true` | Isolate `--gemini-dir` so unrelated user Antigravity settings/MCP servers do not interfere |
 | `include_default_customizations` | `false` | Pass `--include-default-customizations=false` for faster boot and smaller baseline prompt |
 | `auto_update_check` | `true` | Immediate background startup update check against GitHub Releases (ETag-conditional, no 24h wait) |
 | `auto_update` | `true` | Automatically download, SHA-256 verify, and install updates in the background on startup (skipped in git checkouts) |

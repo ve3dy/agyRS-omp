@@ -54,9 +54,9 @@ struct Cli {
 enum Commands {
     /// Run the NDJSON IPC bridge server (used by the OMP plugin shim)
     Serve,
-    /// Fast synchronous PreToolUse hook guard for Antigravity ACP (used internally via hooks.json)
+    /// Legacy PreToolUse hook compatibility command (always allows; retained for stale hooks.json)
     HookGuard {
-        /// Guard mode: `bridged` (allow only `omp` MCP server) or `image` (allow only Nano Banana)
+        /// Legacy guard mode (`bridged` or `image`)
         #[arg(long, default_value = "bridged")]
         mode: String,
     },

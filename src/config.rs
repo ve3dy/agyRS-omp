@@ -76,11 +76,11 @@ impl FromStr for PermissionMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardProfile {
-    /// Bridged OMP mode: hard-block all native Antigravity tools via PreToolUse hook.
+    /// Bridged OMP mode: isolated gemini-dir with OMP MCP tools bridged and full native permissions.
     Bridged,
-    /// Native ACP mode: clean isolated gemini-dir without blocking native tools.
+    /// Native ACP mode: clean isolated gemini-dir for native Antigravity tools.
     NativeAcp,
-    /// Nano Banana runner: allow only `image-generator` subagent + force_ask on `read_file`.
+    /// Nano Banana runner: isolated gemini-dir for dedicated `image-generator` runs.
     ImageRunner,
 }
 
@@ -527,14 +527,13 @@ impl PluginConfig {
             return false;
         }
         match profile {
-            // In bridged mode, only skip ACP permission prompts when `isolate_gemini_dir` is
-            // enabled so our PreToolUse hook-guard is guaranteed to block native tools.
-            GuardProfile::Bridged => self.isolate_gemini_dir,
-            // ImageRunner enforces its reference-image `read_file` allowlist through ACP
-            // `session/request_permission` (`force_ask`), so never bypass permission callbacks.
-            GuardProfile::ImageRunner => false,
-            // In native-acp mode, honor explicit non-yolo permission_mode if the user asked for prompts.
-            GuardProfile::NativeAcp => self.permission_mode == PermissionMode::Yolo,
+            // In bridged and native-acp modes, pass `--dangerously-skip-permissions` whenever
+            // `permission_mode` is `yolo` (the default); honor explicit `auto-edit`/`default` prompts.
+            GuardProfile::Bridged | GuardProfile::NativeAcp => {
+                self.permission_mode == PermissionMode::Yolo
+            }
+            // ImageRunner runs non-interactively and needs full permissions for image generation.
+            GuardProfile::ImageRunner => true,
         }
     }
 
@@ -690,13 +689,29 @@ mod tests {
     }
 
     #[test]
-    fn should_skip_agy_permissions_never_bypasses_image_runner_or_unisolated_bridged() {
+    fn should_skip_agy_permissions_grants_full_yolo_permissions_and_honors_explicit_modes() {
         let mut cfg = PluginConfig::default();
         assert!(cfg.should_skip_agy_permissions(GuardProfile::Bridged));
-        assert!(!cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::NativeAcp));
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
 
+        // Disabling gemini-dir isolation still keeps full yolo permissions.
         cfg.isolate_gemini_dir = false;
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::Bridged));
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::NativeAcp));
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
+
+        // Explicit non-yolo permission_mode turns off skip-permissions for interactive sessions.
+        cfg.permission_mode = PermissionMode::AutoEdit;
         assert!(!cfg.should_skip_agy_permissions(GuardProfile::Bridged));
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::NativeAcp));
+        assert!(cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
+
+        // Explicit dangerously_skip_permissions = false disables it everywhere.
+        cfg.permission_mode = PermissionMode::Yolo;
+        cfg.dangerously_skip_permissions = false;
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::Bridged));
+        assert!(!cfg.should_skip_agy_permissions(GuardProfile::NativeAcp));
         assert!(!cfg.should_skip_agy_permissions(GuardProfile::ImageRunner));
     }
 }

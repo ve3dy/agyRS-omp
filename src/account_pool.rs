@@ -354,9 +354,7 @@ impl AccountPool {
                     let parsed = PermissionMode::from_str(pm)?;
                     if parsed != cfg.permission_mode {
                         cfg.permission_mode = parsed;
-                        if cfg.tool_mode == ToolMode::NativeAcp {
-                            restart_acp = true;
-                        }
+                        restart_acp = true;
                     }
                 }
                 if let Some(im) = &patch.image_model

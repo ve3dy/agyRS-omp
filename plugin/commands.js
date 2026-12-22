@@ -31,7 +31,7 @@ export async function handleAgyrsModeCommand(parts, { bridge, ctx, notify, onCon
       {
         toolMode: "bridged",
         permissionMode: "yolo",
-        label: "bridged — Bridge OMP tools via loopback MCP (recommended)",
+        label: "bridged — Bridge OMP tools via loopback MCP + native ACP tools (recommended)",
         active: cur.toolMode === "bridged",
       },
       {
